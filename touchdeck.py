@@ -36,7 +36,7 @@ import time
 import uuid
 from datetime import datetime
 
-__version__ = "1.2.0"
+__version__ = "1.3.0"
 
 # Touch-Gesten (Wischen/Zoomen) in Webseiten erlauben
 _flags = os.environ.get("QTWEBENGINE_CHROMIUM_FLAGS", "")
@@ -55,8 +55,6 @@ try:
         QSizePolicy, QCheckBox, QButtonGroup, QScrollArea, QScroller, QToolButton,
     )
     from PyQt6.QtNetwork import QNetworkAccessManager, QNetworkRequest, QNetworkReply
-    from PyQt6.QtWebEngineWidgets import QWebEngineView
-    from PyQt6.QtWebEngineCore import QWebEnginePage, QWebEngineProfile
     QT6 = True
 except ImportError:
     try:
@@ -68,11 +66,10 @@ except ImportError:
             QSizePolicy, QCheckBox, QButtonGroup, QScrollArea, QScroller, QToolButton,
         )
         from PyQt5.QtNetwork import QNetworkAccessManager, QNetworkRequest, QNetworkReply
-        from PyQt5.QtWebEngineWidgets import QWebEngineView, QWebEnginePage, QWebEngineProfile
         QT6 = False
     except ImportError:
         sys.stderr.write(
-            "TouchDeck braucht PyQt mit WebEngine.\n"
+            "TouchDeck braucht PyQt.\n"
             "Installieren mit:  sudo apt install python3-pyqt6.qtwebengine\n"
             "         oder:     sudo apt install python3-pyqt5.qtwebengine\n"
         )
@@ -119,7 +116,24 @@ FAILED_TO_START = _enum(QProcess, "ProcessError", "FailedToStart")
 NORMAL_EXIT = _enum(QProcess, "ExitStatus", "NormalExit")
 NET_NO_ERROR = _enum(QNetworkReply, "NetworkError", "NoError")
 REDIRECT_POLICY = _enum(QNetworkRequest, "RedirectPolicy", "NoLessSafeRedirectPolicy")
-FORCE_COOKIES = _enum(QWebEngineProfile, "PersistentCookiesPolicy", "ForcePersistentCookies")
+
+
+# WebEngine (Chromium) ist groß und wird erst geladen, wenn es gebraucht wird.
+# So erscheint die Startseite sofort.
+_WE = None
+
+
+def webengine():
+    """Liefert (QWebEngineView, QWebEnginePage, QWebEngineProfile)."""
+    global _WE
+    if _WE is None:
+        if QT6:
+            from PyQt6.QtWebEngineWidgets import QWebEngineView
+            from PyQt6.QtWebEngineCore import QWebEnginePage, QWebEngineProfile
+        else:
+            from PyQt5.QtWebEngineWidgets import QWebEngineView, QWebEnginePage, QWebEngineProfile
+        _WE = (QWebEngineView, QWebEnginePage, QWebEngineProfile)
+    return _WE
 
 
 # ---------------------------------------------------------------------------
@@ -130,6 +144,14 @@ CONFIG_DIR = os.path.join(os.path.expanduser("~"), ".config", "touchdeck")
 CONFIG_FILE = os.path.join(CONFIG_DIR, "config.json")
 ICON_DIR = os.path.join(CONFIG_DIR, "icons")
 LOGO_INDEX_FILE = os.path.join(CONFIG_DIR, "logo-index.json")
+CACHE_DIR = os.path.join(os.path.expanduser("~"), ".cache", "touchdeck")
+ICON_INDEX_FILE = os.path.join(CACHE_DIR, "icon-index.json")
+MEDIA_PLAYERS = "spotify,chromium,%any"
+SPOTIFY_URL = "https://open.spotify.com"
+# Spotify läuft im Chromium des Pi (der kann geschützte Musik abspielen)
+SPOTIFY_CMD = ("sh -c 'if command -v chromium-browser >/dev/null; "
+               f"then exec chromium-browser --app={SPOTIFY_URL}; "
+               f"else exec chromium --app={SPOTIFY_URL}; fi'")
 LOGO_BASE = os.environ.get(
     "TOUCHDECK_LOGO_BASE", "https://cdn.jsdelivr.net/gh/homarr-labs/dashboard-icons")
 MAX_CACHED_PAGES = 4  # so viele Webseiten bleiben im Hintergrund geöffnet
@@ -152,8 +174,9 @@ PLACEHOLDERS = {
     "cmd": "Befehl, z. B. docker restart portainer",
 }
 
-# Fertige Web-Apps fürs Homelab: (Name, Logo, Adresse, Farbe)
+# Fertige Apps und Web-Dienste: (Name, Logo, Ziel, Farbe[, Typ])
 WEB_PRESETS = [
+    ("Spotify", "spotify", SPOTIFY_CMD, "#1db954", "app"),
     ("Portainer", "portainer", "http://IP-ADRESSE:9000", "#2563eb"),
     ("Proxmox", "proxmox", "https://IP-ADRESSE:8006", "#ea580c"),
     ("Home Assistant", "home-assistant", "http://IP-ADRESSE:8123", "#0891b2"),
@@ -213,9 +236,13 @@ def default_config():
         "start_fullscreen": False,  # True = beim Start gleich im Vollbild
         "hide_cursor": True,        # Mauszeiger im Vollbild ausblenden
         "web_zoom": 0.8,
+        "preload_web": True,  # Browser-Teil im Hintergrund vorladen (schnelleres Öffnen)
+        "media_bar": True,    # Musik-Leiste (Spotify & Co.) anzeigen
         "columns": 0,  # 0 = automatisch
         "rows": 0,     # 0 = automatisch
+        "spotify_added": True,
         "buttons": [
+            b("Spotify", "🎵", logo_file("spotify"), "#1db954", "app", SPOTIFY_CMD),
             b("Portainer", "🐳", logo_file("portainer"), "#2563eb", "web",
               "http://192.168.2.147:9003"),
             b("Proxmox", "🖥️", logo_file("proxmox"), "#ea580c", "web",
@@ -259,9 +286,19 @@ def load_config():
 
     cfg.pop("fullscreen", None)  # alte Einstellung (Version 1.0/1.1)
     for key, value in defaults.items():
-        if key != "buttons":
+        if key not in ("buttons", "spotify_added"):
             cfg.setdefault(key, value)
     cfg.setdefault("buttons", [])
+    if not cfg.get("spotify_added"):
+        # Ab Version 1.3 gibt es einen Spotify-Button
+        cfg["buttons"].insert(0, {
+            "id": new_id(), "name": "Spotify", "icon": "🎵", "image": logo_file("spotify"),
+            "color": "#1db954", "type": "app", "target": SPOTIFY_CMD, "confirm": False})
+        cfg["spotify_added"] = True
+        try:
+            save_config(cfg)
+        except OSError:
+            pass
     for btn in cfg["buttons"]:
         btn.setdefault("id", new_id())
         btn.setdefault("icon", "⭐")
@@ -299,39 +336,73 @@ def is_local_host(host):
 # Bilder: Logos, Programmsymbole, eigene Bilder
 # ---------------------------------------------------------------------------
 
-_icon_file_cache = {}
+_icon_index = None
+_pixmap_cache = {}
+
+
+def _svg_supported():
+    if QT6:
+        from PyQt6.QtGui import QImageReader
+    else:
+        from PyQt5.QtGui import QImageReader
+    return any(bytes(f).lower() == b"svg" for f in QImageReader.supportedImageFormats())
+
+
+def _build_icon_index():
+    """Einmal alle Programmsymbole einsammeln (statt bei jedem Symbol neu zu suchen)."""
+    bases = [os.path.expanduser("~/.local/share/icons"), "/usr/share/icons", "/usr/share/pixmaps"]
+    stamp = []
+    for path in bases + ["/var/lib/dpkg/status"]:
+        try:
+            stamp.append(int(os.stat(path).st_mtime))
+        except OSError:
+            stamp.append(0)
+    try:
+        with open(ICON_INDEX_FILE, encoding="utf-8") as f:
+            data = json.load(f)
+        if data.get("stamp") == stamp:
+            return data.get("icons", {})
+    except (OSError, ValueError):
+        pass
+
+    svg_ok = _svg_supported()
+    best = {}
+    size_re = re.compile(r"/(\d+)x\d+(?:@\d+)?/")
+    for base in bases:
+        for root, dirs, files in os.walk(base):
+            dirs[:] = [d for d in dirs if d not in ("cursors", "symbolic")]
+            for fname in files:
+                name, ext = os.path.splitext(fname)
+                ext = ext.lower()
+                path = os.path.join(root, fname)
+                if ext == ".png":
+                    m = size_re.search(path)
+                    size = int(m.group(1)) if m else 64
+                    score = size if size <= 256 else 256 - size / 100
+                elif ext == ".svg":
+                    score = 300 if svg_ok else -1
+                elif ext == ".xpm":
+                    score = 5
+                else:
+                    continue
+                if score > best.get(name, (None, -2))[1]:
+                    best[name] = (path, score)
+    icons = {n: v[0] for n, v in best.items() if v[1] >= 0}
+    try:
+        os.makedirs(CACHE_DIR, exist_ok=True)
+        with open(ICON_INDEX_FILE, "w", encoding="utf-8") as f:
+            json.dump({"stamp": stamp, "icons": icons}, f)
+    except OSError:
+        pass
+    return icons
 
 
 def _find_icon_file(name):
-    """Sucht ein Programmsymbol in den üblichen Ordnern, falls Qt das Theme nicht kennt."""
-    if name in _icon_file_cache:
-        return _icon_file_cache[name]
-    exts = (".png", ".svg", ".xpm")
-    found = None
-    for folder in (os.path.expanduser("~/.local/share/icons"), "/usr/share/pixmaps"):
-        for ext in exts:
-            path = os.path.join(folder, name + ext)
-            if os.path.isfile(path):
-                found = path
-                break
-        if found:
-            break
-    if not found:
-        bases = (os.path.expanduser("~/.local/share/icons"), "/usr/share/icons")
-        sizes = ("scalable", "256x256", "192x192", "128x128", "96x96", "72x72",
-                 "64x64", "48x48", "36x36", "32x32")
-        for size in sizes:
-            for base in bases:
-                for path in glob.glob(os.path.join(base, "*", size, "*", name + ".*")):
-                    if path.endswith(exts):
-                        found = path
-                        break
-                if found:
-                    break
-            if found:
-                break
-    _icon_file_cache[name] = found
-    return found
+    """Sucht ein Programmsymbol, falls Qt das Theme nicht kennt."""
+    global _icon_index
+    if _icon_index is None:
+        _icon_index = _build_icon_index()
+    return _icon_index.get(name)
 
 
 def image_path(image):
@@ -345,22 +416,36 @@ def image_pixmap(image, size):
     if not image:
         return None
     if image.startswith("theme:"):
+        key = (image, size)
+    else:
+        path = image_path(image)
+        try:
+            key = (path, os.stat(path).st_mtime, size)
+        except (OSError, TypeError):
+            return None
+    pm = _pixmap_cache.get(key)
+    if pm is not None:
+        return pm
+
+    if image.startswith("theme:"):
         name = image[6:]
         icon = QIcon.fromTheme(name)
         if icon.isNull():
-            path = _find_icon_file(name)
-            if not path:
+            found = _find_icon_file(name)
+            if not found:
                 return None
-            icon = QIcon(path)
+            icon = QIcon(found)
     else:
-        path = image_path(image)
-        if not path or not os.path.isfile(path):
-            return None
         icon = QIcon(path)
     if icon.isNull():
         return None
     pm = icon.pixmap(QSize(size, size))
-    return None if pm.isNull() else pm
+    if pm.isNull():
+        return None
+    if len(_pixmap_cache) > 500:
+        _pixmap_cache.clear()
+    _pixmap_cache[key] = pm
+    return pm
 
 
 def setup_icon_theme():
@@ -1037,7 +1122,7 @@ class EditorPage(QWidget):
         self.sym_panel.closed.connect(self._panel_closed)
 
     def _build_template_panel(self):
-        self.tpl_panel = Panel([("web", "🌐 Web-Apps"), ("pi", "🍓 Programme auf dem Pi")], self)
+        self.tpl_panel = Panel([("web", "⭐ Apps && Web-Dienste"), ("pi", "🍓 Programme auf dem Pi")], self)
         self.web_grid = ChoiceGrid(104, 76, 40)
         self.web_grid.chosen.connect(self._choose_web_preset)
         self.tpl_panel.add_page("web", self.web_grid)
@@ -1170,11 +1255,12 @@ class EditorPage(QWidget):
 
     def _template_tab(self, key):
         if key == "web":
-            items = [{"key": i, "label": name, "image": logo_file(slug)}
-                     for i, (name, slug, _url, _c) in enumerate(WEB_PRESETS)]
+            items = [{"key": i, "label": p[0], "image": logo_file(p[1])}
+                     for i, p in enumerate(WEB_PRESETS)]
             self.web_grid.set_items(items)
             grid = self.web_grid
-            for i, (_name, slug, _url, _c) in enumerate(WEB_PRESETS):
+            for i, p in enumerate(WEB_PRESETS):
+                slug = p[1]
                 if not os.path.isfile(os.path.join(ICON_DIR, logo_file(slug))):
                     self.logos.fetch(slug, lambda path, k=i, s=slug, g=grid:
                                      path and g.set_image(k, logo_file(s)))
@@ -1188,12 +1274,13 @@ class EditorPage(QWidget):
                                          for i, a in enumerate(self.desktop_apps)])
 
     def _choose_web_preset(self, index):
-        name, slug, url, color = WEB_PRESETS[index]
+        name, slug, url, color = WEB_PRESETS[index][:4]
+        typ = WEB_PRESETS[index][4] if len(WEB_PRESETS[index]) > 4 else "web"
         self.tpl_panel.hide()
         self.name_edit.setText(name)
-        self.set_type("web")
+        self.set_type(typ)
         self.set_color(color)
-        self.icon = "🌐"
+        self.icon = "🌐" if typ == "web" else "🚀"
         self._set_image("")
         self.logos.fetch(slug, lambda path, s=slug: path and self._set_image(logo_file(s)))
         self.target_edit.setText(url)
@@ -1307,6 +1394,114 @@ class EditorPage(QWidget):
 
 
 # ---------------------------------------------------------------------------
+# Musik-Leiste (Spotify & Co. über MPRIS/playerctl)
+# ---------------------------------------------------------------------------
+
+class MediaWatcher(QObject):
+    """Hört mit „playerctl --follow“ mit, was gerade läuft – ohne ständiges Abfragen."""
+    changed = pyqtSignal(str, str, str)  # Status, Interpret, Titel ("" = nichts läuft)
+
+    SEP = "\x1f"
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.proc = None
+        self.available = True
+        self._buf = b""
+        self._restart = QTimer(self)
+        self._restart.setSingleShot(True)
+        self._restart.setInterval(5000)
+        self._restart.timeout.connect(self.start)
+
+    def start(self):
+        if not self.available or self.proc is not None:
+            return
+        proc = QProcess(self)
+        proc.readyReadStandardOutput.connect(self._read)
+        proc.errorOccurred.connect(self._error)
+        proc.finished.connect(self._finished)
+        fmt = self.SEP.join(["{{status}}", "{{artist}}", "{{title}}"])
+        proc.start("playerctl", [f"--player={MEDIA_PLAYERS}", "--follow", "metadata", "--format", fmt])
+        self.proc = proc
+
+    def _read(self):
+        if self.proc is None:
+            return
+        self._buf += bytes(self.proc.readAllStandardOutput())
+        *lines, self._buf = self._buf.split(b"\n")
+        if not lines:
+            return
+        last = lines[-1].decode("utf-8", errors="replace")
+        parts = last.split(self.SEP)
+        if len(parts) < 3 or not (parts[1] or parts[2]):
+            self.changed.emit("", "", "")
+        else:
+            self.changed.emit(parts[0], parts[1], parts[2])
+
+    def _error(self, err):
+        if err == FAILED_TO_START:
+            self.available = False  # playerctl ist nicht installiert
+            self.proc = None
+
+    def _finished(self, *_args):
+        if self.proc is not None:
+            self.proc.deleteLater()
+            self.proc = None
+        if self.available:
+            self._restart.start()
+
+    def stop(self):
+        self.available = False
+        if self.proc is not None:
+            self.proc.kill()
+            self.proc.waitForFinished(500)
+
+    @staticmethod
+    def command(action):
+        QProcess.startDetached("playerctl", [f"--player={MEDIA_PLAYERS}", action])
+
+
+class MediaBar(QFrame):
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setObjectName("mediabar")
+        self.setStyleSheet("#mediabar { background: #1e293b; border-radius: 12px; }")
+        h = QHBoxLayout(self)
+        h.setContentsMargins(12, 2, 4, 2)
+        h.setSpacing(6)
+        self.label = plain_label("", "font-size: 16px;")
+        h.addWidget(self.label, 1)
+        self.play_btn = None
+        for text, action in (("⏮", "previous"), ("⏯", "play-pause"), ("⏭", "next")):
+            btn = touch_button(text, 40, "font-size: 20px; background: #334155; padding: 0;")
+            btn.setFixedWidth(56)
+            btn.clicked.connect(lambda _=False, a=action: MediaWatcher.command(a))
+            h.addWidget(btn)
+            if action == "play-pause":
+                self.play_btn = btn
+        self._text = ""
+        self.hide()
+
+    def update_media(self, status, artist, title):
+        if not (artist or title):
+            self.hide()
+            return
+        text = " – ".join(x for x in (artist, title) if x)
+        self._text = ("🎵 " if status == "Playing" else "⏸ ") + text
+        self.play_btn.setText("⏸" if status == "Playing" else "▶")
+        self._elide()
+        self.show()
+
+    def _elide(self):
+        width = max(50, self.label.width())
+        self.label.setText(self.label.fontMetrics().elidedText(self._text, ELIDE_RIGHT, width))
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._elide()
+
+
+# ---------------------------------------------------------------------------
 # Startseite mit Kachel-Raster
 # ---------------------------------------------------------------------------
 
@@ -1348,6 +1543,10 @@ class HomePage(QWidget):
 
         self.pages = QStackedWidget()
         root.addWidget(self.pages, 1)
+
+        self.media = MediaBar()
+        self.media.setFixedHeight(46)
+        root.addWidget(self.media)
 
         self.nav = QWidget()
         bottom = QHBoxLayout(self.nav)
@@ -1411,7 +1610,8 @@ class HomePage(QWidget):
     def rebuild(self):
         # Platz grob abschätzen (Navigation ggf. unten abziehen)
         w = max(self.pages.width(), 200)
-        h = max(self.pages.height() + (0 if self.nav.isVisible() else -44), 150)
+        h = max(self.pages.height() + (0 if self.nav.isVisible() else -44)
+                + (0 if self.media.isVisible() else -50), 150)
         cols = int(self.cfg.get("columns") or 0) or max(3, min(6, w // 165))
         rows = int(self.cfg.get("rows") or 0) or max(2, min(5, h // 120))
         per_page = cols * rows
@@ -1458,27 +1658,38 @@ class HomePage(QWidget):
 # Webseiten innerhalb der App
 # ---------------------------------------------------------------------------
 
-class LocalPage(QWebEnginePage):
-    """Akzeptiert selbstsignierte Zertifikate nur von Geräten im Heimnetz."""
+_LocalPage = None
 
-    def __init__(self, profile, parent=None):
-        super().__init__(profile, parent)
-        if QT6:
-            self.certificateError.connect(self._cert_error_qt6)
 
-    if not QT6:
-        def certificateError(self, error):  # noqa: N802 (Qt-Name)
-            return is_local_host(error.url().host())
+def local_page_class():
+    """Webseite, die selbstsignierte Zertifikate nur im Heimnetz akzeptiert."""
+    global _LocalPage
+    if _LocalPage is not None:
+        return _LocalPage
+    _view, base_page, _profile = webengine()
 
-    def _cert_error_qt6(self, error):
-        if is_local_host(error.url().host()):
-            error.acceptCertificate()
-        else:
-            error.rejectCertificate()
+    class LocalPage(base_page):
+        def __init__(self, profile, parent=None):
+            super().__init__(profile, parent)
+            if QT6:
+                self.certificateError.connect(self._cert_error_qt6)
 
-    def createWindow(self, _type):  # noqa: N802 (Qt-Name)
-        # Links, die ein neues Fenster öffnen wollen, im selben Fenster laden
-        return self
+        if not QT6:
+            def certificateError(self, error):  # noqa: N802 (Qt-Name)
+                return is_local_host(error.url().host())
+
+        def _cert_error_qt6(self, error):
+            if is_local_host(error.url().host()):
+                error.acceptCertificate()
+            else:
+                error.rejectCertificate()
+
+        def createWindow(self, _type):  # noqa: N802 (Qt-Name)
+            # Links, die ein neues Fenster öffnen wollen, im selben Fenster laden
+            return self
+
+    _LocalPage = LocalPage
+    return LocalPage
 
 
 class WebArea(QWidget):
@@ -1488,6 +1699,7 @@ class WebArea(QWidget):
         super().__init__(parent)
         self.zoom = float(zoom or 1.0)
         self.profile = None
+        self._warm = None
         self.views = {}
         self.order = []
         self.current = None
@@ -1532,10 +1744,23 @@ class WebArea(QWidget):
 
     def _ensure_profile(self):
         if self.profile is None:
+            _view, _page, profile_cls = webengine()
             # Eigenes Profil, damit Logins/Cookies erhalten bleiben
-            self.profile = QWebEngineProfile("touchdeck", self.window())
-            self.profile.setPersistentCookiesPolicy(FORCE_COOKIES)
+            self.profile = profile_cls("touchdeck", self.window())
+            self.profile.setPersistentCookiesPolicy(
+                _enum(profile_cls, "PersistentCookiesPolicy", "ForcePersistentCookies"))
         return self.profile
+
+    def warmup(self):
+        """Startet den Browser-Teil im Hintergrund, damit die erste Seite schnell aufgeht."""
+        if self._warm is not None:
+            return
+        try:
+            page = local_page_class()(self._ensure_profile(), self)
+            page.setUrl(QUrl("about:blank"))
+            self._warm = page
+        except Exception:  # noqa: BLE001 – Vorladen ist nur ein Bonus
+            pass
 
     def open(self, btn):
         bid = btn["id"]
@@ -1546,8 +1771,14 @@ class WebArea(QWidget):
             self.drop(bid)
             view = None
         if view is None:
-            view = QWebEngineView()
-            view.setPage(LocalPage(self._ensure_profile(), view))
+            try:
+                view_cls = webengine()[0]
+            except ImportError:
+                self.window().toast("Browser-Teil fehlt: sudo apt install python3-pyqt6.qtwebengine")
+                self.home_requested.emit()
+                return
+            view = view_cls()
+            view.setPage(local_page_class()(self._ensure_profile(), view))
             view.setZoomFactor(self.zoom)
             view.setProperty("td_url", url)
             view.loadProgress.connect(lambda p, b=bid: self._progress(b, p))
@@ -1588,6 +1819,9 @@ class WebArea(QWidget):
     def drop_all(self):
         for bid in list(self.views):
             self.drop(bid)
+        if self._warm is not None:
+            self._warm.deleteLater()
+            self._warm = None
 
     def close_current(self):
         if self.current:
@@ -1740,6 +1974,22 @@ class MainWindow(QMainWindow):
 
         self._fetch_missing_logos()
 
+        # Musik-Leiste
+        self.media = MediaWatcher(self)
+        self.media.changed.connect(self._media_changed)
+        if cfg.get("media_bar", True):
+            QTimer.singleShot(300, self.media.start)
+
+        # Browser-Teil kurz nach dem Start im Hintergrund vorladen
+        if cfg.get("preload_web", True):
+            QTimer.singleShot(700, self.web.warmup)
+
+    def _media_changed(self, status, artist, title):
+        was_visible = self.home.media.isVisible()
+        self.home.media.update_media(status, artist, title)
+        if self.home.media.isVisible() != was_visible:
+            self.home.schedule_rebuild()
+
     # -- Allgemein ---------------------------------------------------------
 
     def toast(self, text):
@@ -1794,6 +2044,7 @@ class MainWindow(QMainWindow):
             super().keyPressEvent(event)
 
     def shutdown(self):
+        self.media.stop()
         self.web.drop_all()
 
     # -- Buttons ausführen -------------------------------------------------
@@ -1805,7 +2056,8 @@ class MainWindow(QMainWindow):
         typ = btn.get("type")
         if typ == "web":
             self.web.open(btn)
-            self.stack.setCurrentWidget(self.web)
+            if self.web.current:
+                self.stack.setCurrentWidget(self.web)
         elif typ == "app":
             self.launch_app(btn)
         elif typ == "cmd":

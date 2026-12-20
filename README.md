@@ -9,12 +9,14 @@ Große Kacheln mit echten Logos öffnen Weboberflächen direkt in der App, start
 
 - **🌐 Webseiten in der App:** Portainer, Proxmox, Home Assistant, NAS und so weiter öffnen sich im Vollbild in TouchDeck. Oben gibt es Start, Zurück, Vor und Neu laden. Logins bleiben gespeichert, bis zu 4 Seiten bleiben im Hintergrund offen.
 - **🚀 Programme:** startet Programme auf dem Pi, zum Beispiel Terminal, Dateimanager oder VLC.
+- **🎵 Spotify & Musik-Leiste:** Der Spotify-Button öffnet den Spotify-Webplayer als eigenes Fenster im Chromium des Pi. Solange Musik läuft (Spotify, YouTube, VLC …), zeigt TouchDeck unten Interpret und Titel mit ⏮ ⏯ ⏭ an.
 - **⚡ Befehle:** führt Befehle aus, zum Beispiel `docker restart portainer`, und zeigt das Ergebnis kurz an. Auf Wunsch kommt vorher eine Sicherheitsabfrage.
 - **📋 Vorlagen:**
   - **Web-Apps:** über 30 Homelab-Dienste mit Logo und Standard-Port. Du tippst nur noch die IP-Adresse ein.
   - **Programme auf dem Pi:** alle installierten Programme mit ihrem echten Symbol.
 - **🖼 Echte Bilder:** Logo-Suche in der Sammlung [dashboard-icons](https://github.com/homarr-labs/dashboard-icons) mit tausenden Logos, dazu Emojis oder eigene Bilder.
 - **⌨️ Bildschirmtastatur** mit deutschem Layout (QWERTZ, Umlaute, Sonderzeichen).
+- **Schnell:** Der Browser-Teil wird erst nach dem Start im Hintergrund geladen, die Startseite erscheint sofort. Bilder und Programmsymbole werden zwischengespeichert.
 - Funktioniert quer (800×480) und hochkant (zum Beispiel Touch Display 2), mit mehreren Seiten, wenn die Buttons nicht auf eine passen.
 
 | Vorlagen | Logo-Suche |
@@ -76,6 +78,8 @@ Die Datei `~/.config/touchdeck/config.json` kannst du auch von Hand bearbeiten:
 | `start_fullscreen` | gleich im Vollbild starten (`true`/`false`) |
 | `hide_cursor` | Mauszeiger im Vollbild ausblenden (`true`/`false`) |
 | `web_zoom` | Zoom für Webseiten, z. B. `0.8` |
+| `preload_web` | Browser-Teil im Hintergrund vorladen (`true`/`false`) |
+| `media_bar` | Musik-Leiste anzeigen (`true`/`false`) |
 | `columns`, `rows` | Raster festlegen, `0` = automatisch |
 
 **Eigene Bilder:** PNG- oder SVG-Dateien nach `~/.config/touchdeck/icons/` kopieren. Sie erscheinen dann im Editor unter „🖼 Eigene Bilder“.
@@ -84,6 +88,7 @@ Die Datei `~/.config/touchdeck/config.json` kannst du auch von Hand bearbeiten:
 
 - Selbstsignierte Zertifikate (z. B. Proxmox auf Port 8006) werden **nur** für Geräte im Heimnetz und im Tailscale-Netz akzeptiert.
 - Befehle laufen mit deinem Benutzer. `sudo` funktioniert nur, wenn dein Benutzer es ohne Passwort darf (beim Standardbenutzer von Raspberry Pi OS ist das so).
+- Spotify braucht den Chromium-Browser von Raspberry Pi OS (ist vorinstalliert). Beim ersten Öffnen meldest du dich dort einmal bei Spotify an.
 - Logos werden beim ersten Gebrauch aus dem Internet geladen und danach lokal gespeichert.
 - Testen am PC: `python3 touchdeck.py --windowed`
 

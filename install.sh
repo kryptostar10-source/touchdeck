@@ -8,6 +8,7 @@ APP_DIR="$(cd "$(dirname "$0")" && pwd)"   # die App läuft direkt aus diesem Or
 
 echo "==> Pakete installieren …"
 sudo apt update
+sudo apt install -y playerctl || true   # Musik-Leiste (Spotify & Co.)
 if apt-cache show python3-pyqt6.qtwebengine >/dev/null 2>&1; then
     sudo apt install -y python3-pyqt6 python3-pyqt6.qtwebengine fonts-noto-color-emoji
     sudo apt install -y qt6-svg-plugins || true            # für SVG-Symbole, optional
