@@ -18,7 +18,6 @@ else
     sudo apt install -y libqt5svg5 qtwayland5 || true
 fi
 
-chmod +x "$APP_DIR/touchdeck.py"
 
 DESKTOP="[Desktop Entry]
 Type=Application
