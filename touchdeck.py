@@ -41,7 +41,7 @@ import uuid
 from datetime import datetime
 from urllib.parse import parse_qs, urlencode, urlparse
 
-__version__ = "2.0.0"
+__version__ = "2.1.0"
 
 # Touch-Gesten (Wischen/Zoomen) in Webseiten erlauben
 _flags = os.environ.get("QTWEBENGINE_CHROMIUM_FLAGS", "")
@@ -53,8 +53,8 @@ os.environ["QTWEBENGINE_CHROMIUM_FLAGS"] = _flags.strip()
 
 try:
     from PyQt6.QtCore import (Qt, QUrl, QTimer, QProcess, QProcessEnvironment, QObject, QRect,
-                              QSize, QStandardPaths, pyqtSignal)
-    from PyQt6.QtGui import QColor, QIcon, QPixmap
+                              QSize, QStandardPaths, QEvent, QCoreApplication, pyqtSignal)
+    from PyQt6.QtGui import QColor, QIcon, QPixmap, QKeyEvent
     from PyQt6.QtWidgets import (
         QApplication, QMainWindow, QWidget, QStackedWidget, QVBoxLayout,
         QHBoxLayout, QGridLayout, QPushButton, QLabel, QLineEdit, QFrame,
@@ -66,8 +66,8 @@ try:
 except ImportError:
     try:
         from PyQt5.QtCore import (Qt, QUrl, QTimer, QProcess, QProcessEnvironment, QObject, QRect,
-                                  QSize, QStandardPaths, pyqtSignal)
-        from PyQt5.QtGui import QColor, QIcon, QPixmap
+                                  QSize, QStandardPaths, QEvent, QCoreApplication, pyqtSignal)
+        from PyQt5.QtGui import QColor, QIcon, QPixmap, QKeyEvent
         from PyQt5.QtWidgets import (
             QApplication, QMainWindow, QWidget, QStackedWidget, QVBoxLayout,
             QHBoxLayout, QGridLayout, QPushButton, QLabel, QLineEdit, QFrame,
@@ -109,6 +109,11 @@ BLANK_CURSOR = _enum(Qt, "CursorShape", "BlankCursor")
 KEY_ESCAPE = _enum(Qt, "Key", "Key_Escape")
 KEY_Q = _enum(Qt, "Key", "Key_Q")
 KEY_F11 = _enum(Qt, "Key", "Key_F11")
+KEY_BACKSPACE = _enum(Qt, "Key", "Key_Backspace")
+KEY_RETURN = _enum(Qt, "Key", "Key_Return")
+NO_MODIFIER = _enum(Qt, "KeyboardModifier", "NoModifier")
+EV_KEY_PRESS = _enum(QEvent, "Type", "KeyPress")
+EV_KEY_RELEASE = _enum(QEvent, "Type", "KeyRelease")
 CTRL_MOD = _enum(Qt, "KeyboardModifier", "ControlModifier")
 AA_SHARE_GL = _enum(Qt, "ApplicationAttribute", "AA_ShareOpenGLContexts")
 PLAIN_TEXT = _enum(Qt, "TextFormat", "PlainText")
@@ -257,8 +262,13 @@ PLACEHOLDERS = {
     "cmd": "Befehl, z. B. docker restart portainer",
 }
 
-# Fertige Apps und Web-Dienste: (Name, Logo, Ziel, Farbe[, Typ])
+# PhoneBox (github.com/ersinkoc/phonebox, MIT) – das Original-Panel im Browser-Panel-Modus
+PHONEBOX_URL = "https://127.0.0.1:8766/panel/"
+
+# Fertige Apps und Web-Dienste: (Name, Logo, Ziel, Farbe[, Typ[, Extras]])
 WEB_PRESETS = [
+    ("PhoneBox", "builtin:monitor-dashboard", PHONEBOX_URL, "#7c3aed", "web",
+     {"kiosk": True, "zoom": 1.0, "size": "2x1"}),
     ("Spotify", "spotify", "spotify", "#1db954", "spotify"),
     ("Spotify Webplayer", "spotify", SPOTIFY_CMD, "#1db954", "app"),
     ("Portainer", "portainer", "http://IP-ADRESSE:9000", "#2563eb"),
@@ -339,7 +349,11 @@ def default_config():
         "spotify_added": True,
         "auto_images_done": True,
         "widgets_added": True,
-        "buttons": default_widgets() + [
+        "phonebox_added": True,
+        "buttons": [{"id": new_id(), "name": "PhoneBox", "icon": "📱",
+                     "image": "builtin:monitor-dashboard", "color": "#7c3aed", "type": "web",
+                     "target": PHONEBOX_URL, "confirm": False, "size": "2x1", "kiosk": True,
+                     "zoom": 1.0}] + default_widgets() + [
             b("Spotify", "🎵", logo_file("spotify"), "#1db954", "spotify", "spotify"),
             b("Portainer", "🐳", logo_file("portainer"), "#2563eb", "web",
               "http://192.168.2.147:9003"),
@@ -428,7 +442,8 @@ def load_config():
 
     cfg.pop("fullscreen", None)  # alte Einstellung (Version 1.0/1.1)
     for key, value in defaults.items():
-        if key not in ("buttons", "spotify_added", "auto_images_done", "widgets_added"):
+        if key not in ("buttons", "spotify_added", "auto_images_done", "widgets_added",
+                       "phonebox_added"):
             cfg.setdefault(key, value)
     cfg.setdefault("buttons", [])
     if not cfg.get("spotify_added"):
@@ -437,6 +452,17 @@ def load_config():
             "id": new_id(), "name": "Spotify", "icon": "🎵", "image": logo_file("spotify"),
             "color": "#1db954", "type": "spotify", "target": "spotify", "confirm": False})
         cfg["spotify_added"] = True
+        try:
+            save_config(cfg)
+        except OSError:
+            pass
+    if not cfg.get("phonebox_added"):
+        # Ab Version 2.1: das Original-PhoneBox als App in TouchDeck
+        cfg["buttons"].insert(0, {
+            "id": new_id(), "name": "PhoneBox", "icon": "📱", "image": "builtin:monitor-dashboard",
+            "color": "#7c3aed", "type": "web", "target": PHONEBOX_URL, "confirm": False,
+            "size": "2x1", "kiosk": True, "zoom": 1.0})
+        cfg["phonebox_added"] = True
         try:
             save_config(cfg)
         except OSError:
@@ -1267,6 +1293,10 @@ class EditorPage(QWidget):
         self.confirm_cb = QCheckBox("Nachfragen")
         self.confirm_cb.setFocusPolicy(NO_FOCUS)
         r2.addWidget(self.confirm_cb)
+        self.kiosk_cb = QCheckBox("Vollbild")
+        self.kiosk_cb.setFocusPolicy(NO_FOCUS)
+        r2.addWidget(self.kiosk_cb)
+        self.extras = {}
 
         # Zeile 3: Ziel
         self.target_edit = QLineEdit()
@@ -1570,12 +1600,15 @@ class EditorPage(QWidget):
                     self.logos.fetch(img[5:-4], lambda path, k=i, im=img, g=grid:
                                      path and g.set_image(k, im))
         elif key == "web":
-            items = [{"key": i, "label": p[0], "image": logo_file(p[1])}
+            items = [{"key": i, "label": p[0],
+                      "image": p[1] if p[1].startswith("builtin:") else logo_file(p[1])}
                      for i, p in enumerate(WEB_PRESETS)]
             self.web_grid.set_items(items)
             grid = self.web_grid
             for i, p in enumerate(WEB_PRESETS):
                 slug = p[1]
+                if slug.startswith("builtin:"):
+                    continue
                 if not os.path.isfile(os.path.join(ICON_DIR, logo_file(slug))):
                     self.logos.fetch(slug, lambda path, k=i, s=slug, g=grid:
                                      path and g.set_image(k, logo_file(s)))
@@ -1606,9 +1639,20 @@ class EditorPage(QWidget):
     def _choose_web_preset(self, index):
         name, slug, url, color = WEB_PRESETS[index][:4]
         typ = WEB_PRESETS[index][4] if len(WEB_PRESETS[index]) > 4 else "web"
+        self.extras = dict(WEB_PRESETS[index][5]) if len(WEB_PRESETS[index]) > 5 else {}
         self.tpl_panel.hide()
         self.name_edit.setText(name)
         self.set_type(typ)
+        self.kiosk_cb.setChecked(bool(self.extras.get("kiosk")))
+        if self.extras.get("size"):
+            self.set_size(self.extras["size"])
+        if slug.startswith("builtin:"):
+            self.set_color(color)
+            self.icon = "🌐"
+            self._set_image(slug)
+            self.target_edit.setText(url)
+            self.kb.target = self.name_edit
+            return
         if typ == "spotify":
             self.set_color(color)
             self._set_image("")
@@ -1652,6 +1696,8 @@ class EditorPage(QWidget):
         self.set_color(d.get("color") or COLORS[0])
         self.set_type(d.get("type") or "web")
         self.confirm_cb.setChecked(bool(d.get("confirm")))
+        self.kiosk_cb.setChecked(bool(d.get("kiosk")))
+        self.extras = {}
         existing = data is not None
         self.del_btn.setVisible(existing)
         self.left_btn.setVisible(existing)
@@ -1709,6 +1755,7 @@ class EditorPage(QWidget):
         self.typ = typ
         self.type_btn.setText("Typ: " + TYPE_NAMES[typ] + "  ▾")
         self.confirm_cb.setVisible(typ == "cmd")
+        self.kiosk_cb.setVisible(typ in ("web", "check"))
         self.target_edit.setPlaceholderText(PLACEHOLDERS[typ])
         self.target_edit.setEnabled(typ not in NO_TARGET_TYPES)
         if typ in NO_TARGET_TYPES:
@@ -1772,7 +1819,9 @@ class EditorPage(QWidget):
             target=target,
             confirm=self.confirm_cb.isChecked() if self.typ == "cmd" else False,
             size=self.size,
+            kiosk=self.kiosk_cb.isChecked() if self.typ in ("web", "check") else False,
         )
+        out.update({k: v for k, v in self.extras.items() if k == "zoom"})
         self.saved.emit(out)
 
     def _delete(self):
@@ -2154,6 +2203,28 @@ def local_page_class():
     return LocalPage
 
 
+class WebKeyTarget:
+    """Schickt die Tasten der Bildschirmtastatur an die gerade offene Webseite."""
+
+    def __init__(self, area):
+        self.area = area
+
+    def key(self, key, text=""):
+        view = self.area._cur()
+        if view is None:
+            return
+        target = view.focusProxy() or view
+        for typ in (EV_KEY_PRESS, EV_KEY_RELEASE):
+            QCoreApplication.sendEvent(target, QKeyEvent(typ, key, NO_MODIFIER, text))
+
+    def insert(self, text):
+        for ch in text:
+            self.key(0, ch)
+
+    def backspace(self):
+        self.key(KEY_BACKSPACE)
+
+
 class WebArea(QWidget):
     home_requested = pyqtSignal()
 
@@ -2192,14 +2263,66 @@ class WebArea(QWidget):
         fwd.clicked.connect(lambda: self._cur() and self._cur().forward())
         reload_.clicked.connect(lambda: self._cur() and self._cur().reload())
         close.clicked.connect(self.close_current)
+        kb_btn = touch_button("⌨", 40)
+        kb_btn.setFixedWidth(52)
+        kb_btn.clicked.connect(self.toggle_keyboard)
         for wdg in (home, back, fwd, reload_):
             top.addWidget(wdg)
         top.addWidget(self.title, 1)
+        top.addWidget(kb_btn)
         top.addWidget(close)
+        self.bar = bar
         root.addWidget(bar)
 
         self.stack = QStackedWidget()
         root.addWidget(self.stack, 1)
+
+        # Bildschirmtastatur für Webseiten (z. B. Kopplungscode, Anmeldung)
+        self.kb = Keyboard()
+        self.kb.setFixedHeight(200)
+        self.kb.target = WebKeyTarget(self)
+        self.kb.enter.connect(lambda: self.kb.target.key(KEY_RETURN, "\r"))
+        self.kb.hide()
+        root.addWidget(self.kb)
+
+        # Vollbild-Seiten (z. B. PhoneBox): kleine schwebende Knöpfe statt Leiste
+        self.float_home = touch_button("⌂", 44, "font-size: 22px; padding: 0;"
+                                       " background: rgba(15,23,42,215); border: 2px solid rgba(255,255,255,90); border-radius: 22px;", )
+        self.float_home.setParent(self)
+        self.float_home.setFixedSize(44, 44)
+        self.float_home.clicked.connect(self.home_requested.emit)
+        self.float_kb = touch_button("⌨", 44, "font-size: 18px; padding: 0;"
+                                     " background: rgba(15,23,42,215); border: 2px solid rgba(255,255,255,90); border-radius: 22px;")
+        self.float_kb.setParent(self)
+        self.float_kb.setFixedSize(44, 44)
+        self.float_kb.clicked.connect(self.toggle_keyboard)
+        self.float_home.hide()
+        self.float_kb.hide()
+        self.kiosk = False
+
+    def toggle_keyboard(self):
+        view = self._cur()
+        self.kb.setVisible(not self.kb.isVisible())
+        if view is not None:
+            view.setFocus()
+        self._place_floats()
+
+    def _set_kiosk(self, on):
+        self.kiosk = on
+        self.bar.setVisible(not on)
+        self.float_home.setVisible(on)
+        self.float_kb.setVisible(on)
+        self._place_floats()
+
+    def _place_floats(self):
+        self.float_home.move(6, self.height() - 50 - (self.kb.height() if self.kb.isVisible() else 0))
+        self.float_kb.move(56, self.float_home.y())
+        self.float_home.raise_()
+        self.float_kb.raise_()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._place_floats()
 
     def _cur(self):
         return self.views.get(self.current)
@@ -2281,7 +2404,11 @@ class WebArea(QWidget):
                 return
             view = view_cls()
             view.setPage(local_page_class()(self._ensure_profile(), view))
-            view.setZoomFactor(self.zoom)
+            try:
+                zoom = float(btn.get("zoom") or self.zoom)
+            except (TypeError, ValueError):
+                zoom = self.zoom
+            view.setZoomFactor(max(0.3, min(3.0, zoom)))
             view.setProperty("td_url", url)
             view.loadProgress.connect(lambda p, b=bid: self._progress(b, p))
             view.loadFinished.connect(lambda ok, b=bid: self._finished(b, ok))
@@ -2295,6 +2422,8 @@ class WebArea(QWidget):
         self.order.append(bid)
         self.stack.setCurrentWidget(view)
         self.title.setText(self._label(bid))
+        self._set_kiosk(bool(btn.get("kiosk")))
+        self.kb.hide()
         while len(self.order) > MAX_CACHED_PAGES:
             self.drop(self.order[0])
 

@@ -71,6 +71,28 @@ git pull
 bash install.sh
 ```
 
+## PhoneBox (das Original) in TouchDeck
+
+[PhoneBox](https://github.com/ersinkoc/phonebox) von Ersin Koç (MIT-Lizenz) läuft als App in TouchDeck: der lila Button **PhoneBox** öffnet das Original-Panel im Vollbild, mit allen Widgets, Vorlagen und dem Editor von PhoneBox. Unten links bringt **⌂** dich zurück zu TouchDeck, **⌨** blendet eine Bildschirmtastatur ein.
+
+**Einmal einrichten (auf dem Pi):**
+
+1. PhoneBox-Agent installieren (offizielles Skript von PhoneBox, ohne Handy-App):
+   ```bash
+   curl -fsSL https://raw.githubusercontent.com/ersinkoc/phonebox/main/setup.sh | bash -s -- --no-phone
+   ```
+   Die Frage nach `adb` kannst du mit Nein beantworten, die nach dem Start beim Anmelden mit Ja.
+2. Am Pi im Browser `http://127.0.0.1:8765` öffnen (PhoneBox-Einstellungen).
+3. **Settings › General › Wi-Fi & Tailscale**: Wi-Fi einschalten, **Browser panel** einschalten, **Save** (und ggf. **Restart to apply**).
+4. **Add a browser** klicken. Es erscheint ein Code wie `ABCD-EFGH`.
+5. In TouchDeck den **PhoneBox**-Button antippen, mit **⌨** die Tastatur öffnen, Code und Gerätename eintippen, **Pair**.
+
+Danach zeigt der Button immer direkt dein PhoneBox. Das Layout, die Widgets und die Seiten stellst du in den PhoneBox-Einstellungen (Schritt 2) ein. Das geht auch bequem vom PC aus, z. B. über Tailscale.
+
+**Einen anderen Rechner zeigen** (z. B. deinen Windows-PC): PhoneBox dort installieren, Browser panel einschalten, in TouchDeck einen neuen Button mit der Adresse `https://<PC-Adresse>:8766/panel/` und Haken bei **Vollbild** anlegen, dann wie oben koppeln.
+
+**Sicherheit:** Das Browser-Panel nutzt den Port 8766 im Heimnetz. Nur Geräte, die du mit einem Code gekoppelt hast, kommen an die Daten. Unter **Revoke** in den PhoneBox-Einstellungen entfernst du ein Gerät wieder.
+
 ## Bambu-Lab-Drucker einrichten
 
 Als Ziel trägst du drei Dinge mit Leerzeichen getrennt ein: **IP-Adresse, Seriennummer, Zugangscode**, zum Beispiel `192.168.2.60 03919C123456789 12345678`.
@@ -146,5 +168,6 @@ TouchDeck schützt aber nicht den ganzen Pi. Dafür solltest du ein eigenes, sta
 
 ## Danksagung
 
+PhoneBox: [ersinkoc/phonebox](https://github.com/ersinkoc/phonebox) (MIT, © 2026 Ersin Koç). TouchDeck enthält keinen PhoneBox-Code, es öffnet das Original-Panel, das der PhoneBox-Agent bereitstellt.
 Logos: [homarr-labs/dashboard-icons](https://github.com/homarr-labs/dashboard-icons) (Apache-2.0). Die Logos und Markennamen gehören ihren jeweiligen Inhabern.
 Eingebaute Symbole (Ordner `icons/`): [Material Design Icons](https://pictogrammers.com/library/mdi/) von Pictogrammers, [Pictogrammers Free License](icons/LICENSE-Pictogrammers.md).
