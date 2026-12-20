@@ -14,7 +14,7 @@ Große Kacheln mit echten Logos öffnen Weboberflächen direkt in der App, start
 - **📋 Vorlagen:**
   - **Web-Apps:** über 30 Homelab-Dienste mit Logo und Standard-Port. Du tippst nur noch die IP-Adresse ein.
   - **Programme auf dem Pi:** alle installierten Programme mit ihrem echten Symbol.
-- **🖼 Echte Bilder:** Logo-Suche in der Sammlung [dashboard-icons](https://github.com/homarr-labs/dashboard-icons) mit tausenden Logos, dazu Emojis oder eigene Bilder.
+- **🖼 Jeder Button mit Bild:** echte Logos aus der Sammlung [dashboard-icons](https://github.com/homarr-labs/dashboard-icons) mit tausenden Logos, die Symbole der installierten Programme oder über 40 eingebaute Symbole (Ein/Aus, Neustart, Play/Stop, Terminal, Ordner …). Buttons ohne Bild bekommen automatisch ein passendes. Emojis und eigene Bilder gehen auch.
 - **⌨️ Bildschirmtastatur** mit deutschem Layout (QWERTZ, Umlaute, Sonderzeichen).
 - **Schnell:** Der Browser-Teil wird erst nach dem Start im Hintergrund geladen, die Startseite erscheint sofort. Bilder und Programmsymbole werden zwischengespeichert.
 - Funktioniert quer (800×480) und hochkant (zum Beispiel Touch Display 2), mit mehreren Seiten, wenn die Buttons nicht auf eine passen.
@@ -95,3 +95,4 @@ Die Datei `~/.config/touchdeck/config.json` kannst du auch von Hand bearbeiten:
 ## Danksagung
 
 Logos: [homarr-labs/dashboard-icons](https://github.com/homarr-labs/dashboard-icons) (Apache-2.0). Die Logos und Markennamen gehören ihren jeweiligen Inhabern.
+Eingebaute Symbole (Ordner `icons/`): [Material Design Icons](https://pictogrammers.com/library/mdi/) von Pictogrammers, [Pictogrammers Free License](icons/LICENSE-Pictogrammers.md).

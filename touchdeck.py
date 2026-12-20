@@ -36,7 +36,7 @@ import time
 import uuid
 from datetime import datetime
 
-__version__ = "1.3.0"
+__version__ = "1.4.0"
 
 # Touch-Gesten (Wischen/Zoomen) in Webseiten erlauben
 _flags = os.environ.get("QTWEBENGINE_CHROMIUM_FLAGS", "")
@@ -143,6 +143,7 @@ def webengine():
 CONFIG_DIR = os.path.join(os.path.expanduser("~"), ".config", "touchdeck")
 CONFIG_FILE = os.path.join(CONFIG_DIR, "config.json")
 ICON_DIR = os.path.join(CONFIG_DIR, "icons")
+BUILTIN_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "icons")
 LOGO_INDEX_FILE = os.path.join(CONFIG_DIR, "logo-index.json")
 CACHE_DIR = os.path.join(os.path.expanduser("~"), ".cache", "touchdeck")
 ICON_INDEX_FILE = os.path.join(CACHE_DIR, "icon-index.json")
@@ -165,6 +166,23 @@ ICONS = ["🐳", "🖥️", "💻", "📁", "🌐", "🔒", "⛏️", "⏹️", 
          "🛠️", "📦", "🗄️", "💾", "🖨️", "🎮", "📺", "📻", "☁️", "🔔",
          "📅", "⏰", "🧮", "📝", "🔍", "🚀", "⚡", "🔥", "❄️", "🟢",
          "🔴", "🟡", "⭐", "❤️", "🤖", "🐧", "🍓", "🧠", "📡", "🛡️"]
+
+# Bilder für Buttons ohne eigenes Logo: (Stichwort, Bild). Reihenfolge zählt.
+KEYWORD_IMAGES = [
+    ("shutdown", "builtin:power"), ("poweroff", "builtin:power"), ("ausschalten", "builtin:power"),
+    ("reboot", "builtin:restart"), ("neustart", "builtin:restart"),
+    ("docker restart", "builtin:restart"),
+    ("docker stop", "builtin:stop"), (" stop", "builtin:stop"),
+    ("docker start", "builtin:play"), (" start", "builtin:play"),
+    ("apt upgrade", "builtin:update"), ("apt update", "builtin:update"), ("update", "builtin:update"),
+    ("miner", "builtin:pickaxe"), ("mining", "builtin:pickaxe"),
+    ("x-terminal-emulator", "builtin:console"), ("lxterminal", "builtin:console"),
+    ("terminal", "builtin:console"),
+    ("pcmanfm", "builtin:folder"), ("dateien", "builtin:folder"), ("files", "builtin:folder"),
+    ("temperatur", "builtin:thermometer"), ("vcgencmd", "builtin:thermometer"),
+    ("musik", "builtin:music"), ("music", "builtin:music"), ("vlc", "builtin:television"),
+]
+TYPE_IMAGES = {"web": "builtin:web", "app": "builtin:application", "cmd": "builtin:cog"}
 
 TYPES = [("web", "🌐 Webseite"), ("app", "🚀 Programm"), ("cmd", "⚡ Befehl")]
 
@@ -241,20 +259,21 @@ def default_config():
         "columns": 0,  # 0 = automatisch
         "rows": 0,     # 0 = automatisch
         "spotify_added": True,
+        "auto_images_done": True,
         "buttons": [
             b("Spotify", "🎵", logo_file("spotify"), "#1db954", "app", SPOTIFY_CMD),
             b("Portainer", "🐳", logo_file("portainer"), "#2563eb", "web",
               "http://192.168.2.147:9003"),
             b("Proxmox", "🖥️", logo_file("proxmox"), "#ea580c", "web",
               "https://192.168.2.10:8006"),
-            b("Terminal", "💻", "theme:lxterminal", "#0d9488", "app", "lxterminal"),
-            b("Dateien", "📁", "theme:system-file-manager", "#ca8a04", "app", "pcmanfm"),
+            b("Terminal", "💻", "builtin:console", "#0d9488", "app", "lxterminal"),
+            b("Dateien", "📁", "builtin:folder", "#ca8a04", "app", "pcmanfm"),
             b("Container", "📦", logo_file("docker"), "#9333ea", "cmd",
               "docker ps --format '{{.Names}}' | paste -sd ',' | sed 's/,/, /g'"),
-            b("Miner Start", "⛏️", "", "#16a34a", "cmd", "docker start crypto-miner"),
-            b("Miner Stop", "⏹️", "", "#dc2626", "cmd", "docker stop crypto-miner", True),
-            b("Neustart", "🔄", "", "#475569", "cmd", "sudo reboot", True),
-            b("Ausschalten", "🔌", "", "#dc2626", "cmd", "sudo shutdown -h now", True),
+            b("Miner Start", "⛏️", "builtin:play", "#16a34a", "cmd", "docker start crypto-miner"),
+            b("Miner Stop", "⏹️", "builtin:stop", "#dc2626", "cmd", "docker stop crypto-miner", True),
+            b("Neustart", "🔄", "builtin:restart", "#475569", "cmd", "sudo reboot", True),
+            b("Ausschalten", "🔌", "builtin:power", "#dc2626", "cmd", "sudo shutdown -h now", True),
         ],
     }
 
@@ -286,7 +305,7 @@ def load_config():
 
     cfg.pop("fullscreen", None)  # alte Einstellung (Version 1.0/1.1)
     for key, value in defaults.items():
-        if key not in ("buttons", "spotify_added"):
+        if key not in ("buttons", "spotify_added", "auto_images_done"):
             cfg.setdefault(key, value)
     cfg.setdefault("buttons", [])
     if not cfg.get("spotify_added"):
@@ -408,7 +427,44 @@ def _find_icon_file(name):
 def image_path(image):
     if not image or image.startswith("theme:"):
         return None
+    if image.startswith("builtin:"):
+        return os.path.join(BUILTIN_DIR, image[8:] + ".png")
     return image if os.path.isabs(image) else os.path.join(ICON_DIR, image)
+
+
+def builtin_icons():
+    try:
+        return sorted(f[:-4] for f in os.listdir(BUILTIN_DIR) if f.endswith(".png"))
+    except OSError:
+        return []
+
+
+def _slug(text):
+    return re.sub(r"[^a-z0-9]+", "-", (text or "").lower()).strip("-")
+
+
+def auto_image(btn, logo_names):
+    """Sucht ein passendes Bild: erst ein echtes Logo, dann ein Symbol, sonst ein Standardbild."""
+    typ = btn.get("type", "web")
+    name = btn.get("name", "")
+    target = btn.get("target", "")
+    text = f" {name} {target} ".lower()
+    names = set(logo_names or ())
+
+    candidates = [_slug(name), _slug(name.split(" ")[0]) if " " in name else ""]
+    if typ == "app":
+        try:
+            parts = shlex.split(target)
+        except ValueError:
+            parts = []
+        if parts:
+            candidates.append(_slug(os.path.basename(parts[-1] if parts[0] in ("x-terminal-emulator", "sh") else parts[0])))
+    logo = next((c for c in candidates if c and len(c) >= 3 and c in names), None)
+
+    keyword = next((img for kw, img in KEYWORD_IMAGES if kw in text), None)
+    if typ == "cmd":
+        return keyword or (logo_file(logo) if logo else None) or TYPE_IMAGES["cmd"]
+    return (logo_file(logo) if logo else None) or keyword or TYPE_IMAGES.get(typ, "builtin:star")
 
 
 def image_pixmap(image, size):
@@ -993,6 +1049,7 @@ class EditorPage(QWidget):
         self.image = ""
         self.color = COLORS[0]
         self.typ = "web"
+        self.icon_chosen = False
         self.desktop_apps = None
 
         root = QVBoxLayout(self)
@@ -1094,8 +1151,13 @@ class EditorPage(QWidget):
     # -- Auswahlflächen aufbauen -------------------------------------------
 
     def _build_symbol_panel(self):
-        self.sym_panel = Panel([("emoji", "😀 Emoji"), ("logo", "🔍 Logo suchen"),
-                                ("own", "🖼 Eigene Bilder")], self)
+        self.sym_panel = Panel([("builtin", "⚪ Symbole"), ("logo", "🔍 Logo suchen"),
+                                ("emoji", "😀 Emoji"), ("own", "🖼 Eigene")], self)
+        self.builtin_grid = ChoiceGrid(60, 54, 36)
+        self.builtin_grid.set_items([{"key": n, "label": " ", "image": f"builtin:{n}"}
+                                     for n in builtin_icons()])
+        self.builtin_grid.chosen.connect(self._choose_builtin)
+        self.sym_panel.add_page("builtin", self.builtin_grid)
         self.emoji_grid = ChoiceGrid(52, 46)
         self.emoji_grid.set_items([{"key": e, "emoji": e} for e in ICONS])
         self.emoji_grid.chosen.connect(self._choose_emoji)
@@ -1157,8 +1219,17 @@ class EditorPage(QWidget):
     # -- Symbole -----------------------------------------------------------
 
     def open_symbols(self):
-        tab = "logo" if self.image.startswith("logo-") else "emoji"
+        tab = "builtin"
+        if self.image.startswith("logo-"):
+            tab = "logo"
+        elif not self.image and self.icon_chosen:
+            tab = "emoji"
         self._show_panel(self.sym_panel, tab)
+
+    def _choose_builtin(self, name):
+        self.sym_panel.hide()
+        self.kb.target = self.name_edit
+        self._set_image(f"builtin:{name}")
 
     def _symbol_tab(self, key):
         if key == "logo":
@@ -1232,6 +1303,7 @@ class EditorPage(QWidget):
         self.sym_panel.hide()
         self.kb.target = self.name_edit
         self.icon = emoji
+        self.icon_chosen = True
         self._set_image("")
 
     def _set_image(self, image):
@@ -1266,7 +1338,22 @@ class EditorPage(QWidget):
                                      path and g.set_image(k, logo_file(s)))
         elif key == "pi":
             if self.desktop_apps is None:
-                self.desktop_apps = scan_desktop_apps()
+                apps = [{"name": "Spotify", "target": SPOTIFY_CMD, "image": logo_file("spotify")}]
+                apps += [a for a in scan_desktop_apps() if a["name"].lower() != "spotify"]
+                names = self.logos.names
+                for a in apps:
+                    if a["image"].startswith("logo-") or image_pixmap(a["image"], 40) is None:
+                        if not a["image"].startswith("logo-"):
+                            a["image"] = auto_image({"type": "app", "name": a["name"],
+                                                     "target": a["target"]}, names)
+                self.desktop_apps = apps
+                if not names:
+                    self.logos.ensure_index()
+            for i, a in enumerate(self.desktop_apps):
+                if a["image"].startswith("logo-") and not os.path.isfile(image_path(a["image"])):
+                    slug = a["image"][5:-4]
+                    self.logos.fetch(slug, lambda path, k=i, img=a["image"], g=self.app_grid:
+                                     path and g.set_image(k, img))
             if not self.desktop_apps:
                 self.app_grid.set_message("Keine installierten Programme gefunden.")
             else:
@@ -1298,6 +1385,7 @@ class EditorPage(QWidget):
         self.set_type("app")
         self.target_edit.setText(app["target"])
         self.icon = "🚀"
+        self.set_color("#1db954" if app["name"] == "Spotify" else self.color)
         self._set_image(app["image"])
         self.kb.target = self.name_edit
 
@@ -1310,6 +1398,7 @@ class EditorPage(QWidget):
         self.name_edit.setText(d.get("name", ""))
         self.target_edit.setText(d.get("target", ""))
         self.icon = d.get("icon") or "⭐"
+        self.icon_chosen = bool(data) and not d.get("image")
         self._set_image(d.get("image") or "")
         self.set_color(d.get("color") or COLORS[0])
         self.set_type(d.get("type") or "web")
@@ -1371,6 +1460,12 @@ class EditorPage(QWidget):
             return
         if self.typ == "web":
             target = normalize_url(target)
+        if not self.image and not self.icon_chosen:
+            self.image = auto_image({"type": self.typ, "name": name, "target": target},
+                                    self.logos.names)
+            if self.image.startswith("logo-"):
+                self.logos.fetch(self.image[5:-4], lambda path: path and
+                                 self.window().home.schedule_rebuild())
         out = dict(self.data or {})
         out.update(
             id=out.get("id") or new_id(),
@@ -1973,6 +2068,9 @@ class MainWindow(QMainWindow):
         self._reaper.start(5000)
 
         self._fetch_missing_logos()
+        if not cfg.get("auto_images_done"):
+            self.logos.index_changed.connect(self._auto_images)
+            QTimer.singleShot(200, self.logos.ensure_index)
 
         # Musik-Leiste
         self.media = MediaWatcher(self)
@@ -1983,6 +2081,30 @@ class MainWindow(QMainWindow):
         # Browser-Teil kurz nach dem Start im Hintergrund vorladen
         if cfg.get("preload_web", True):
             QTimer.singleShot(700, self.web.warmup)
+
+    def _auto_images(self, error):
+        """Einmalig: allen Buttons ohne Bild ein passendes Logo oder Symbol geben."""
+        try:
+            self.logos.index_changed.disconnect(self._auto_images)
+        except (TypeError, RuntimeError):
+            pass
+        changed = False
+        for btn in self.cfg.get("buttons", []):
+            img = btn.get("image") or ""
+            ok = img.startswith("logo-") or (img and image_pixmap(img, 32) is not None)
+            if not ok:
+                btn["image"] = auto_image(btn, self.logos.names)
+                changed = True
+        if not error:
+            self.cfg["auto_images_done"] = True
+            changed = True
+        if changed:
+            try:
+                save_config(self.cfg)
+            except OSError:
+                pass
+            self._fetch_missing_logos()
+            self.home.schedule_rebuild()
 
     def _media_changed(self, status, artist, title):
         was_visible = self.home.media.isVisible()
