@@ -41,7 +41,7 @@ import uuid
 from datetime import datetime
 from urllib.parse import parse_qs, urlencode, urlparse
 
-__version__ = "2.2.0"
+__version__ = "3.0.0"
 
 # Touch-Gesten (Wischen/Zoomen) in Webseiten erlauben
 _flags = os.environ.get("QTWEBENGINE_CHROMIUM_FLAGS", "")
@@ -53,26 +53,30 @@ os.environ["QTWEBENGINE_CHROMIUM_FLAGS"] = _flags.strip()
 
 try:
     from PyQt6.QtCore import (Qt, QUrl, QTimer, QProcess, QProcessEnvironment, QObject, QRect,
-                              QSize, QStandardPaths, QEvent, QCoreApplication, pyqtSignal)
-    from PyQt6.QtGui import QColor, QIcon, QPixmap, QKeyEvent
+                              QSize, QStandardPaths, QEvent, QCoreApplication, QPoint,
+                              QPropertyAnimation, QEasingCurve, pyqtSignal)
+    from PyQt6.QtGui import (QColor, QIcon, QPixmap, QKeyEvent, QPainter, QPainterPath, QPen, QBrush,
+                             QLinearGradient, QRadialGradient, QFont, QFontMetrics)
     from PyQt6.QtWidgets import (
         QApplication, QMainWindow, QWidget, QStackedWidget, QVBoxLayout,
         QHBoxLayout, QGridLayout, QPushButton, QLabel, QLineEdit, QFrame,
         QSizePolicy, QCheckBox, QButtonGroup, QScrollArea, QScroller, QToolButton,
-        QSlider, QProgressBar,
+        QSlider, QProgressBar, QAbstractButton,
     )
     from PyQt6.QtNetwork import QNetworkAccessManager, QNetworkRequest, QNetworkReply, QTcpSocket
     QT6 = True
 except ImportError:
     try:
         from PyQt5.QtCore import (Qt, QUrl, QTimer, QProcess, QProcessEnvironment, QObject, QRect,
-                                  QSize, QStandardPaths, QEvent, QCoreApplication, pyqtSignal)
-        from PyQt5.QtGui import QColor, QIcon, QPixmap, QKeyEvent
+                                  QSize, QStandardPaths, QEvent, QCoreApplication, QPoint,
+                                  QPropertyAnimation, QEasingCurve, pyqtSignal)
+        from PyQt5.QtGui import (QColor, QIcon, QPixmap, QKeyEvent, QPainter, QPainterPath, QPen, QBrush,
+                                 QLinearGradient, QRadialGradient, QFont, QFontMetrics)
         from PyQt5.QtWidgets import (
             QApplication, QMainWindow, QWidget, QStackedWidget, QVBoxLayout,
             QHBoxLayout, QGridLayout, QPushButton, QLabel, QLineEdit, QFrame,
             QSizePolicy, QCheckBox, QButtonGroup, QScrollArea, QScroller, QToolButton,
-            QSlider, QProgressBar,
+            QSlider, QProgressBar, QAbstractButton,
         )
         from PyQt5.QtNetwork import QNetworkAccessManager, QNetworkRequest, QNetworkReply, QTcpSocket
         QT6 = False
@@ -114,6 +118,20 @@ KEY_RETURN = _enum(Qt, "Key", "Key_Return")
 NO_MODIFIER = _enum(Qt, "KeyboardModifier", "NoModifier")
 EV_KEY_PRESS = _enum(QEvent, "Type", "KeyPress")
 EV_KEY_RELEASE = _enum(QEvent, "Type", "KeyRelease")
+LEFT_BUTTON = _enum(Qt, "MouseButton", "LeftButton")
+ANTIALIAS = _enum(QPainter, "RenderHint", "Antialiasing")
+
+
+def _global_pos(event):
+    if hasattr(event, "globalPosition"):
+        return event.globalPosition().toPoint()
+    return event.globalPos()
+
+
+def _local_pos(event):
+    if hasattr(event, "position"):
+        return event.position().toPoint()
+    return event.pos()
 CTRL_MOD = _enum(Qt, "KeyboardModifier", "ControlModifier")
 AA_SHARE_GL = _enum(Qt, "ApplicationAttribute", "AA_ShareOpenGLContexts")
 PLAIN_TEXT = _enum(Qt, "TextFormat", "PlainText")
@@ -342,6 +360,7 @@ def default_config():
         "start_fullscreen": False,  # True = beim Start gleich im Vollbild
         "hide_cursor": True,        # Mauszeiger im Vollbild ausblenden
         "web_zoom": 0.8,
+        "dashboard": {"enabled": True, "city": "Rostock"},  # Startseite im PhoneBox-Stil
         "preload_web": True,  # Browser-Teil im Hintergrund vorladen (schnelleres Öffnen)
         "media_bar": True,    # Musik-Leiste (Spotify & Co.) anzeigen
         "columns": 0,  # 0 = automatisch
@@ -350,10 +369,11 @@ def default_config():
         "auto_images_done": True,
         "widgets_added": True,
         "phonebox_added": True,
+        "dashboard_v3": True,
         "buttons": [{"id": new_id(), "name": "PhoneBox", "icon": "📱",
                      "image": "builtin:monitor-dashboard", "color": "#7c3aed", "type": "web",
                      "target": PHONEBOX_URL, "confirm": False, "size": "2x1", "kiosk": True,
-                     "zoom": 1.0}] + default_widgets() + [
+                     "zoom": 1.0}] + default_widgets()[3:] + [
             b("Spotify", "🎵", logo_file("spotify"), "#1db954", "spotify", "spotify"),
             b("Portainer", "🐳", logo_file("portainer"), "#2563eb", "web",
               "http://192.168.2.147:9003"),
@@ -443,7 +463,7 @@ def load_config():
     cfg.pop("fullscreen", None)  # alte Einstellung (Version 1.0/1.1)
     for key, value in defaults.items():
         if key not in ("buttons", "spotify_added", "auto_images_done", "widgets_added",
-                       "phonebox_added"):
+                       "phonebox_added", "dashboard_v3"):
             cfg.setdefault(key, value)
     cfg.setdefault("buttons", [])
     if not cfg.get("spotify_added"):
@@ -471,6 +491,21 @@ def load_config():
         # Ab Version 2.0: Dashboard-Widgets vorne einfügen
         cfg["buttons"][0:0] = default_widgets()
         cfg["widgets_added"] = True
+        try:
+            save_config(cfg)
+        except OSError:
+            pass
+    if not cfg.get("dashboard_v3"):
+        # Ab Version 3.0 zeigt die Startseite Uhr, Pi-Status und Wetter –
+        # die automatisch angelegten Kacheln dafür wären doppelt
+        duplicates = {("Uhr", "clock"), ("Pi-Status", "stats"), ("Wetter", "weather")}
+        if (cfg.get("dashboard") or {}).get("enabled", True):
+            for b in cfg["buttons"]:
+                if (b.get("name"), b.get("type")) == ("Wetter", "weather") and str(b.get("target", "")).strip():
+                    cfg["dashboard"]["city"] = str(b["target"]).strip()   # Ort vom Wetter-Widget übernehmen
+            cfg["buttons"] = [b for b in cfg["buttons"]
+                              if (b.get("name"), b.get("type")) not in duplicates]
+        cfg["dashboard_v3"] = True
         try:
             save_config(cfg)
         except OSError:
@@ -917,6 +952,14 @@ class Tile(QPushButton):
         lay.addWidget(self.sub_lbl)
         lay.addStretch(1)
         self._restyle()
+        self._held = False
+        self._timer = QTimer(self)
+        self._timer.setSingleShot(True)
+        self._timer.setInterval(650)
+        self._timer.timeout.connect(self._on_hold)
+        self.pressed.connect(self._on_press)
+        self.released.connect(self._timer.stop)
+        self.clicked.connect(self._on_click)
 
     def _restyle(self):
         base = QColor("#b91c1c" if self.alert else self.base_color)
@@ -951,15 +994,6 @@ class Tile(QPushButton):
             self.name_lbl.setStyleSheet(f"font-size: {main}px; font-weight: 700; color: white;")
             sub = max(12, min(18, int(h * 0.09)))
             self.sub_lbl.setStyleSheet(f"font-size: {sub}px; color: rgba(255,255,255,0.88);")
-
-        self._held = False
-        self._timer = QTimer(self)
-        self._timer.setSingleShot(True)
-        self._timer.setInterval(650)
-        self._timer.timeout.connect(self._on_hold)
-        self.pressed.connect(self._on_press)
-        self.released.connect(self._timer.stop)
-        self.clicked.connect(self._on_click)
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
@@ -1840,8 +1874,10 @@ class EditorPage(QWidget):
 class MediaWatcher(QObject):
     """Hört mit „playerctl --follow“ mit, was gerade läuft – ohne ständiges Abfragen."""
     changed = pyqtSignal(str, str, str)  # Status, Interpret, Titel ("" = nichts läuft)
+    details = pyqtSignal(dict)           # alles: Status, Titel, Interpret, Album, Cover, Länge, Player
 
     SEP = "\x1f"
+    FIELDS = ["status", "artist", "title", "album", "artUrl", "length", "player"]
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -1860,7 +1896,8 @@ class MediaWatcher(QObject):
         proc.readyReadStandardOutput.connect(self._read)
         proc.errorOccurred.connect(self._error)
         proc.finished.connect(self._finished)
-        fmt = self.SEP.join(["{{status}}", "{{artist}}", "{{title}}"])
+        fmt = self.SEP.join(["{{status}}", "{{artist}}", "{{title}}", "{{album}}",
+                             "{{mpris:artUrl}}", "{{mpris:length}}", "{{playerName}}"])
         proc.start("playerctl", [f"--player={MEDIA_PLAYERS}", "--follow", "metadata", "--format", fmt])
         self.proc = proc
 
@@ -1868,15 +1905,20 @@ class MediaWatcher(QObject):
         if self.proc is None:
             return
         self._buf += bytes(self.proc.readAllStandardOutput())
+        if len(self._buf) > 1_000_000:
+            self._buf = b""
         *lines, self._buf = self._buf.split(b"\n")
         if not lines:
             return
-        last = lines[-1].decode("utf-8", errors="replace")
-        parts = last.split(self.SEP)
-        if len(parts) < 3 or not (parts[1] or parts[2]):
+        parts = lines[-1].decode("utf-8", errors="replace").split(self.SEP)
+        parts += [""] * (len(self.FIELDS) - len(parts))
+        info = dict(zip(self.FIELDS, parts))
+        if not (info["artist"] or info["title"]):
             self.changed.emit("", "", "")
-        else:
-            self.changed.emit(parts[0], parts[1], parts[2])
+            self.details.emit({})
+            return
+        self.changed.emit(info["status"], info["artist"], info["title"])
+        self.details.emit(info)
 
     def _error(self, err):
         if err == FAILED_TO_START:
@@ -1903,6 +1945,7 @@ class MediaWatcher(QObject):
 
 class MediaBar(QFrame):
     action = pyqtSignal(str)
+    media_changed = pyqtSignal(bool)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -1922,17 +1965,19 @@ class MediaBar(QFrame):
             if action == "play-pause":
                 self.play_btn = btn
         self._text = ""
+        self.has_media = False
         self.hide()
 
     def update_media(self, status, artist, title):
-        if not (artist or title):
-            self.hide()
-            return
-        text = " – ".join(x for x in (artist, title) if x)
-        self._text = ("🎵 " if status == "Playing" else "⏸ ") + text
-        self.play_btn.setText("⏸" if status == "Playing" else "▶")
-        self._elide()
-        self.show()
+        had = self.has_media
+        self.has_media = bool(artist or title)
+        if self.has_media:
+            text = " – ".join(x for x in (artist, title) if x)
+            self._text = ("🎵 " if status == "Playing" else "⏸ ") + text
+            self.play_btn.setText("⏸" if status == "Playing" else "▶")
+            self._elide()
+        if had != self.has_media:
+            self.media_changed.emit(self.has_media)
 
     def _elide(self):
         width = max(50, self.label.width())
@@ -1944,7 +1989,875 @@ class MediaBar(QFrame):
 
 
 # ---------------------------------------------------------------------------
-# Startseite mit Kachel-Raster
+# Dashboard im PhoneBox-Stil (Seite 1 der Startseite)
+# ---------------------------------------------------------------------------
+
+class HoldButton(QPushButton):
+    """Flächiger Knopf mit Antippen und langem Drücken."""
+    tapped = pyqtSignal()
+    held = pyqtSignal()
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setFocusPolicy(NO_FOCUS)
+        self.setStyleSheet("QPushButton { background: transparent; border: none; text-align: left; }"
+                           "QPushButton:pressed { background: rgba(255,255,255,18); border-radius: 14px; }")
+        self._held = False
+        self._timer = QTimer(self)
+        self._timer.setSingleShot(True)
+        self._timer.setInterval(650)
+        self._timer.timeout.connect(self._on_hold)
+        self.pressed.connect(lambda: (setattr(self, "_held", False), self._timer.start()))
+        self.released.connect(self._timer.stop)
+        self.clicked.connect(lambda: (self._timer.stop(), (not self._held) and self.tapped.emit()))
+
+    def _on_hold(self):
+        if self.isDown():
+            self._held = True
+            self.setDown(False)
+            self.held.emit()
+
+
+class Sparkline(QWidget):
+    """Kleine Verlaufskurve mit weicher Füllung."""
+
+    def __init__(self, color, fixed_max=None, parent=None):
+        super().__init__(parent)
+        self.color = QColor(color)
+        self.fixed_max = fixed_max
+        self.values = []
+        self.setAttribute(WA_MOUSE_TRANSPARENT, True)
+
+    def set_values(self, values):
+        self.values = list(values)[-60:]
+        self.update()
+
+    def paintEvent(self, _event):
+        if len(self.values) < 2:
+            return
+        p = QPainter(self)
+        p.setRenderHint(ANTIALIAS)
+        w, h = self.width(), self.height()
+        top = self.fixed_max or max(max(self.values), 1e-6) * 1.15
+        n = len(self.values)
+        path = QPainterPath()
+        for i, v in enumerate(self.values):
+            x = w * i / (n - 1)
+            y = h - (h - 2) * max(0.0, min(1.0, v / top)) - 1
+            if i == 0:
+                path.moveTo(x, y)
+            else:
+                path.lineTo(x, y)
+        fill = QPainterPath(path)
+        fill.lineTo(w, h)
+        fill.lineTo(0, h)
+        fill.closeSubpath()
+        grad = QLinearGradient(0, 0, 0, h)
+        c1 = QColor(self.color)
+        c1.setAlpha(110)
+        c2 = QColor(self.color)
+        c2.setAlpha(0)
+        grad.setColorAt(0, c1)
+        grad.setColorAt(1, c2)
+        p.fillPath(fill, QBrush(grad))
+        pen = QPen(self.color)
+        pen.setWidthF(1.6)
+        p.setPen(pen)
+        p.drawPath(path)
+        p.end()
+
+
+class StatTile(QFrame):
+    """Kachel wie bei PhoneBox: Titel, großer Wert, Zusatzzeile, Verlaufskurve."""
+
+    def __init__(self, title, color, fixed_max=100, parent=None):
+        super().__init__(parent)
+        self.setObjectName("stat")
+        self.setStyleSheet("#stat { background: rgba(30,41,59,150); border: 1px solid rgba(255,255,255,18);"
+                           " border-radius: 16px; }")
+        v = QVBoxLayout(self)
+        v.setContentsMargins(12, 8, 12, 0)
+        v.setSpacing(0)
+        self.title = plain_label(title, f"font-size: 12px; font-weight: 800; letter-spacing: 2px; color: {color};")
+        self.value = QLabel()
+        self.value.setTextFormat(_enum(Qt, "TextFormat", "RichText"))
+        self.sub = plain_label("", "font-size: 12px; color: #cbd5e1;")
+        self.spark = Sparkline(color, fixed_max)
+        self.spark.setMinimumHeight(18)
+        v.addWidget(self.title)
+        v.addWidget(self.value)
+        v.addWidget(self.sub)
+        v.addWidget(self.spark, 1)
+
+    def set(self, value, unit="", sub=""):
+        size = max(20, min(40, int(self.height() * 0.30))) if self.height() > 0 else 30
+        self.value.setText(f"<span style='font-size:{size}px; font-weight:700; color:white'>{value}</span>"
+                           f"<span style='font-size:{int(size * 0.5)}px; color:#e2e8f0'> {unit}</span>")
+        self.sub.setText(sub)
+
+
+class BarRow(QWidget):
+    """Zeile mit Name, Wert und schmalem Balken (Arbeitsspeicher-Karte)."""
+
+    def __init__(self, name, color, parent=None):
+        super().__init__(parent)
+        v = QVBoxLayout(self)
+        v.setContentsMargins(0, 0, 0, 0)
+        v.setSpacing(3)
+        h = QHBoxLayout()
+        self.name = plain_label(name, "font-size: 13px; color: #e2e8f0;")
+        self.val = plain_label("", "font-size: 13px; color: #cbd5e1;")
+        h.addWidget(self.name)
+        h.addStretch(1)
+        h.addWidget(self.val)
+        v.addLayout(h)
+        self.bar = QProgressBar()
+        self.bar.setTextVisible(False)
+        self.bar.setRange(0, 1000)
+        self.bar.setFixedHeight(5)
+        self.bar.setStyleSheet("QProgressBar { background: rgba(255,255,255,30); border: none; border-radius: 2px; }"
+                               f"QProgressBar::chunk {{ background: {color}; border-radius: 2px; }}")
+        v.addWidget(self.bar)
+
+    def set(self, fraction, text):
+        self.bar.setValue(int(max(0.0, min(1.0, fraction or 0.0)) * 1000))
+        self.val.setText(text)
+
+
+class CoverArt(QWidget):
+    """Albumcover mit runden Ecken (oder ♪ auf Farbverlauf)."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.pm = None
+        self.accent = QColor("#14b8a6")
+
+    def set_pixmap(self, pm, accent):
+        self.pm = pm
+        self.accent = accent
+        self.update()
+
+    def paintEvent(self, _event):
+        p = QPainter(self)
+        p.setRenderHint(ANTIALIAS)
+        side = min(self.width(), self.height())
+        x = (self.width() - side) / 2
+        y = (self.height() - side) / 2
+        path = QPainterPath()
+        path.addRoundedRect(x, y, side, side, side * 0.07, side * 0.07)
+        p.setClipPath(path)
+        if self.pm is not None and not self.pm.isNull():
+            scaled = self.pm.scaled(int(side), int(side), KEEP_ASPECT_EXPAND, SMOOTH)
+            p.drawPixmap(int(x), int(y), scaled)
+        else:
+            grad = QLinearGradient(x, y, x + side, y + side)
+            grad.setColorAt(0, QColor("#2dd4bf"))
+            grad.setColorAt(1, QColor("#0f766e"))
+            p.fillPath(path, QBrush(grad))
+            p.setPen(QColor("white"))
+            font = p.font()
+            font.setPixelSize(int(side * 0.16))
+            p.setFont(font)
+            p.drawText(int(x), int(y), int(side), int(side), int(_ival(ALIGN_CENTER)), "♪")
+        p.end()
+
+
+def fit_lines(label, text, sizes, max_lines, bold=True):
+    """Text in höchstens max_lines Zeilen bringen: erst kleinere Schrift, dann mit „…“ kürzen."""
+    width = label.width() if label.width() > 40 else 220
+    chosen = None
+    for size in sizes:
+        font = QFont(label.font())
+        font.setPixelSize(size)
+        font.setBold(bold)
+        fm = QFontMetrics(font)
+        lines, rest = [], text.split()
+        while rest and len(lines) < max_lines:
+            line = rest.pop(0)
+            while rest and fm.horizontalAdvance(line + " " + rest[0]) <= width:
+                line += " " + rest.pop(0)
+            lines.append(line)
+        cut = bool(rest) or any(fm.horizontalAdvance(x) > width for x in lines)
+        chosen = (size, fm, lines, rest, cut)
+        if not cut:
+            break
+    size, fm, lines, rest, cut = chosen
+    if cut and lines:
+        last = " ".join([lines[-1]] + rest)
+        lines[-1] = fm.elidedText(last, _enum(Qt, "TextElideMode", "ElideRight"), width)
+        lines = [fm.elidedText(x, _enum(Qt, "TextElideMode", "ElideRight"), width) for x in lines]
+    return size, "\n".join(lines)
+
+
+class MediaCard(QFrame):
+    """Große Medien-Karte: Cover, Titel, Fortschritt, Steuerung und Lautstärke."""
+    action = pyqtSignal(str)
+    volume_set = pyqtSignal(int)
+    accent_changed = pyqtSignal(QColor)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setObjectName("mediacard")
+        self.info = None
+        self.cover_key = None
+        self.images = ImageLoader(self)
+        self.accent = QColor("#14b8a6")
+        self._volume_busy = False
+        self._apply_bg()
+
+        v = QVBoxLayout(self)
+        v.setContentsMargins(16, 14, 16, 10)
+        v.setSpacing(6)
+        top = QHBoxLayout()
+        top.setSpacing(16)
+        self.cover = CoverArt()
+        self.cover.setMinimumSize(90, 90)
+        top.addWidget(self.cover, 5)
+        texts = QVBoxLayout()
+        texts.addStretch(1)
+        self.kicker = plain_label("MEDIEN", "font-size: 12px; font-weight: 800; letter-spacing: 2px; color: #5eead4;")
+        self.title = plain_label("Es läuft nichts", "font-size: 26px; font-weight: 800; color: white;")
+        self.sub = plain_label("▶ drücken zum Fortsetzen", "font-size: 16px; color: #e2e8f0;")
+        for lbl in (self.title, self.sub):
+            lbl.setWordWrap(True)
+            lbl.setMinimumWidth(10)
+        self._texts = ("Es läuft nichts", "▶ drücken zum Fortsetzen")
+        texts.addWidget(self.kicker)
+        texts.addWidget(self.title)
+        texts.addWidget(self.sub)
+        texts.addStretch(1)
+        top.addLayout(texts, 6)
+        v.addLayout(top, 1)
+
+        self.bar = QProgressBar()
+        self.bar.setTextVisible(False)
+        self.bar.setRange(0, 1000)
+        self.bar.setFixedHeight(4)
+        self.bar.setStyleSheet("QProgressBar { background: rgba(255,255,255,40); border: none; border-radius: 2px; }"
+                               "QProgressBar::chunk { background: white; border-radius: 2px; }")
+        v.addWidget(self.bar)
+        times = QHBoxLayout()
+        self.pos_lbl = plain_label("0:00", "font-size: 11px; color: #cbd5e1;")
+        self.len_lbl = plain_label("0:00", "font-size: 11px; color: #cbd5e1;")
+        times.addWidget(self.pos_lbl)
+        times.addStretch(1)
+        times.addWidget(self.len_lbl)
+        v.addLayout(times)
+
+        ctrl = QHBoxLayout()
+        ctrl.setSpacing(8)
+        flat = "font-size: 20px; padding: 0; background: transparent; color: white;"
+        prev_btn = touch_button("⏮", 44, flat)
+        self.play_btn = touch_button("▶", 52, "font-size: 22px; padding: 0; background: white; color: #0f172a;"
+                                     " border-radius: 26px;")
+        next_btn = touch_button("⏭", 44, flat)
+        prev_btn.setFixedWidth(44)
+        next_btn.setFixedWidth(44)
+        self.play_btn.setFixedSize(52, 52)
+        prev_btn.clicked.connect(lambda: self.action.emit("previous"))
+        self.play_btn.clicked.connect(lambda: self.action.emit("play-pause"))
+        next_btn.clicked.connect(lambda: self.action.emit("next"))
+        ctrl.addWidget(prev_btn)
+        ctrl.addWidget(self.play_btn)
+        ctrl.addWidget(next_btn)
+        ctrl.addSpacing(10)
+        ctrl.addWidget(plain_label("🔈", "font-size: 15px;"))
+        self.volume = QSlider(HORIZONTAL)
+        self.volume.setRange(0, 100)
+        self.volume.setFixedHeight(30)
+        self.volume.setStyleSheet(
+            "QSlider::groove:horizontal { height: 4px; background: rgba(255,255,255,50); border-radius: 2px; }"
+            "QSlider::sub-page:horizontal { background: white; border-radius: 2px; }"
+            "QSlider::handle:horizontal { background: white; width: 20px; margin: -8px 0; border-radius: 10px; }")
+        self.volume.sliderPressed.connect(lambda: setattr(self, "_volume_busy", True))
+        self.volume.sliderReleased.connect(self._volume_released)
+        self.volume.valueChanged.connect(lambda val: self.vol_lbl.setText(str(val)))
+        ctrl.addWidget(self.volume, 1)
+        self.vol_lbl = plain_label("–", "font-size: 13px; color: #e2e8f0;")
+        self.vol_lbl.setFixedWidth(28)
+        ctrl.addWidget(self.vol_lbl)
+        v.addLayout(ctrl)
+
+        self._tick = QTimer(self)
+        self._tick.timeout.connect(self._update_progress)
+        self._tick.start(500)
+
+    def _fit_texts(self):
+        title, sub = self._texts
+        size, text = fit_lines(self.title, title, (26, 22, 19, 17), 2)
+        self.title.setStyleSheet(f"font-size: {size}px; font-weight: 800; color: white;")
+        self.title.setText(text)
+        size, text = fit_lines(self.sub, sub, (16, 14), 2, bold=False)
+        self.sub.setStyleSheet(f"font-size: {size}px; color: #e2e8f0;")
+        self.sub.setText(text)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        QTimer.singleShot(0, self._fit_texts)
+
+    def _apply_bg(self):
+        dark = QColor(self.accent).darker(260)
+        self.setStyleSheet(
+            "#mediacard { border-radius: 20px; border: 1px solid rgba(255,255,255,22);"
+            f" background: qlineargradient(x1:0, y1:0, x2:1, y2:1, stop:0 {dark.name()},"
+            " stop:1 rgba(15,23,42,235)); }")
+
+    def _volume_released(self):
+        self._volume_busy = False
+        self.volume_set.emit(self.volume.value())
+
+    def set_volume(self, percent):
+        if percent is not None and not self._volume_busy:
+            self.volume.blockSignals(True)
+            self.volume.setValue(int(percent))
+            self.volume.blockSignals(False)
+            self.vol_lbl.setText(str(int(percent)))
+
+    def set_media(self, info):
+        """info: dict mit title, artist, album, cover, playing, duration, progress, stamp, source."""
+        self.info = info
+        if not info or not info.get("title"):
+            self.kicker.setText("MEDIEN")
+            self._texts = ("Es läuft nichts", "▶ drücken zum Fortsetzen")
+            self._fit_texts()
+            self.play_btn.setText("▶")
+            self._set_cover(None)
+            self._update_progress()
+            return
+        source = {"spotify": "SPOTIFY"}.get(info.get("source"), (info.get("player") or "MEDIEN").upper())
+        self.kicker.setText(source[:24])
+        sub = " · ".join(x for x in (info.get("artist"), info.get("album")) if x)
+        self._texts = (info.get("title", ""), sub)
+        self._fit_texts()
+        self.play_btn.setText("⏸" if info.get("playing") else "▶")
+        self._set_cover(info.get("cover") or None)
+        self._update_progress()
+
+    def _set_cover(self, url):
+        if url == self.cover_key:
+            return
+        self.cover_key = url
+        if not url:
+            self.cover.set_pixmap(None, QColor("#14b8a6"))
+            self._set_accent(QColor("#14b8a6"))
+            return
+        if url.startswith("file://"):
+            path = QUrl(url).toLocalFile()
+            pm = QPixmap(path) if os.path.isfile(path) else None
+            self._cover_loaded(url, pm if pm is not None and not pm.isNull() else None)
+        else:
+            self.images.get(url, lambda pm, u=url: self._cover_loaded(u, pm))
+
+    def _cover_loaded(self, url, pm):
+        if url != self.cover_key:
+            return
+        accent = QColor("#14b8a6")
+        if pm is not None:
+            avg = pm.scaled(1, 1, _enum(Qt, "AspectRatioMode", "IgnoreAspectRatio"), SMOOTH).toImage().pixelColor(0, 0)
+            h, s, v, _a = avg.getHsv()
+            accent = QColor.fromHsv(max(0, h), min(255, max(90, s)), min(255, max(150, v)))
+        self.cover.set_pixmap(pm, accent)
+        self._set_accent(accent)
+
+    def _set_accent(self, color):
+        self.accent = color
+        self._apply_bg()
+        self.kicker.setStyleSheet(f"font-size: 12px; font-weight: 800; letter-spacing: 2px; color: {color.lighter(130).name()};")
+        self.accent_changed.emit(color)
+
+    def _update_progress(self):
+        info = self.info or {}
+        dur = int(info.get("duration") or 0)
+        pos = int(info.get("progress") or 0)
+        if info.get("playing") and info.get("stamp"):
+            pos += int((time.time() - info["stamp"]) * 1000)
+        pos = max(0, min(pos, dur)) if dur else 0
+        self.pos_lbl.setText(_fmt_ms(pos))
+        self.len_lbl.setText(_fmt_ms(dur))
+        self.bar.setValue(int(1000 * pos / dur) if dur else 0)
+
+
+class DashboardPage(QWidget):
+    """Startseite wie das PhoneBox-Home: Uhr, Wetter, Medien, Systemwerte."""
+    media_action = pyqtSignal(str)
+    volume_set = pyqtSignal(int)
+    weather_city_requested = pyqtSignal()
+
+    def __init__(self, cfg, parent=None):
+        super().__init__(parent)
+        self.cfg = cfg
+        self.accent = QColor("#14b8a6")
+        self.hist = {"cpu": [], "ram": [], "net": []}
+        self.cpu_prev = None
+        self.net_prev = None
+        self.weather = None
+
+        root = QHBoxLayout(self)
+        root.setContentsMargins(14, 12, 14, 26)
+        root.setSpacing(14)
+
+        left = QVBoxLayout()
+        left.setSpacing(2)
+        self.host = plain_label("", "font-size: 14px; color: #cbd5e1;")
+        left.addStretch(2)
+        left.addWidget(self.host)
+        clock_row = QHBoxLayout()
+        clock_row.setSpacing(4)
+        self.clock = plain_label("", "color: white; font-weight: 300;")
+        self.secs = plain_label("", "color: white; font-weight: 400;")
+        self.secs.setAlignment(_enum(Qt, "AlignmentFlag", "AlignTop"))
+        clock_row.addWidget(self.clock)
+        clock_row.addWidget(self.secs)
+        clock_row.addStretch(1)
+        left.addLayout(clock_row)
+        self.date = plain_label("", "font-size: 19px; color: #e2e8f0; font-weight: 600;")
+        left.addWidget(self.date)
+
+        self.weather_btn = HoldButton()
+        wl = QHBoxLayout(self.weather_btn)
+        wl.setContentsMargins(0, 4, 4, 4)
+        self.w_icon = plain_label("☁️", "font-size: 30px;")
+        self.w_temp = plain_label("–", "font-size: 34px; color: white; font-weight: 400;")
+        wtexts = QVBoxLayout()
+        wtexts.setSpacing(0)
+        self.w_line1 = plain_label("Wetter wird geladen …", "font-size: 14px; color: white; font-weight: 600;")
+        self.w_line2 = plain_label("", "font-size: 12px; color: #cbd5e1;")
+        wtexts.addWidget(self.w_line1)
+        wtexts.addWidget(self.w_line2)
+        for wdg in (self.w_icon, self.w_temp, self.w_line1, self.w_line2):
+            wdg.setAttribute(WA_MOUSE_TRANSPARENT, True)
+        wl.addWidget(self.w_icon)
+        wl.addWidget(self.w_temp)
+        wl.addSpacing(6)
+        wl.addLayout(wtexts)
+        wl.addStretch(1)
+        self.weather_btn.setMinimumHeight(56)
+        self.weather_btn.held.connect(self.weather_city_requested.emit)
+        self.weather_btn.tapped.connect(self._weather_details)
+        left.addWidget(self.weather_btn)
+        left.addStretch(3)
+
+        tiles = QGridLayout()
+        tiles.setSpacing(10)
+        self.t_cpu = StatTile("CPU", "#2dd4bf")
+        self.t_gpu = StatTile("GPU", "#a3e635", fixed_max=None)
+        self.t_ram = StatTile("RAM", "#c084fc")
+        self.t_net = StatTile("NETZWERK", "#fbbf24", fixed_max=None)
+        tiles.addWidget(self.t_cpu, 0, 0)
+        tiles.addWidget(self.t_gpu, 0, 1)
+        tiles.addWidget(self.t_ram, 1, 0)
+        tiles.addWidget(self.t_net, 1, 1)
+        left.addLayout(tiles, 5)
+        root.addLayout(left, 37)
+
+        right = QVBoxLayout()
+        right.setSpacing(12)
+        self.media = MediaCard()
+        self.media.action.connect(self.media_action.emit)
+        self.media.volume_set.connect(self.volume_set.emit)
+        self.media.accent_changed.connect(self._accent)
+        right.addWidget(self.media, 62)
+
+        mem = QFrame()
+        mem.setObjectName("memcard")
+        mem.setStyleSheet("#memcard { background: rgba(30,41,59,150); border: 1px solid rgba(255,255,255,18);"
+                          " border-radius: 18px; }")
+        ml = QVBoxLayout(mem)
+        ml.setContentsMargins(16, 10, 16, 12)
+        ml.setSpacing(6)
+        mh = QHBoxLayout()
+        mh.addWidget(plain_label("ARBEITSSPEICHER", "font-size: 12px; font-weight: 800; letter-spacing: 2px;"
+                                 " color: #c4b5fd;"))
+        mh.addStretch(1)
+        self.uptime = plain_label("", "font-size: 12px; color: #cbd5e1;")
+        mh.addWidget(self.uptime)
+        ml.addLayout(mh)
+        self.r_ram = BarRow("RAM", "qlineargradient(x1:0,y1:0,x2:1,y2:0, stop:0 #a78bfa, stop:1 #e879f9)")
+        self.r_swap = BarRow("SWAP", "#94a3b8")
+        self.r_disk = BarRow("DISK", "#cbd5e1")
+        for row in (self.r_ram, self.r_swap, self.r_disk):
+            ml.addWidget(row)
+            ml.addStretch(1)
+        right.addWidget(mem, 38)
+        root.addLayout(right, 63)
+
+        try:
+            import socket
+            self.host.setText("●  " + socket.gethostname())
+        except OSError:
+            self.host.setText("")
+        self.host.setStyleSheet("font-size: 14px; color: #cbd5e1;")
+        self.gpu_text = None
+        self.tick()
+
+    # -- Aussehen ----------------------------------------------------------
+
+    def _accent(self, color):
+        self.accent = color
+        self.update()
+
+    def paintEvent(self, _event):
+        p = QPainter(self)
+        p.setRenderHint(ANTIALIAS)
+        p.fillRect(self.rect(), QColor("#05080c"))
+        center = self.media.geometry().center()
+        glow = QRadialGradient(center.x(), center.y(), max(self.width(), self.height()) * 0.55)
+        c = QColor(self.accent)
+        c.setAlpha(70)
+        glow.setColorAt(0, c)
+        c2 = QColor(self.accent)
+        c2.setAlpha(0)
+        glow.setColorAt(1, c2)
+        p.fillRect(self.rect(), QBrush(glow))
+        p.end()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        big = max(48, min(int(self.height() * 0.24), int(self.width() * 0.13)))
+        self.clock.setStyleSheet(f"color: white; font-weight: 300; font-size: {big}px;")
+        self.secs.setStyleSheet(f"color: white; font-weight: 400; font-size: {max(14, big // 4)}px;"
+                                f" padding-top: {big // 6}px;")
+
+    # -- Werte -------------------------------------------------------------
+
+    def tick(self):
+        now = datetime.now()
+        self.clock.setText(now.strftime("%H:%M"))
+        self.secs.setText(now.strftime("%S"))
+        self.date.setText(f"{WEEKDAYS[now.weekday()]}, {now.day}. {MONTHS[now.month - 1]}")
+        st, self.cpu_prev = read_system_stats(self.cpu_prev)
+        cpu, temp = st.get("cpu"), st.get("temp")
+        if cpu is not None:
+            self.hist["cpu"].append(cpu)
+        self.t_cpu.set(f"{cpu:.0f}" if cpu is not None else "–", "%",
+                       f"{temp:.0f}°C" if temp is not None else "")
+        self.t_cpu.spark.set_values(self.hist["cpu"])
+        mem = self._meminfo()
+        if mem:
+            used = mem["total"] - mem["avail"]
+            frac = used / mem["total"]
+            self.hist["ram"].append(frac * 100)
+            self.t_ram.set(f"{frac * 100:.0f}", "%", f"{used / 1048576:.1f} / {mem['total'] / 1048576:.0f} GB")
+            self.t_ram.spark.set_values(self.hist["ram"])
+            self.r_ram.set(frac, f"{used / 1048576:.1f} / {mem['total'] / 1048576:.0f} GB")
+            if mem.get("swap_total"):
+                sw_used = mem["swap_total"] - mem.get("swap_free", 0)
+                self.r_swap.set(sw_used / mem["swap_total"],
+                                f"{sw_used / 1048576:.0f} / {mem['swap_total'] / 1048576:.0f} GB")
+            else:
+                self.r_swap.set(0, "–")
+        if st.get("disk") is not None:
+            self.r_disk.set(st["disk"] / 100, f"{st['disk']:.0f}%")
+        if st.get("uptime") is not None:
+            self.uptime.setText("Up " + _fmt_duration(st["uptime"]))
+        rx, tx = self._net_rates()
+        if rx is not None:
+            self.hist["net"].append(rx + tx)
+            self.t_net.set(self._fmt_rate(rx)[0], self._fmt_rate(rx)[1],
+                           f"↑ {' '.join(self._fmt_rate(tx))}" + (f" · {self.ping_ms} ms" if getattr(self, "ping_ms", None) else ""))
+            self.t_net.spark.set_values(self.hist["net"])
+        if self.gpu_text is None:
+            self.t_gpu.set("—", "", "Keine GPU-Daten")
+        else:
+            self.t_gpu.set(*self.gpu_text)
+        for key in self.hist:
+            del self.hist[key][:-60]
+
+    @staticmethod
+    def _fmt_rate(bps):
+        if bps >= 1048576:
+            return f"{bps / 1048576:.1f}", "MB/s"
+        return f"{bps / 1024:.0f}", "KB/s"
+
+    @staticmethod
+    def _meminfo():
+        info = {}
+        try:
+            with open("/proc/meminfo", encoding="ascii") as f:
+                for line in f:
+                    key, _, rest = line.partition(":")
+                    info[key] = int(rest.split()[0])
+        except (OSError, ValueError, IndexError):
+            return None
+        if not info.get("MemTotal"):
+            return None
+        return {"total": info["MemTotal"], "avail": info.get("MemAvailable", 0),
+                "swap_total": info.get("SwapTotal", 0), "swap_free": info.get("SwapFree", 0)}
+
+    def _net_rates(self):
+        rx = tx = 0
+        try:
+            with open("/proc/net/dev", encoding="ascii") as f:
+                for line in f.readlines()[2:]:
+                    name, _, data = line.partition(":")
+                    if name.strip() == "lo":
+                        continue
+                    parts = data.split()
+                    rx += int(parts[0])
+                    tx += int(parts[8])
+        except (OSError, ValueError, IndexError):
+            return None, None
+        now = time.time()
+        prev, self.net_prev = self.net_prev, (now, rx, tx)
+        if not prev or now - prev[0] <= 0:
+            return None, None
+        dt = now - prev[0]
+        return max(0, (rx - prev[1]) / dt), max(0, (tx - prev[2]) / dt)
+
+    def set_gpu(self, mhz):
+        self.gpu_text = (f"{mhz:.0f}", "MHz", "Grafiktakt (V3D)") if mhz else None
+
+    def set_ping(self, ms):
+        self.ping_ms = ms
+
+    def set_weather(self, data):
+        self.weather = data
+        if not data:
+            self.w_icon.setText("🌐")
+            self.w_temp.setText("–")
+            self.w_line1.setText("Wetter nicht erreichbar")
+            self.w_line2.setText("lange drücken = Ort ändern")
+            return
+        self.w_icon.setText(data["icon"])
+        self.w_temp.setText(f"{data['temp']:.0f}°")
+        self.w_line1.setText(f"{data['text']} · {data['place']}")
+        parts = []
+        if data.get("max") is not None:
+            parts.append(f"↑{data['max']:.0f}°  ↓{data['min']:.0f}°")
+        if data.get("feels") is not None:
+            parts.append(f"Gefühlt {data['feels']:.0f}°")
+        self.w_line2.setText(" · ".join(parts))
+
+    def _weather_details(self):
+        d = self.weather
+        if d:
+            extra = f" · Wind {d['wind']:.0f} km/h" if d.get("wind") is not None else ""
+            self.window().toast(f"{d['icon']} {d['place']}: {d['temp']:.0f}°, {d['text']}{extra}"
+                                " – lange drücken, um den Ort zu ändern")
+
+
+class SwipePager(QWidget):
+    """Seiten nebeneinander – mit dem Finger nach links oder rechts wischen (im Kreis)."""
+    index_changed = pyqtSignal(int)
+    moved = pyqtSignal()          # die Seiten haben sich verschoben (Wischen/Animation)
+
+    PRESS = _enum(QEvent, "Type", "MouseButtonPress")
+    MOVE = _enum(QEvent, "Type", "MouseMove")
+    RELEASE = _enum(QEvent, "Type", "MouseButtonRelease")
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.strip = QWidget(self)
+        self.pages = []
+        self.index = 0
+        self.anim = QPropertyAnimation(self.strip, b"pos", self)
+        self.anim.setDuration(260)
+        self.anim.setEasingCurve(_enum(QEasingCurve, "Type", "OutCubic"))
+        self.anim.finished.connect(self._relayout)
+        self.anim.valueChanged.connect(lambda _v: self.moved.emit())
+        self._press = None
+        self._drag = False
+        self._target = None
+        self._t0 = 0.0
+        QApplication.instance().installEventFilter(self)
+
+    def set_pages(self, pages):
+        keep = set(id(p) for p in pages)
+        for p in self.pages:
+            if id(p) not in keep:
+                p.hide()
+                if getattr(p, "persistent", False):
+                    p.setParent(self)      # z. B. die Startseite: nur ausblenden, nicht löschen
+                else:
+                    p.setParent(None)
+                    p.deleteLater()
+        self.pages = list(pages)
+        for p in self.pages:
+            p.setParent(self.strip)
+            p.show()
+        self.index = max(0, min(self.index, len(self.pages) - 1))
+        self.anim.stop()
+        self._relayout()
+
+    # Seite i liegt im Streifen bei Platz i + 1. Links und rechts ist je ein freier Platz,
+    # damit beim Wischen über den Rand (im Kreis) die nächste Seite schon zu sehen ist.
+
+    def _restore_pages(self):
+        w, h = self.width(), self.height()
+        for i, p in enumerate(self.pages):
+            p.setGeometry((i + 1) * w, 0, w, h)
+
+    def _relayout(self):
+        w, h = self.width(), self.height()
+        self.strip.setGeometry(-(self.index + 1) * w, 0, (len(self.pages) + 2) * w, h)
+        self._restore_pages()
+        self.moved.emit()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self.anim.stop()
+        self._relayout()
+
+    def _running(self):
+        return self.anim.state() == _enum(QPropertyAnimation, "State", "Running")
+
+    def _place_wrap(self, dx):
+        """Beim Wischen über den Rand die Seite vom anderen Ende danebenlegen."""
+        n, w = len(self.pages), self.width()
+        self._restore_pages()
+        if n < 2:
+            return
+        if dx > 0 and self.index == 0:
+            self.pages[n - 1].move(0, 0)
+        elif dx < 0 and self.index == n - 1:
+            self.pages[0].move((n + 1) * w, 0)
+
+    def go(self, index, direction=0, animate=True):
+        n = len(self.pages)
+        if not n:
+            return
+        wrap = index < 0 or index >= n
+        index %= n
+        w = self.width()
+        if self._running():
+            self.anim.stop()
+            self._relayout()        # vorherige Bewegung sofort zu Ende bringen
+        self._restore_pages()
+        old = self.index
+        changed = index != old
+        self.index = index
+        slot = index
+        if wrap and changed and direction and n > 1:
+            # Kreis: Zielseite direkt neben die aktuelle legen und hinschieben
+            slot = old + (1 if direction > 0 else -1)
+            self.pages[index].move((slot + 1) * w, 0)
+        end = QPoint(-(slot + 1) * w, 0)
+        if animate and self.strip.pos() != end:
+            self.anim.setStartValue(self.strip.pos())
+            self.anim.setEndValue(end)
+            self.anim.start()
+        else:
+            self._relayout()
+        if changed:
+            self.index_changed.emit(index)
+
+    def _cancel_press(self):
+        target = self._target
+        if isinstance(target, QAbstractButton):
+            target.setDown(False)
+            timer = getattr(target, "_timer", None)
+            if isinstance(timer, QTimer):
+                timer.stop()
+
+    def eventFilter(self, obj, ev):
+        t = ev.type()
+        if t not in (self.PRESS, self.MOVE, self.RELEASE) or len(self.pages) < 2:
+            return False
+        if not isinstance(obj, QWidget) or not self.isVisible():
+            return False
+        if not (obj is self or self.isAncestorOf(obj)):
+            return False
+        pos = _global_pos(ev)
+        if t == self.PRESS:
+            self._press = None
+            if ev.button() != LEFT_BUTTON:
+                return False
+            w = obj
+            while w is not None and w is not self:
+                if isinstance(w, (QSlider, QLineEdit)):
+                    return False           # Schieberegler & Eingaben nicht als Wischen werten
+                w = w.parentWidget()
+            self._press = pos
+            self._drag = False
+            self._target = obj
+            self._t0 = time.time()
+            return False
+        if self._press is None:
+            return False
+        dx, dy = pos.x() - self._press.x(), pos.y() - self._press.y()
+        if t == self.MOVE:
+            if not (ev.buttons() & LEFT_BUTTON):
+                return False
+            if not self._drag:
+                if abs(dx) > 22 and abs(dx) > 1.4 * abs(dy):
+                    self._drag = True
+                    self.anim.stop()
+                    self._relayout()
+                    self._cancel_press()
+                else:
+                    return False
+            self._place_wrap(dx)
+            self.strip.move(int(-(self.index + 1) * self.width() + dx), 0)
+            self.moved.emit()
+            return True
+        # Loslassen
+        was_drag = self._drag
+        self._press = None
+        self._drag = False
+        if not was_drag:
+            return False
+        speed = dx / max(0.01, time.time() - self._t0)
+        w = self.width()
+        if dx < -w * 0.18 or speed < -700:
+            self.go(self.index + 1, +1)
+        elif dx > w * 0.18 or speed > 700:
+            self.go(self.index - 1, -1)
+        else:
+            self.go(self.index, 0)
+        return False   # der Knopf bekommt das Loslassen, ist aber nicht mehr gedrückt → kein Klick
+
+
+class PageDots(QWidget):
+    """Punkte unten wie bei PhoneBox – antippen springt zur Seite."""
+    chosen = pyqtSignal(int)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.count = 0
+        self.current = 0
+
+    def set_state(self, count, current):
+        self.count, self.current = count, current
+        self.setVisible(count > 1)
+        self.update()
+
+    def _geometry(self):
+        gap, small, big = 14, 6, 18
+        total = (self.count - 1) * gap + big
+        x0 = (self.width() - total) / 2
+        return x0, gap, small, big
+
+    def paintEvent(self, _event):
+        if self.count < 2:
+            return
+        p = QPainter(self)
+        p.setRenderHint(ANTIALIAS)
+        p.setPen(_enum(Qt, "PenStyle", "NoPen"))
+        x0, gap, small, big = self._geometry()
+        y = self.height() / 2
+        x = x0
+        for i in range(self.count):
+            if i == self.current:
+                p.setBrush(QColor(255, 255, 255, 230))
+                p.drawRoundedRect(int(x), int(y - 3), big, 6, 3, 3)
+                x += big + gap - small
+            else:
+                p.setBrush(QColor(255, 255, 255, 90))
+                p.drawEllipse(int(x), int(y - small / 2), small, small)
+                x += gap
+        p.end()
+
+    def mousePressEvent(self, event):
+        if self.count < 2:
+            return
+        x0, gap, _small, _big = self._geometry()
+        px = _local_pos(event).x()
+        idx = int(round((px - x0) / gap))
+        self.chosen.emit(max(0, min(self.count - 1, idx)))
+
+
+# ---------------------------------------------------------------------------
+# Startseite: Dashboard + Kachel-Seiten zum Wischen
 # ---------------------------------------------------------------------------
 
 class HomePage(QWidget):
@@ -1956,19 +2869,33 @@ class HomePage(QWidget):
     edit_requested = pyqtSignal()
     pin_requested = pyqtSignal()
     wipe_requested = pyqtSignal()
+    rebuilt = pyqtSignal()
+    page_changed = pyqtSignal(int)
+
+    HEADER_H = 50
+    DOTS_H = 22
+    MEDIA_H = 46
 
     def __init__(self, cfg, parent=None):
         super().__init__(parent)
         self.cfg = cfg
         self.edit_mode = False
-        self.page_index = 0
         self.tiles = {}
+        self.app_pages = []
+        self.setObjectName("homepage")
+        self.setAttribute(WA_STYLED_BG, True)
+        self.setStyleSheet("#homepage { background: #05080c; }")
 
-        root = QVBoxLayout(self)
-        root.setContentsMargins(8, 6, 8, 4)
-        root.setSpacing(4)
+        self.pager = SwipePager(self)
+        self.pager.index_changed.connect(self._index_changed)
+        self.pager.moved.connect(self._place_overlays)
+        self.dashboard = DashboardPage(cfg)
+        self.dashboard.persistent = True
 
-        top = QHBoxLayout()
+        # Kopfzeile (nur auf den App-Seiten)
+        self.header = QWidget(self)
+        top = QHBoxLayout(self.header)
+        top.setContentsMargins(10, 6, 10, 0)
         top.addWidget(plain_label("TouchDeck", "font-size: 20px; font-weight: 700;"))
         top.addStretch(1)
         self.clock = plain_label("", "font-size: 20px; color: #94a3b8;")
@@ -1992,28 +2919,11 @@ class HomePage(QWidget):
         self.full_btn = touch_button("⛶", 38, "font-size: 22px; padding: 0 10px;")
         self.full_btn.clicked.connect(self.fullscreen_requested.emit)
         top.addWidget(self.full_btn)
-        root.addLayout(top)
 
-        self.pages = QStackedWidget()
-        root.addWidget(self.pages, 1)
-
-        self.media = MediaBar()
-        self.media.setFixedHeight(46)
-        root.addWidget(self.media)
-
-        self.nav = QWidget()
-        bottom = QHBoxLayout(self.nav)
-        bottom.setContentsMargins(0, 0, 0, 0)
-        self.prev_btn = touch_button("‹", 36, "font-size: 26px; padding: 0 20px;")
-        self.next_btn = touch_button("›", 36, "font-size: 26px; padding: 0 20px;")
-        self.dots = plain_label("", "font-size: 16px; color: #94a3b8;")
-        self.dots.setAlignment(ALIGN_CENTER)
-        self.prev_btn.clicked.connect(lambda: self.go_page(self.page_index - 1))
-        self.next_btn.clicked.connect(lambda: self.go_page(self.page_index + 1))
-        bottom.addWidget(self.prev_btn)
-        bottom.addWidget(self.dots, 1)
-        bottom.addWidget(self.next_btn)
-        root.addWidget(self.nav)
+        self.media = MediaBar(self)
+        self.media.media_changed.connect(lambda _on: (self._place_overlays(), self.schedule_rebuild()))
+        self.dots = PageDots(self)
+        self.dots.chosen.connect(self._dot_chosen)
 
         self._rebuild_timer = QTimer(self)
         self._rebuild_timer.setSingleShot(True)
@@ -2022,22 +2932,74 @@ class HomePage(QWidget):
 
         self._clock_timer = QTimer(self)
         self._clock_timer.timeout.connect(self._tick)
-        self._clock_timer.start(5000)
+        self._clock_timer.start(1000)
         self._tick()
+
+    # -- Allgemein -----------------------------------------------------------
+
+    @property
+    def has_dashboard(self):
+        return bool((self.cfg.get("dashboard") or {}).get("enabled", True))
+
+    def on_dashboard(self):
+        return self.has_dashboard and self.pager.index == 0
 
     def _tick(self):
         self.clock.setText(datetime.now().strftime("%H:%M"))
+        if self.isVisible() and self.on_dashboard():
+            self.dashboard.tick()
 
     def schedule_rebuild(self):
         self._rebuild_timer.start()
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
+        self.pager.setGeometry(self.rect())
+        self._place_overlays()
         self._rebuild_timer.start()
 
     def showEvent(self, event):
         super().showEvent(event)
         self._rebuild_timer.start()
+
+    def _apps_offset(self):
+        """Wo die App-Seiten gerade stehen: 0 = ganz zu sehen, None = gar nicht (Startseite).
+        Beim Wischen fahren Kopfzeile und Musik-Leiste mit den App-Seiten mit."""
+        if not self.has_dashboard or self.dashboard.parent() is not self.pager.strip:
+            return 0
+        w = self.width()
+        x = self.dashboard.mapTo(self, QPoint(0, 0)).x()
+        if x >= w or x <= -w:
+            return 0
+        if x == 0:
+            return None
+        return x - w if x > 0 else x + w
+
+    def _place_overlays(self):
+        w, h = self.width(), self.height()
+        off = self._apps_offset()
+        x = off or 0
+        self.header.setGeometry(x, 0, w, self.HEADER_H)
+        self.dots.setGeometry(0, h - self.DOTS_H, w, self.DOTS_H)
+        self.media.setGeometry(10 + x, h - self.DOTS_H - self.MEDIA_H - 2, w - 20, self.MEDIA_H)
+        self.header.setVisible(off is not None)
+        self.media.setVisible(off is not None and self.media.has_media)
+        for wdg in (self.header, self.media, self.dots):
+            wdg.raise_()
+
+    def _index_changed(self, index):
+        self.dots.set_state(len(self.pager.pages), index)
+        self._place_overlays()
+        if self.on_dashboard():
+            self.dashboard.tick()
+        self.page_changed.emit(index)
+
+    def _dot_chosen(self, index):
+        self.pager.go(index, 0)
+
+    def go_dashboard(self):
+        if self.has_dashboard:
+            self.pager.go(0, 0, animate=False)
 
     def set_edit_mode(self, on):
         self.edit_mode = on
@@ -2047,27 +3009,12 @@ class HomePage(QWidget):
             btn.setVisible(on)
         self.rebuild()
 
-    def go_page(self, idx):
-        count = self.pages.count()
-        if count == 0:
-            return
-        self.page_index = max(0, min(count - 1, idx))
-        self.pages.setCurrentIndex(self.page_index)
-        self._update_nav()
-
-    def _update_nav(self):
-        count = self.pages.count()
-        self.nav.setVisible(count > 1)
-        self.dots.setText("  ".join("●" if i == self.page_index else "○" for i in range(count)))
-        self.prev_btn.setEnabled(self.page_index > 0)
-        self.next_btn.setEnabled(self.page_index < count - 1)
-
-    rebuilt = pyqtSignal()
+    # -- Kachel-Seiten -------------------------------------------------------
 
     def rebuild(self):
-        # Platz grob abschätzen (Navigation ggf. unten abziehen)
-        w = max(self.pages.width(), 200)
-        h = max(self.pages.height() + (0 if self.nav.isVisible() else -44), 150)
+        bottom = self.DOTS_H + 6 + (self.MEDIA_H + 6 if self.media.has_media else 0)
+        w = max(self.width() - 16, 200)
+        h = max(self.height() - self.HEADER_H - bottom - 8, 150)
         cols = int(self.cfg.get("columns") or 0) or max(3, min(6, w // 165))
         rows = int(self.cfg.get("rows") or 0) or max(2, min(5, h // 120))
 
@@ -2103,29 +3050,25 @@ class HomePage(QWidget):
         for item in items:
             size = "1x1" if item == "ADD" else str(item.get("size") or "1x1")
             try:
-                w, h = (int(x) for x in size.lower().split("x"))
+                iw, ih = (int(x) for x in size.lower().split("x"))
             except ValueError:
-                w, h = 1, 1
-            w, h = max(1, min(w, cols)), max(1, min(h, rows))
-            if not place(item, w, h):
+                iw, ih = 1, 1
+            iw, ih = max(1, min(iw, cols)), max(1, min(ih, rows))
+            if not place(item, iw, ih):
                 new_page()
-                place(item, w, h)
-
-        while self.pages.count():
-            page = self.pages.widget(0)
-            self.pages.removeWidget(page)
-            page.deleteLater()
+                place(item, iw, ih)
 
         self.tiles = {}
+        widgets = []
         for placed in pages:
             page = QWidget()
             grid = QGridLayout(page)
-            grid.setContentsMargins(2, 4, 2, 4)
+            grid.setContentsMargins(8, self.HEADER_H + 4, 8, bottom)
             grid.setSpacing(10)
             used = [[False] * cols for _ in range(rows)]
-            for item, r, c, w, h in placed:
-                for dr in range(h):
-                    for dc in range(w):
+            for item, r, c, iw, ih in placed:
+                for dr in range(ih):
+                    for dc in range(iw):
                         used[r + dr][c + dc] = True
                 if item == "ADD":
                     tile = Tile("＋", "Neu", "#334155", edit_mode=True)
@@ -2136,7 +3079,7 @@ class HomePage(QWidget):
                     tile.tapped.connect(lambda b=item: self.tile_tapped.emit(b))
                     tile.held.connect(lambda b=item: self.tile_held.emit(b))
                     self.tiles[item.get("id")] = tile
-                grid.addWidget(tile, r, c, h, w)
+                grid.addWidget(tile, r, c, ih, iw)
             for r in range(rows):
                 for c in range(cols):
                     if not used[r][c]:
@@ -2145,9 +3088,12 @@ class HomePage(QWidget):
                 grid.setRowStretch(r, 1)
             for c in range(cols):
                 grid.setColumnStretch(c, 1)
-            self.pages.addWidget(page)
+            widgets.append(page)
 
-        self.go_page(self.page_index)
+        self.app_pages = widgets
+        self.pager.set_pages(([self.dashboard] if self.has_dashboard else []) + widgets)
+        self.dots.set_state(len(self.pager.pages), self.pager.index)
+        self._place_overlays()
         self.rebuilt.emit()
 
 
@@ -2775,7 +3721,7 @@ class SpotifyClient(QObject):
                 if isinstance(js, dict) and isinstance(js.get("error"), dict):
                     detail = str(js["error"].get("message", ""))
                 if status == 404:
-                    self.message.emit("Kein aktives Spotify-Gerät – oben ein Gerät auswählen")
+                    self.message.emit("Kein aktives Spotify-Gerät – auf der Spotify-Seite ein Gerät wählen")
                 elif status == 429:
                     self.message.emit("Spotify: zu viele Anfragen – kurz warten")
                 elif status == 0:
@@ -4028,6 +4974,82 @@ class WidgetHub(QObject):
 
     # -- Wetter --------------------------------------------------------------
 
+    def weather_for(self, city, callback):
+        """Aktuelles Wetter mit Höchst-/Tiefstwert; callback(dict) oder callback(None)."""
+        city = (city or "").strip() or "Rostock"
+        geo = self.geo.get(city.lower())
+        if geo is None:
+            url = WEATHER_GEO + "?" + urlencode({"name": city, "count": 1, "language": "de",
+                                                  "format": "json"})
+            reply = self.nam.get(QNetworkRequest(QUrl(url)))
+
+            def geo_done(r=reply):
+                data = bytes(r.readAll())
+                r.deleteLater()
+                try:
+                    first = (json.loads(data.decode("utf-8")).get("results") or [])[0]
+                    self.geo[city.lower()] = [float(first["latitude"]), float(first["longitude"]),
+                                              str(first.get("name", city))]
+                except (ValueError, KeyError, IndexError, TypeError, AttributeError):
+                    callback(None)
+                    return
+                try:
+                    private_dir(CACHE_DIR)
+                    with open(os.path.join(CACHE_DIR, "geo.json"), "w", encoding="utf-8") as f:
+                        json.dump(self.geo, f)
+                except OSError:
+                    pass
+                self.weather_for(city, callback)
+            reply.finished.connect(geo_done)
+            return
+        lat, lon, place = geo
+        url = WEATHER_API + "?" + urlencode({
+            "latitude": lat, "longitude": lon, "timezone": "auto", "forecast_days": 1,
+            "current": "temperature_2m,apparent_temperature,weather_code,wind_speed_10m",
+            "daily": "temperature_2m_max,temperature_2m_min"})
+        reply = self.nam.get(QNetworkRequest(QUrl(url)))
+
+        def done(r=reply):
+            data = bytes(r.readAll())
+            r.deleteLater()
+            try:
+                js = json.loads(data.decode("utf-8"))
+                cur = js["current"]
+                daily = js.get("daily") or {}
+                code = int(cur.get("weather_code", 0))
+                icon, text = WEATHER_CODES.get(code, ("🌡️", "Wetter"))
+
+                def first(key):
+                    vals = daily.get(key) or []
+                    return float(vals[0]) if vals and vals[0] is not None else None
+                callback({"temp": float(cur["temperature_2m"]), "icon": icon, "text": text,
+                          "place": place, "feels": cur.get("apparent_temperature"),
+                          "wind": cur.get("wind_speed_10m"), "max": first("temperature_2m_max"),
+                          "min": first("temperature_2m_min")})
+            except (ValueError, KeyError, TypeError):
+                callback(None)
+        reply.finished.connect(done)
+
+    def ping(self, host, port, callback):
+        """Antwortzeit per TCP-Verbindung messen (ohne root, ohne ping-Programm)."""
+        sock = QTcpSocket(self)
+        start = time.time()
+        state = {"done": False}
+
+        def finish(ok):
+            if state["done"]:
+                return
+            state["done"] = True
+            sock.abort()
+            sock.deleteLater()
+            callback(int((time.time() - start) * 1000) if ok else None)
+        sock.connected.connect(lambda: finish(True))
+        err = getattr(sock, "errorOccurred", None)
+        if err is not None:
+            err.connect(lambda _e: finish(False))
+        sock.connectToHost(host, port)
+        QTimer.singleShot(3000, lambda: finish(False))
+
     def refresh_weather(self, btn, announce=False):
         bid = btn["id"]
         city = (btn.get("target") or "").strip() or "Rostock"
@@ -4408,6 +5430,102 @@ class PrinterPage(QWidget):
         self.window().toast("💡 Licht an" if self.light_on else "💡 Licht aus")
 
 
+class SystemVolume(QObject):
+    """Lautstärke des Pi über PipeWire (wpctl) oder PulseAudio (pactl)."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.tool = "wpctl" if shutil.which("wpctl") else ("pactl" if shutil.which("pactl") else None)
+
+    def get(self, callback):
+        if self.tool is None:
+            return
+        proc = QProcess(self)
+
+        def done(*_a, p=proc):
+            try:
+                out = bytes(p.readAllStandardOutput()).decode(errors="replace")
+                p.deleteLater()
+            except RuntimeError:
+                return
+            if self.tool == "wpctl":
+                m = re.search(r"Volume:\s*([0-9.]+)", out)
+                if m:
+                    callback(int(round(float(m.group(1)) * 100)))
+            else:
+                m = re.search(r"(\d+)%", out)
+                if m:
+                    callback(int(m.group(1)))
+        proc.finished.connect(done)
+        if self.tool == "wpctl":
+            proc.start("wpctl", ["get-volume", "@DEFAULT_AUDIO_SINK@"])
+        else:
+            proc.start("pactl", ["get-sink-volume", "@DEFAULT_SINK@"])
+
+    def set(self, percent):
+        percent = max(0, min(100, int(percent)))
+        if self.tool == "wpctl":
+            QProcess.startDetached("wpctl", ["set-volume", "@DEFAULT_AUDIO_SINK@", f"{percent / 100:.2f}"])
+        elif self.tool == "pactl":
+            QProcess.startDetached("pactl", ["set-sink-volume", "@DEFAULT_SINK@", f"{percent}%"])
+
+
+class TextPrompt(QWidget):
+    """Kleines Eingabefenster mit Bildschirmtastatur (z. B. für den Wetter-Ort)."""
+
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.setObjectName("prompt")
+        self.setAttribute(WA_STYLED_BG, True)
+        self.setStyleSheet("#prompt { background: rgba(0,0,0,215); } #promptbox { background: #1e293b;"
+                           " border-radius: 16px; }")
+        self._callback = None
+        v = QVBoxLayout(self)
+        v.setContentsMargins(10, 8, 10, 8)
+        box = QFrame()
+        box.setObjectName("promptbox")
+        bl = QVBoxLayout(box)
+        bl.setContentsMargins(14, 10, 14, 10)
+        self.title = plain_label("", "font-size: 18px; font-weight: 700;")
+        row = QHBoxLayout()
+        self.edit = QLineEdit()
+        self.edit.setFixedHeight(42)
+        cancel = touch_button("Abbrechen", 42)
+        ok = touch_button("OK", 42, "background: #15803d; font-weight: 700;")
+        ok.setFixedWidth(90)
+        cancel.clicked.connect(self.hide)
+        ok.clicked.connect(self._ok)
+        row.addWidget(self.edit, 1)
+        row.addWidget(cancel)
+        row.addWidget(ok)
+        bl.addWidget(self.title)
+        bl.addLayout(row)
+        v.addWidget(box)
+        self.kb = Keyboard()
+        self.kb.target = self.edit
+        self.kb.enter.connect(self._ok)
+        v.addWidget(self.kb, 1)
+        self.hide()
+
+    def ask(self, title, text, callback):
+        self._callback = callback
+        self.title.setText(title)
+        self.edit.setText(text)
+        self.edit.selectAll()
+        self.kb.reset()
+        if self.parentWidget():
+            self.setGeometry(self.parentWidget().rect())
+        self.show()
+        self.raise_()
+        self.edit.setFocus()
+
+    def _ok(self):
+        self.hide()
+        cb, self._callback = self._callback, None
+        if cb:
+            cb(self.edit.text())
+
+
 class PinPad(QWidget):
     """Zahlenfeld für die PIN, liegt über dem ganzen Fenster."""
 
@@ -4510,6 +5628,7 @@ class MainWindow(QMainWindow):
     def __init__(self, cfg):
         super().__init__()
         self.cfg = cfg
+        self._closing = False
         self.procs = set()
         self.children_procs = []
         self.setWindowTitle("TouchDeck")
@@ -4540,7 +5659,8 @@ class MainWindow(QMainWindow):
         self.printer_page.home_requested.connect(self.go_home)
         self.spotify_page.home_requested.connect(self.go_home)
         self.spotify.message.connect(self.toast)
-        self.spotify.state_changed.connect(lambda _st: self._update_media_bar())
+        self.spotify.state_changed.connect(
+            lambda _st: (setattr(self, "spotify_state_time", time.time()), self._update_media_bar()))
         self.stack.currentChanged.connect(self._page_changed)
 
         self.unlocked_until = 0.0
@@ -4564,6 +5684,7 @@ class MainWindow(QMainWindow):
 
         self.overlay = Overlay(central)
         self.pinpad = PinPad(central)
+        self.prompt = TextPrompt(central)
         self.toast_lbl = Toast(central)
 
         # beendete Programme aufräumen (keine Zombie-Prozesse)
@@ -4578,8 +5699,22 @@ class MainWindow(QMainWindow):
 
         # Musik-Leiste
         self.mpris_state = ("", "", "")
+        self.mpris_details = {}
+        self.mpris_pos_ms = 0
+        self.mpris_pos_time = None
+        self.spotify_state_time = time.time()
+        self.volume = SystemVolume(self)
         self.media = MediaWatcher(self)
         self.media.changed.connect(self._media_changed)
+        self.media.details.connect(self._media_details)
+        self.home.dashboard.media_action.connect(self._media_action)
+        self.home.dashboard.volume_set.connect(self._set_volume)
+        self.home.dashboard.weather_city_requested.connect(self._ask_city)
+        self.home.page_changed.connect(lambda _i: self._page_changed(0))
+        self._media_timer = QTimer(self)
+        self._media_timer.timeout.connect(self._poll_media)
+        self._media_timer.start(1000)
+        QTimer.singleShot(400, self._refresh_dashboard_weather)
         self.home.media.action.connect(self._media_action)
         if self.spotify.logged_in:
             QTimer.singleShot(1000, self.spotify.refresh_state)
@@ -4622,7 +5757,15 @@ class MainWindow(QMainWindow):
 
     def _media_changed(self, status, artist, title):
         self.mpris_state = (status, artist, title)
+
+    def _media_details(self, info):
+        old = self.mpris_details or {}
+        if (info.get("title"), info.get("artist")) != (old.get("title"), old.get("artist")):
+            self.mpris_pos_ms = 0
+            self.mpris_pos_time = time.time()
+        self.mpris_details = info
         self._update_media_bar()
+        QTimer.singleShot(100, self._poll_media)
 
     def _media_source(self):
         """Spotify (über die Web-API) hat Vorrang, wenn dort gerade etwas läuft."""
@@ -4634,8 +5777,40 @@ class MainWindow(QMainWindow):
             return "mpris"
         return None
 
+    def _media_info(self):
+        """Was gerade läuft, für die große Medien-Karte."""
+        source = self._media_source()
+        if source == "spotify":
+            st = self.spotify.last_state or {}
+            item = st.get("item") or {}
+            album = item.get("album") or {}
+            return {"source": "spotify", "playing": bool(st.get("is_playing")),
+                    "title": item.get("name", ""),
+                    "artist": ", ".join(a.get("name", "") for a in item.get("artists") or []),
+                    "album": album.get("name", ""),
+                    "cover": _best_image(album.get("images") or item.get("images"), 300),
+                    "duration": item.get("duration_ms"), "progress": st.get("progress_ms"),
+                    "stamp": self.spotify_state_time,
+                    "volume": (st.get("device") or {}).get("volume_percent")}
+        if source == "mpris":
+            d = self.mpris_details or {}
+            try:
+                length_ms = int(int(d.get("length") or 0) / 1000)
+            except ValueError:
+                length_ms = 0
+            playing = d.get("status") == "Playing"
+            return {"source": "mpris", "playing": playing, "title": d.get("title", ""),
+                    "artist": d.get("artist", ""), "album": d.get("album", ""),
+                    "cover": d.get("artUrl", ""), "duration": length_ms,
+                    "progress": self.mpris_pos_ms, "stamp": self.mpris_pos_time if playing else None,
+                    "player": d.get("player", "")}
+        return None
+
     def _update_media_bar(self):
-        was_visible = self.home.media.isVisible()
+        info = self._media_info()
+        self.home.dashboard.media.set_media(info)
+        if info and info.get("source") == "spotify" and info.get("volume") is not None:
+            self.home.dashboard.media.set_volume(info["volume"])
         source = self._media_source()
         if source == "spotify":
             st = self.spotify.last_state
@@ -4647,15 +5822,88 @@ class MainWindow(QMainWindow):
             self.home.media.update_media(*self.mpris_state)
         else:
             self.home.media.update_media("", "", "")
-        if self.home.media.isVisible() != was_visible:
-            self.home.schedule_rebuild()
 
     def _media_action(self, action):
-        if self._media_source() == "spotify":
+        source = self._media_source()
+        if source == "spotify" or (source is None and self.spotify.logged_in):
             {"previous": self.spotify.previous, "next": self.spotify.next,
              "play-pause": self.spotify.play_pause}[action]()
         else:
-            MediaWatcher.command(action)
+            MediaWatcher.command("play-pause" if action == "play-pause" else action)
+        QTimer.singleShot(600, self._poll_media)
+
+    def _set_volume(self, percent):
+        if self._media_source() == "spotify":
+            self.spotify.set_volume(percent)
+        else:
+            self.volume.set(percent)
+
+    def _poll_media(self):
+        """Position (MPRIS), Lautstärke, Grafiktakt und Ping fürs Dashboard holen."""
+        if not (self.stack.currentWidget() is self.home and self.home.on_dashboard()):
+            return
+        if self._media_source() == "mpris" and (self.mpris_details or {}).get("status") == "Playing":
+            proc = QProcess(self)
+
+            def done(*_a, p=proc):
+                if self._closing:
+                    return
+                try:
+                    self.mpris_pos_ms = int(float(bytes(p.readAllStandardOutput()).decode().strip()) * 1000)
+                    self.mpris_pos_time = time.time()
+                    self._update_media_bar()
+                except (ValueError, RuntimeError):
+                    pass
+                p.deleteLater()
+            proc.finished.connect(done)
+            proc.start("playerctl", [f"--player={MEDIA_PLAYERS}", "position"])
+        self._poll_n = getattr(self, "_poll_n", 0) + 1
+        if self._poll_n % 5 == 1 and self._media_source() != "spotify":
+            self.volume.get(self.home.dashboard.media.set_volume)
+        if self._poll_n % 10 == 1:
+            self._poll_gpu()
+            self.hub.ping("1.1.1.1", 443, self.home.dashboard.set_ping)
+        if self._poll_n % 900 == 1:
+            self._refresh_dashboard_weather()
+
+    def _poll_gpu(self):
+        if not shutil.which("vcgencmd"):
+            return
+        proc = QProcess(self)
+
+        def done(*_a, p=proc):
+            if self._closing:
+                return
+            try:
+                out = bytes(p.readAllStandardOutput()).decode(errors="replace")
+            except RuntimeError:
+                return
+            m = re.search(r"=(\d+)", out)
+            self.home.dashboard.set_gpu(int(m.group(1)) / 1e6 if m else None)
+            p.deleteLater()
+        proc.finished.connect(done)
+        proc.start("vcgencmd", ["measure_clock", "v3d"])
+
+    def _refresh_dashboard_weather(self):
+        city = (self.cfg.get("dashboard") or {}).get("city") or "Rostock"
+        self.hub.weather_for(city, self.home.dashboard.set_weather)
+
+    def _ask_city(self):
+        current = (self.cfg.get("dashboard") or {}).get("city") or "Rostock"
+
+        def done(text):
+            text = text.strip()
+            if not text:
+                return
+            self.cfg.setdefault("dashboard", {})["city"] = text
+            try:
+                save_config(self.cfg)
+            except OSError:
+                pass
+            self.home.dashboard.set_weather(None)
+            self.home.dashboard.w_line1.setText("Wetter wird geladen …")
+            self._refresh_dashboard_weather()
+        self.prompt.ask("Ort für das Wetter", current, done)
 
     def _page_changed(self, _index):
         """Spotify oft abfragen, wenn die Seite offen ist – sonst selten (spart Anfragen)."""
@@ -4664,7 +5912,8 @@ class MainWindow(QMainWindow):
             self.spotify.poll.stop()
             return
         page = self.stack.currentWidget()
-        self.spotify.poll.start(1500 if page is self.spotify_page else 8000)
+        fast = page is self.spotify_page or (page is self.home and self.home.on_dashboard())
+        self.spotify.poll.start(2000 if fast else 8000)
 
     # -- Allgemein ---------------------------------------------------------
 
@@ -4769,6 +6018,8 @@ class MainWindow(QMainWindow):
             self.overlay.sync()
         if self.pinpad.isVisible():
             self.pinpad.setGeometry(self.centralWidget().rect())
+        if self.prompt.isVisible():
+            self.prompt.setGeometry(self.centralWidget().rect())
 
     def keyPressEvent(self, event):
         key = _ival(event.key())
@@ -4776,8 +6027,14 @@ class MainWindow(QMainWindow):
             QApplication.instance().quit()
         elif key == _ival(KEY_F11):
             self.toggle_fullscreen()
+        elif key in (_ival(_enum(Qt, "Key", "Key_Left")), _ival(_enum(Qt, "Key", "Key_Right"))) \
+                and self.stack.currentWidget() is self.home:
+            step = 1 if key == _ival(_enum(Qt, "Key", "Key_Right")) else -1
+            self.home.pager.go(self.home.pager.index + step, step)
         elif key == _ival(KEY_ESCAPE):
-            if self.pinpad.isVisible():
+            if self.prompt.isVisible():
+                self.prompt.hide()
+            elif self.pinpad.isVisible():
                 self.pinpad.hide()
             elif self.overlay.isVisible():
                 self.overlay.hide()
@@ -4789,6 +6046,7 @@ class MainWindow(QMainWindow):
             super().keyPressEvent(event)
 
     def shutdown(self):
+        self._closing = True
         self.hub.shutdown()
         self.media.stop()
         self.web.drop_all()

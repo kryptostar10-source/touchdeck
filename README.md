@@ -1,13 +1,26 @@
 # TouchDeck
 
 **Ein Stream-Deck-artiger Starter für den Raspberry Pi mit 7-Zoll-Touchscreen.**
-Große Kacheln mit echten Logos öffnen Weboberflächen direkt in der App, starten Programme auf dem Pi oder führen Befehle aus. Eingerichtet wird alles direkt am Touchscreen.
+Die Startseite zeigt wie [PhoneBox](https://github.com/ersinkoc/phonebox) Uhr, Wetter, Musik und die Werte des Pi. Mit einem Wisch geht es zu deinen Apps: große Kacheln mit echten Logos öffnen Weboberflächen direkt in der App, starten Programme auf dem Pi oder führen Befehle aus. Eingerichtet wird alles direkt am Touchscreen.
 
-![Dashboard](docs/dashboard.png)
+![Startseite](docs/startseite.png)
+
+| Wischen … | … zu deinen Apps |
+|---|---|
+| ![Wischen](docs/wischen.png) | ![App-Seite](docs/dashboard.png) |
 
 ## Funktionen
 
-### Dashboard-Widgets (Live)
+### Startseite im PhoneBox-Stil
+
+- **Uhr** mit Sekunden, Datum und Name des Pi.
+- **Wetter** für deinen Ort mit Höchst- und Tiefstwert (Open-Meteo, ohne Anmeldung). Antippen zeigt Wind und Details, **lange drücken ändert den Ort**.
+- **CPU, GPU, RAM und Netzwerk** als Karten mit Verlaufskurve, dazu CPU-Temperatur, Grafiktakt und Ping.
+- **Medien-Karte** mit Albumcover, Titel, Fortschritt, ⏮ ⏯ ⏭ und Lautstärke. Die Farbe der Seite passt sich dem Cover an. Sie zeigt, was in Spotify läuft (auf jedem Gerät, wenn du Spotify in TouchDeck verbunden hast, siehe unten) oder was auf dem Pi spielt (z. B. YouTube in Chromium oder VLC).
+- **Arbeitsspeicher-Karte** mit RAM, Swap, Speicherplatz und Laufzeit.
+- **Wischen:** nach links oder rechts zu den App-Seiten, im Kreis in beide Richtungen. Die Punkte unten zeigen, wo du bist, und lassen sich auch antippen.
+
+### Widgets für die App-Seiten
 
 | Widget | Zeigt | Antippen |
 |---|---|---|
@@ -24,7 +37,7 @@ Kacheln gibt es in vier Größen: **1×1, 2×1, 1×2, 2×2**. Neue Widgets finde
 - **🌐 Webseiten in der App:** Portainer, Proxmox, Home Assistant, NAS und so weiter öffnen sich im Vollbild in TouchDeck. Oben gibt es Start, Zurück, Vor und Neu laden. Logins bleiben gespeichert, bis zu 4 Seiten bleiben im Hintergrund offen.
 - **🚀 Programme:** startet Programme auf dem Pi, zum Beispiel Terminal, Dateimanager oder VLC.
 - **🎵 Spotify-Seite:** Albumcover, Titel, Fortschritt, ⏮ ⏯ ⏭, Zufall, Wiederholen, Lautstärke, deine Playlists mit Bildern und die Wahl des Wiedergabegeräts (z. B. Raspotify, Handy, PC). Läuft über die offizielle Spotify-Schnittstelle und braucht Premium (siehe unten).
-- **🎶 Musik-Leiste:** Solange Musik läuft (Spotify, YouTube, VLC …), zeigt die Startseite unten Interpret und Titel mit ⏮ ⏯ ⏭ an.
+- **🎶 Musik-Leiste:** Solange Musik läuft (Spotify, YouTube, VLC …), zeigen die App-Seiten unten Interpret und Titel mit ⏮ ⏯ ⏭ an.
 - **⚡ Befehle:** führt Befehle aus, zum Beispiel `docker restart portainer`, und zeigt das Ergebnis kurz an. Auf Wunsch kommt vorher eine Sicherheitsabfrage.
 - **📋 Vorlagen:**
   - **Web-Apps:** über 30 Homelab-Dienste mit Logo und Standard-Port. Du tippst nur noch die IP-Adresse ein.
@@ -109,6 +122,10 @@ Als Ziel trägst du drei Dinge mit Leerzeichen getrennt ein: **IP-Adresse, Serie
 3. Die **Client ID** der App kopieren.
 4. In TouchDeck den Spotify-Button antippen, die Client ID eintragen und auf **Verbinden** tippen. Danach bei Spotify anmelden, am besten mit E-Mail und Passwort.
 
+Hast du Spotify schon für PhoneBox eingerichtet, kannst du dieselbe App nehmen: Trag bei ihr unter **Edit** zusätzlich die Redirect URI `http://127.0.0.1:8888/callback` ein und nutze ihre Client ID.
+
+Danach zeigt auch die Startseite, was gerade in Spotify läuft, egal ob auf dem Handy, dem PC oder dem Pi.
+
 TouchDeck sieht dein Spotify-Passwort nicht. Die Anmeldung läuft direkt bei Spotify (OAuth mit PKCE). Gespeichert wird nur ein Zugangsschlüssel, den nur dein Benutzer lesen kann (`~/.config/touchdeck/spotify.json`). Mit **⏏** auf der Spotify-Seite meldest du dich wieder ab.
 
 **Tipp:** Mit [Raspotify](https://github.com/dtcooper/raspotify) wird der Pi selbst zum Spotify-Lautsprecher. Du wählst ihn dann auf der Spotify-Seite oben bei 🔊 als Gerät aus.
@@ -117,6 +134,8 @@ TouchDeck sieht dein Spotify-Passwort nicht. Die Anmeldung läuft direkt bei Spo
 
 | Aktion | So geht's |
 |---|---|
+| Zwischen Startseite und Apps wechseln | nach links oder rechts wischen, die Punkte unten antippen oder ← → auf der Tastatur |
+| Wetter-Ort ändern | auf der Startseite lange aufs Wetter drücken |
 | Button ausführen | antippen |
 | Button bearbeiten | lange drücken (oder „✎ Bearbeiten“, dann antippen) |
 | Neuer Button | „✎ Bearbeiten“ → „＋ Neu“ |
@@ -139,6 +158,7 @@ Die Datei `~/.config/touchdeck/config.json` kannst du auch von Hand bearbeiten:
 | `web_zoom` | Zoom für Webseiten, z. B. `0.8` |
 | `preload_web` | Browser-Teil im Hintergrund vorladen (`true`/`false`) |
 | `media_bar` | Musik-Leiste anzeigen (`true`/`false`) |
+| `dashboard` | Startseite: `{"enabled": true, "city": "Rostock"}` – mit `false` gibt es nur die App-Seiten |
 | `columns`, `rows` | Raster festlegen, `0` = automatisch |
 
 **Eigene Bilder:** PNG- oder SVG-Dateien nach `~/.config/touchdeck/icons/` kopieren. Sie erscheinen dann im Editor unter „🖼 Eigene Bilder“.
@@ -162,7 +182,8 @@ TouchDeck schützt aber nicht den ganzen Pi. Dafür solltest du ein eigenes, sta
 
 - Selbstsignierte Zertifikate (z. B. Proxmox auf Port 8006) werden **nur** für Geräte im Heimnetz und im Tailscale-Netz akzeptiert.
 - Befehle laufen mit deinem Benutzer. `sudo` funktioniert nur, wenn dein Benutzer es ohne Passwort darf (beim Standardbenutzer von Raspberry Pi OS ist das so).
-- Spotify braucht den Chromium-Browser von Raspberry Pi OS (ist vorinstalliert). Beim ersten Öffnen meldest du dich dort einmal bei Spotify an.
+- Die Vorlage „Spotify Webplayer“ braucht den Chromium-Browser von Raspberry Pi OS (ist vorinstalliert). Beim ersten Öffnen meldest du dich dort einmal bei Spotify an.
+- Den Grafiktakt liest TouchDeck mit `vcgencmd` (gehört zu Raspberry Pi OS). Die Lautstärke regelt es über PipeWire (`wpctl`) oder PulseAudio (`pactl`).
 - Logos werden beim ersten Gebrauch aus dem Internet geladen und danach lokal gespeichert.
 - Testen am PC: `python3 touchdeck.py --windowed`
 
