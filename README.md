@@ -1,0 +1,84 @@
+# TouchDeck
+
+**Ein Stream-Deck-artiger Starter für den Raspberry Pi mit 7-Zoll-Touchscreen.**
+Große Kacheln mit echten Logos öffnen Weboberflächen direkt in der App, starten Programme auf dem Pi oder führen Befehle aus. Eingerichtet wird alles direkt am Touchscreen.
+
+![Startseite](docs/startseite.png)
+
+## Funktionen
+
+- **🌐 Webseiten in der App:** Portainer, Proxmox, Home Assistant, NAS und so weiter öffnen sich im Vollbild in TouchDeck. Oben gibt es Start, Zurück, Vor und Neu laden. Logins bleiben gespeichert, bis zu 4 Seiten bleiben im Hintergrund offen.
+- **🚀 Programme:** startet Programme auf dem Pi, zum Beispiel Terminal, Dateimanager oder VLC.
+- **⚡ Befehle:** führt Befehle aus, zum Beispiel `docker restart portainer`, und zeigt das Ergebnis kurz an. Auf Wunsch kommt vorher eine Sicherheitsabfrage.
+- **📋 Vorlagen:**
+  - **Web-Apps:** über 30 Homelab-Dienste mit Logo und Standard-Port. Du tippst nur noch die IP-Adresse ein.
+  - **Programme auf dem Pi:** alle installierten Programme mit ihrem echten Symbol.
+- **🖼 Echte Bilder:** Logo-Suche in der Sammlung [dashboard-icons](https://github.com/homarr-labs/dashboard-icons) mit tausenden Logos, dazu Emojis oder eigene Bilder.
+- **⌨️ Bildschirmtastatur** mit deutschem Layout (QWERTZ, Umlaute, Sonderzeichen).
+- Funktioniert quer (800×480) und hochkant (zum Beispiel Touch Display 2), mit mehreren Seiten, wenn die Buttons nicht auf eine passen.
+
+| Vorlagen | Logo-Suche |
+|---|---|
+| ![Vorlagen](docs/vorlagen.png) | ![Logo-Suche](docs/logo-suche.png) |
+
+| Button bearbeiten | Sicherheitsabfrage |
+|---|---|
+| ![Editor](docs/editor.png) | ![Nachfrage](docs/nachfrage.png) |
+
+## Installation
+
+Voraussetzung: Raspberry Pi OS mit Desktop (Bookworm oder neuer), getestet für den Raspberry Pi 4.
+
+```bash
+git clone https://github.com/kryptostar10-source/touchdeck.git
+cd touchdeck
+bash install.sh
+sudo reboot
+```
+
+Das Skript installiert PyQt mit WebEngine und die Emoji-Schrift. Es richtet den Autostart und einen Menüeintrag ein und fügt deinen Benutzer zur Gruppe `docker` hinzu, damit die Docker-Buttons ohne `sudo` funktionieren.
+
+**Update auf eine neue Version:**
+```bash
+cd touchdeck
+git pull
+bash install.sh
+```
+
+## Bedienung
+
+| Aktion | So geht's |
+|---|---|
+| Button ausführen | antippen |
+| Button bearbeiten | lange drücken (oder „✎ Bearbeiten“, dann antippen) |
+| Neuer Button | „✎ Bearbeiten“ → „＋ Neu“ |
+| Vorlage nutzen | im Editor „📋 Vorlagen“ |
+| Logo/Bild ändern | im Editor auf das Symbol links neben dem Namen tippen |
+| Reihenfolge ändern | im Editor ◀ ▶ |
+| Zurück aus einer Webseite | „⌂ Start“ (Seite bleibt offen) oder „✕“ (Seite schließen) |
+| Zurück aus einem Programm | das Programm schließen |
+| App beenden | „✎ Bearbeiten“ → „✕ Beenden“ (am PC auch Strg+Q) |
+
+## Einstellungen
+
+Die Datei `~/.config/touchdeck/config.json` kannst du auch von Hand bearbeiten:
+
+| Einstellung | Bedeutung |
+|---|---|
+| `fullscreen` | Vollbild (`true`/`false`) |
+| `hide_cursor` | Mauszeiger ausblenden (`true`/`false`) |
+| `web_zoom` | Zoom für Webseiten, z. B. `0.8` |
+| `columns`, `rows` | Raster festlegen, `0` = automatisch |
+
+**Eigene Bilder:** PNG- oder SVG-Dateien nach `~/.config/touchdeck/icons/` kopieren. Sie erscheinen dann im Editor unter „🖼 Eigene Bilder“.
+
+## Gut zu wissen
+
+- Selbstsignierte Zertifikate (z. B. Proxmox auf Port 8006) werden **nur** für Geräte im Heimnetz und im Tailscale-Netz akzeptiert.
+- Befehle laufen mit deinem Benutzer. `sudo` funktioniert nur, wenn dein Benutzer es ohne Passwort darf (beim Standardbenutzer von Raspberry Pi OS ist das so).
+- Logos werden beim ersten Gebrauch aus dem Internet geladen und danach lokal gespeichert.
+- Testen am PC: `python3 touchdeck.py --windowed`
+
+## Danksagung
+
+Logos: [homarr-labs/dashboard-icons](https://github.com/homarr-labs/dashboard-icons) (Apache-2.0). Die Logos und Markennamen gehören ihren jeweiligen Inhabern.

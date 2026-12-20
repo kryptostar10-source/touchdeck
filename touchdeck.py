@@ -1,0 +1,1929 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+TouchDeck – ein Stream-Deck-artiger Starter für den Raspberry Pi mit Touchscreen.
+
+Jeder Button kann
+  • eine Weboberfläche direkt in der App öffnen (Portainer, Proxmox, NAS …),
+  • ein Programm auf dem Pi starten (Terminal, Dateimanager …),
+  • einen Befehl ausführen (Container starten/stoppen, Neustart …).
+
+Buttons zeigen echte Bilder: Logos aus der Sammlung „dashboard-icons“,
+die Symbole der installierten Programme oder eigene Bilder.
+
+Bedienung:
+  • Button antippen            → ausführen
+  • Button lange drücken       → bearbeiten
+  • „✎ Bearbeiten“ oben rechts → Bearbeiten-Modus (Buttons hinzufügen, ändern,
+                                 verschieben, löschen, App beenden)
+
+Konfiguration: ~/.config/touchdeck/config.json
+Eigene Bilder: ~/.config/touchdeck/icons/
+Testen am PC:  python3 touchdeck.py --windowed
+"""
+
+import glob
+import ipaddress
+import json
+import os
+import re
+import shlex
+import subprocess
+import sys
+import time
+import uuid
+from datetime import datetime
+
+__version__ = "1.1.0"
+
+# Touch-Gesten (Wischen/Zoomen) in Webseiten erlauben
+_flags = os.environ.get("QTWEBENGINE_CHROMIUM_FLAGS", "")
+if "--touch-events" not in _flags:
+    _flags += " --touch-events=enabled"
+if hasattr(os, "geteuid") and os.geteuid() == 0 and "--no-sandbox" not in _flags:
+    _flags += " --no-sandbox"  # Chromium startet als root nur ohne Sandbox
+os.environ["QTWEBENGINE_CHROMIUM_FLAGS"] = _flags.strip()
+
+try:
+    from PyQt6.QtCore import Qt, QUrl, QTimer, QProcess, QObject, QRect, QSize, pyqtSignal
+    from PyQt6.QtGui import QColor, QIcon
+    from PyQt6.QtWidgets import (
+        QApplication, QMainWindow, QWidget, QStackedWidget, QVBoxLayout,
+        QHBoxLayout, QGridLayout, QPushButton, QLabel, QLineEdit, QFrame,
+        QSizePolicy, QCheckBox, QButtonGroup, QScrollArea, QScroller, QToolButton,
+    )
+    from PyQt6.QtNetwork import QNetworkAccessManager, QNetworkRequest, QNetworkReply
+    from PyQt6.QtWebEngineWidgets import QWebEngineView
+    from PyQt6.QtWebEngineCore import QWebEnginePage, QWebEngineProfile
+    QT6 = True
+except ImportError:
+    try:
+        from PyQt5.QtCore import Qt, QUrl, QTimer, QProcess, QObject, QRect, QSize, pyqtSignal
+        from PyQt5.QtGui import QColor, QIcon
+        from PyQt5.QtWidgets import (
+            QApplication, QMainWindow, QWidget, QStackedWidget, QVBoxLayout,
+            QHBoxLayout, QGridLayout, QPushButton, QLabel, QLineEdit, QFrame,
+            QSizePolicy, QCheckBox, QButtonGroup, QScrollArea, QScroller, QToolButton,
+        )
+        from PyQt5.QtNetwork import QNetworkAccessManager, QNetworkRequest, QNetworkReply
+        from PyQt5.QtWebEngineWidgets import QWebEngineView, QWebEnginePage, QWebEngineProfile
+        QT6 = False
+    except ImportError:
+        sys.stderr.write(
+            "TouchDeck braucht PyQt mit WebEngine.\n"
+            "Installieren mit:  sudo apt install python3-pyqt6.qtwebengine\n"
+            "         oder:     sudo apt install python3-pyqt5.qtwebengine\n"
+        )
+        sys.exit(1)
+
+
+# ---------------------------------------------------------------------------
+# Kleine Helfer, damit der Code mit PyQt5 und PyQt6 läuft
+# ---------------------------------------------------------------------------
+
+def _enum(owner, scope, name):
+    group = getattr(owner, scope, None)
+    if group is not None and hasattr(group, name):
+        return getattr(group, name)
+    return getattr(owner, name)
+
+
+def _ival(x):
+    return getattr(x, "value", x)
+
+
+ALIGN_CENTER = _enum(Qt, "AlignmentFlag", "AlignCenter")
+ALIGN_TOP_LEFT = _enum(Qt, "AlignmentFlag", "AlignTop") | _enum(Qt, "AlignmentFlag", "AlignLeft")
+NO_FOCUS = _enum(Qt, "FocusPolicy", "NoFocus")
+WA_MOUSE_TRANSPARENT = _enum(Qt, "WidgetAttribute", "WA_TransparentForMouseEvents")
+WA_STYLED_BG = _enum(Qt, "WidgetAttribute", "WA_StyledBackground")
+BLANK_CURSOR = _enum(Qt, "CursorShape", "BlankCursor")
+KEY_ESCAPE = _enum(Qt, "Key", "Key_Escape")
+KEY_Q = _enum(Qt, "Key", "Key_Q")
+CTRL_MOD = _enum(Qt, "KeyboardModifier", "ControlModifier")
+AA_SHARE_GL = _enum(Qt, "ApplicationAttribute", "AA_ShareOpenGLContexts")
+PLAIN_TEXT = _enum(Qt, "TextFormat", "PlainText")
+SCROLLBAR_OFF = _enum(Qt, "ScrollBarPolicy", "ScrollBarAlwaysOff")
+TEXT_UNDER_ICON = _enum(Qt, "ToolButtonStyle", "ToolButtonTextUnderIcon")
+TEXT_ONLY = _enum(Qt, "ToolButtonStyle", "ToolButtonTextOnly")
+ELIDE_RIGHT = _enum(Qt, "TextElideMode", "ElideRight")
+EXPANDING = _enum(QSizePolicy, "Policy", "Expanding")
+NO_FRAME = _enum(QFrame, "Shape", "NoFrame")
+SCROLL_GESTURE = _enum(QScroller, "ScrollerGestureType", "LeftMouseButtonGesture")
+MERGED_CHANNELS = _enum(QProcess, "ProcessChannelMode", "MergedChannels")
+NOT_RUNNING = _enum(QProcess, "ProcessState", "NotRunning")
+FAILED_TO_START = _enum(QProcess, "ProcessError", "FailedToStart")
+NORMAL_EXIT = _enum(QProcess, "ExitStatus", "NormalExit")
+NET_NO_ERROR = _enum(QNetworkReply, "NetworkError", "NoError")
+REDIRECT_POLICY = _enum(QNetworkRequest, "RedirectPolicy", "NoLessSafeRedirectPolicy")
+FORCE_COOKIES = _enum(QWebEngineProfile, "PersistentCookiesPolicy", "ForcePersistentCookies")
+
+
+# ---------------------------------------------------------------------------
+# Konstanten
+# ---------------------------------------------------------------------------
+
+CONFIG_DIR = os.path.join(os.path.expanduser("~"), ".config", "touchdeck")
+CONFIG_FILE = os.path.join(CONFIG_DIR, "config.json")
+ICON_DIR = os.path.join(CONFIG_DIR, "icons")
+LOGO_INDEX_FILE = os.path.join(CONFIG_DIR, "logo-index.json")
+LOGO_BASE = os.environ.get(
+    "TOUCHDECK_LOGO_BASE", "https://cdn.jsdelivr.net/gh/homarr-labs/dashboard-icons")
+MAX_CACHED_PAGES = 4  # so viele Webseiten bleiben im Hintergrund geöffnet
+IP_PLACEHOLDER = "IP-ADRESSE"
+
+COLORS = ["#2563eb", "#16a34a", "#dc2626", "#ea580c", "#9333ea",
+          "#0891b2", "#ca8a04", "#db2777", "#0d9488", "#475569"]
+
+ICONS = ["🐳", "🖥️", "💻", "📁", "🌐", "🔒", "⛏️", "⏹️", "▶️", "🔄",
+         "🔌", "🏠", "📊", "📈", "🎵", "🎬", "📷", "💡", "🌡️", "⚙️",
+         "🛠️", "📦", "🗄️", "💾", "🖨️", "🎮", "📺", "📻", "☁️", "🔔",
+         "📅", "⏰", "🧮", "📝", "🔍", "🚀", "⚡", "🔥", "❄️", "🟢",
+         "🔴", "🟡", "⭐", "❤️", "🤖", "🐧", "🍓", "🧠", "📡", "🛡️"]
+
+TYPES = [("web", "🌐 Webseite"), ("app", "🚀 Programm"), ("cmd", "⚡ Befehl")]
+
+PLACEHOLDERS = {
+    "web": "Adresse, z. B. http://192.168.2.147:9003",
+    "app": "Programm, z. B. lxterminal",
+    "cmd": "Befehl, z. B. docker restart portainer",
+}
+
+# Fertige Web-Apps fürs Homelab: (Name, Logo, Adresse, Farbe)
+WEB_PRESETS = [
+    ("Portainer", "portainer", "http://IP-ADRESSE:9000", "#2563eb"),
+    ("Proxmox", "proxmox", "https://IP-ADRESSE:8006", "#ea580c"),
+    ("Home Assistant", "home-assistant", "http://IP-ADRESSE:8123", "#0891b2"),
+    ("Pi-hole", "pi-hole", "http://IP-ADRESSE/admin", "#dc2626"),
+    ("AdGuard Home", "adguard-home", "http://IP-ADRESSE:3000", "#16a34a"),
+    ("UGREEN NAS", "ugreen-nas", "http://IP-ADRESSE:9999", "#0d9488"),
+    ("TrueNAS", "truenas", "http://IP-ADRESSE", "#2563eb"),
+    ("OpenMediaVault", "openmediavault", "http://IP-ADRESSE", "#0891b2"),
+    ("Umbrel", "umbrel", "http://umbrel.local", "#9333ea"),
+    ("Jellyfin", "jellyfin", "http://IP-ADRESSE:8096", "#9333ea"),
+    ("Plex", "plex", "http://IP-ADRESSE:32400/web", "#ca8a04"),
+    ("Immich", "immich", "http://IP-ADRESSE:2283", "#2563eb"),
+    ("Nextcloud", "nextcloud", "http://IP-ADRESSE", "#0891b2"),
+    ("Paperless-ngx", "paperless-ngx", "http://IP-ADRESSE:8000", "#16a34a"),
+    ("Vaultwarden", "vaultwarden", "https://IP-ADRESSE", "#475569"),
+    ("Syncthing", "syncthing", "http://IP-ADRESSE:8384", "#0891b2"),
+    ("qBittorrent", "qbittorrent", "http://IP-ADRESSE:8080", "#2563eb"),
+    ("Grafana", "grafana", "http://IP-ADRESSE:3000", "#ea580c"),
+    ("Uptime Kuma", "uptime-kuma", "http://IP-ADRESSE:3001", "#16a34a"),
+    ("Glances", "glances", "http://IP-ADRESSE:61208", "#475569"),
+    ("Netdata", "netdata", "http://IP-ADRESSE:19999", "#16a34a"),
+    ("Nginx Proxy Manager", "nginx-proxy-manager", "http://IP-ADRESSE:81", "#dc2626"),
+    ("Node-RED", "node-red", "http://IP-ADRESSE:1880", "#dc2626"),
+    ("ESPHome", "esphome", "http://IP-ADRESSE:6052", "#475569"),
+    ("Zigbee2MQTT", "zigbee2mqtt", "http://IP-ADRESSE:8080", "#ca8a04"),
+    ("Frigate", "frigate", "http://IP-ADRESSE:5000", "#2563eb"),
+    ("n8n", "n8n", "http://IP-ADRESSE:5678", "#db2777"),
+    ("Homarr", "homarr", "http://IP-ADRESSE:7575", "#dc2626"),
+    ("Code-Server", "code-server", "http://IP-ADRESSE:8443", "#2563eb"),
+    ("FileBrowser", "filebrowser", "http://IP-ADRESSE:8080", "#0891b2"),
+    ("Duplicati", "duplicati", "http://IP-ADRESSE:8200", "#475569"),
+    ("Cockpit", "cockpit", "https://IP-ADRESSE:9090", "#475569"),
+    ("Webmin", "webmin", "https://IP-ADRESSE:10000", "#2563eb"),
+    ("UniFi", "unifi", "https://IP-ADRESSE:8443", "#2563eb"),
+    ("OctoPrint", "octoprint", "http://IP-ADRESSE", "#16a34a"),
+]
+
+
+# ---------------------------------------------------------------------------
+# Konfiguration
+# ---------------------------------------------------------------------------
+
+def new_id():
+    return uuid.uuid4().hex[:8]
+
+
+def logo_file(slug):
+    return f"logo-{slug}.png"
+
+
+def default_config():
+    def b(name, icon, image, color, typ, target, confirm=False):
+        return {"id": new_id(), "name": name, "icon": icon, "image": image, "color": color,
+                "type": typ, "target": target, "confirm": confirm}
+
+    return {
+        "fullscreen": True,
+        "hide_cursor": True,
+        "web_zoom": 0.8,
+        "columns": 0,  # 0 = automatisch
+        "rows": 0,     # 0 = automatisch
+        "buttons": [
+            b("Portainer", "🐳", logo_file("portainer"), "#2563eb", "web",
+              "http://192.168.2.147:9003"),
+            b("Proxmox", "🖥️", logo_file("proxmox"), "#ea580c", "web",
+              "https://192.168.2.10:8006"),
+            b("Terminal", "💻", "theme:lxterminal", "#0d9488", "app", "lxterminal"),
+            b("Dateien", "📁", "theme:system-file-manager", "#ca8a04", "app", "pcmanfm"),
+            b("Container", "📦", logo_file("docker"), "#9333ea", "cmd",
+              "docker ps --format '{{.Names}}' | paste -sd ',' | sed 's/,/, /g'"),
+            b("Miner Start", "⛏️", "", "#16a34a", "cmd", "docker start crypto-miner"),
+            b("Miner Stop", "⏹️", "", "#dc2626", "cmd", "docker stop crypto-miner", True),
+            b("Neustart", "🔄", "", "#475569", "cmd", "sudo reboot", True),
+            b("Ausschalten", "🔌", "", "#dc2626", "cmd", "sudo shutdown -h now", True),
+        ],
+    }
+
+
+def save_config(cfg):
+    os.makedirs(CONFIG_DIR, exist_ok=True)
+    tmp = CONFIG_FILE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(cfg, f, ensure_ascii=False, indent=2)
+    os.replace(tmp, CONFIG_FILE)
+
+
+def load_config():
+    defaults = default_config()
+    try:
+        with open(CONFIG_FILE, encoding="utf-8") as f:
+            cfg = json.load(f)
+    except FileNotFoundError:
+        save_config(defaults)
+        return defaults
+    except (json.JSONDecodeError, OSError):
+        # Kaputte Datei sichern und mit Standardwerten weitermachen
+        try:
+            os.replace(CONFIG_FILE, CONFIG_FILE + ".kaputt")
+        except OSError:
+            pass
+        save_config(defaults)
+        return defaults
+
+    for key, value in defaults.items():
+        if key != "buttons":
+            cfg.setdefault(key, value)
+    cfg.setdefault("buttons", [])
+    for btn in cfg["buttons"]:
+        btn.setdefault("id", new_id())
+        btn.setdefault("icon", "⭐")
+        btn.setdefault("image", "")
+        btn.setdefault("color", COLORS[0])
+        btn.setdefault("type", "web")
+        btn.setdefault("confirm", False)
+        btn.setdefault("name", "?")
+        btn.setdefault("target", "")
+    return cfg
+
+
+def normalize_url(url):
+    url = url.strip()
+    if "://" not in url:
+        url = "http://" + url
+    return url
+
+
+def is_local_host(host):
+    """Selbstsignierte Zertifikate nur im Heimnetz/Tailscale akzeptieren."""
+    host = (host or "").strip("[]").lower()
+    if not host:
+        return False
+    try:
+        ip = ipaddress.ip_address(host)
+        return (ip.is_private or ip.is_loopback or ip.is_link_local
+                or ip in ipaddress.ip_network("100.64.0.0/10"))
+    except ValueError:
+        return "." not in host or host.endswith(
+            (".local", ".lan", ".home", ".internal", ".ts.net", ".fritz.box"))
+
+
+# ---------------------------------------------------------------------------
+# Bilder: Logos, Programmsymbole, eigene Bilder
+# ---------------------------------------------------------------------------
+
+_icon_file_cache = {}
+
+
+def _find_icon_file(name):
+    """Sucht ein Programmsymbol in den üblichen Ordnern, falls Qt das Theme nicht kennt."""
+    if name in _icon_file_cache:
+        return _icon_file_cache[name]
+    exts = (".png", ".svg", ".xpm")
+    found = None
+    for folder in (os.path.expanduser("~/.local/share/icons"), "/usr/share/pixmaps"):
+        for ext in exts:
+            path = os.path.join(folder, name + ext)
+            if os.path.isfile(path):
+                found = path
+                break
+        if found:
+            break
+    if not found:
+        bases = (os.path.expanduser("~/.local/share/icons"), "/usr/share/icons")
+        sizes = ("scalable", "256x256", "192x192", "128x128", "96x96", "72x72",
+                 "64x64", "48x48", "36x36", "32x32")
+        for size in sizes:
+            for base in bases:
+                for path in glob.glob(os.path.join(base, "*", size, "*", name + ".*")):
+                    if path.endswith(exts):
+                        found = path
+                        break
+                if found:
+                    break
+            if found:
+                break
+    _icon_file_cache[name] = found
+    return found
+
+
+def image_path(image):
+    if not image or image.startswith("theme:"):
+        return None
+    return image if os.path.isabs(image) else os.path.join(ICON_DIR, image)
+
+
+def image_pixmap(image, size):
+    """Liefert ein Bild für einen Button oder None (dann wird das Emoji gezeigt)."""
+    if not image:
+        return None
+    if image.startswith("theme:"):
+        name = image[6:]
+        icon = QIcon.fromTheme(name)
+        if icon.isNull():
+            path = _find_icon_file(name)
+            if not path:
+                return None
+            icon = QIcon(path)
+    else:
+        path = image_path(image)
+        if not path or not os.path.isfile(path):
+            return None
+        icon = QIcon(path)
+    if icon.isNull():
+        return None
+    pm = icon.pixmap(QSize(size, size))
+    return None if pm.isNull() else pm
+
+
+def setup_icon_theme():
+    if hasattr(QIcon, "setFallbackThemeName"):
+        QIcon.setFallbackThemeName("hicolor")
+    if not QIcon.themeName() or QIcon.themeName() == "hicolor":
+        for theme in ("PiXflat", "PiXnoir", "Adwaita", "elementary-xfce", "gnome"):
+            if os.path.isdir(os.path.join("/usr/share/icons", theme)):
+                QIcon.setThemeName(theme)
+                break
+
+
+def _parse_desktop_file(path):
+    entry = {}
+    in_section = False
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            for line in f:
+                line = line.strip()
+                if line.startswith("["):
+                    in_section = line == "[Desktop Entry]"
+                    continue
+                if not in_section or "=" not in line or line.startswith("#"):
+                    continue
+                key, value = line.split("=", 1)
+                entry.setdefault(key.strip(), value.strip())
+    except OSError:
+        return None
+    return entry
+
+
+def scan_desktop_apps():
+    """Alle installierten Programme mit Name, Startbefehl und Symbol."""
+    folders = [
+        "/usr/share/applications",
+        "/usr/local/share/applications",
+        "/var/lib/flatpak/exports/share/applications",
+        os.path.expanduser("~/.local/share/flatpak/exports/share/applications"),
+        os.path.expanduser("~/.local/share/applications"),
+    ]
+    lang = (os.environ.get("LANG") or "de")[:2]
+    apps = {}
+    for folder in folders:
+        for path in sorted(glob.glob(os.path.join(folder, "*.desktop"))):
+            entry = _parse_desktop_file(path)
+            if not entry or entry.get("Type", "Application") != "Application":
+                continue
+            if entry.get("NoDisplay", "").lower() == "true" or entry.get("Hidden", "").lower() == "true":
+                continue
+            exe = entry.get("Exec", "")
+            exe = re.sub(r"%[fFuUickdDnNvm]", "", exe).replace("%%", "%")
+            exe = " ".join(exe.split())
+            if not exe or os.path.basename(path) == "touchdeck.desktop":
+                continue
+            if entry.get("Terminal", "").lower() == "true":
+                exe = "x-terminal-emulator -e " + exe
+            name = entry.get(f"Name[{lang}]") or entry.get("Name") or os.path.basename(path)[:-8]
+            icon = entry.get("Icon", "")
+            image = icon if icon.startswith("/") else (f"theme:{icon}" if icon else "")
+            apps[os.path.basename(path)] = {"name": name, "target": exe, "image": image}
+    return sorted(apps.values(), key=lambda a: a["name"].casefold())
+
+
+class LogoService(QObject):
+    """Lädt Logos aus der Sammlung „dashboard-icons“ und speichert sie lokal."""
+    index_changed = pyqtSignal(str)  # "" = ok, sonst Fehlermeldung
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.nam = QNetworkAccessManager(self)
+        if hasattr(self.nam, "setRedirectPolicy"):
+            self.nam.setRedirectPolicy(REDIRECT_POLICY)
+        self.names = []
+        self.cache_time = 0
+        self.loading = False
+        self.pending = {}
+        try:
+            with open(LOGO_INDEX_FILE, encoding="utf-8") as f:
+                data = json.load(f)
+            self.names = list(data.get("names", []))
+            self.cache_time = float(data.get("time", 0))
+        except (OSError, ValueError):
+            pass
+
+    def ensure_index(self):
+        fresh = self.names and time.time() - self.cache_time < 7 * 86400
+        if fresh:
+            self.index_changed.emit("")
+            return
+        if self.loading:
+            return
+        self.loading = True
+        reply = self.nam.get(QNetworkRequest(QUrl(LOGO_BASE + "/tree.json")))
+        reply.finished.connect(lambda r=reply: self._index_done(r))
+
+    def _index_done(self, reply):
+        self.loading = False
+        err = reply.error()
+        data = bytes(reply.readAll())
+        reply.deleteLater()
+        if err != NET_NO_ERROR:
+            self.index_changed.emit("" if self.names else
+                                    "Logo-Liste konnte nicht geladen werden – Internet prüfen")
+            return
+        try:
+            png = json.loads(data.decode("utf-8")).get("png", [])
+        except (ValueError, AttributeError):
+            self.index_changed.emit("Logo-Liste ist fehlerhaft")
+            return
+        self.names = sorted(n[:-4] for n in png if isinstance(n, str) and n.endswith(".png"))
+        self.cache_time = time.time()
+        try:
+            os.makedirs(CONFIG_DIR, exist_ok=True)
+            with open(LOGO_INDEX_FILE, "w", encoding="utf-8") as f:
+                json.dump({"time": self.cache_time, "names": self.names}, f)
+        except OSError:
+            pass
+        self.index_changed.emit("")
+
+    def search(self, query, limit=30):
+        q = re.sub(r"[^a-z0-9]+", "-", query.lower()).strip("-")
+        if not q:
+            return []
+        variant = q.endswith(("-light", "-dark"))
+        hits = [n for n in self.names
+                if q in n and (variant or not n.endswith(("-light", "-dark")))]
+        hits.sort(key=lambda n: (n != q, not n.startswith(q), len(n), n))
+        return hits[:limit]
+
+    def fetch(self, slug, callback):
+        """Ruft callback(pfad) auf, sobald das Logo lokal liegt (oder None bei Fehler)."""
+        path = os.path.join(ICON_DIR, logo_file(slug))
+        if os.path.isfile(path):
+            callback(path)
+            return
+        if slug in self.pending:
+            self.pending[slug].append(callback)
+            return
+        self.pending[slug] = [callback]
+        reply = self.nam.get(QNetworkRequest(QUrl(f"{LOGO_BASE}/png/{slug}.png")))
+        reply.finished.connect(lambda r=reply, s=slug: self._file_done(r, s))
+
+    def _file_done(self, reply, slug):
+        ok = reply.error() == NET_NO_ERROR
+        data = bytes(reply.readAll())
+        reply.deleteLater()
+        path = None
+        if ok and data.startswith(b"\x89PNG\r\n\x1a\n"):
+            try:
+                os.makedirs(ICON_DIR, exist_ok=True)
+                path = os.path.join(ICON_DIR, logo_file(slug))
+                with open(path + ".tmp", "wb") as f:
+                    f.write(data)
+                os.replace(path + ".tmp", path)
+            except OSError:
+                path = None
+        for cb in self.pending.pop(slug, []):
+            try:
+                cb(path)
+            except RuntimeError:
+                pass  # Fenster/Knopf gibt es inzwischen nicht mehr
+
+
+# ---------------------------------------------------------------------------
+# Aussehen
+# ---------------------------------------------------------------------------
+
+APP_STYLE = """
+QMainWindow { background: #0f172a; }
+QWidget { color: #e2e8f0; font-size: 16px; }
+QLabel { background: transparent; }
+QPushButton { background: #1e293b; border: none; border-radius: 10px; padding: 6px 12px; }
+QPushButton:pressed { background: #475569; }
+QPushButton:checked { background: #2563eb; color: white; }
+QLineEdit { background: #1e293b; border: 2px solid #334155; border-radius: 10px;
+            padding: 2px 10px; font-size: 18px; selection-background-color: #2563eb; }
+QLineEdit:focus { border-color: #3b82f6; }
+QCheckBox { spacing: 8px; }
+QCheckBox::indicator { width: 26px; height: 26px; }
+QToolButton { background: #1e293b; border: none; border-radius: 10px; font-size: 12px; }
+QToolButton:pressed { background: #475569; }
+QScrollArea { background: transparent; }
+QScrollArea > QWidget > QWidget { background: transparent; }
+QScrollBar:vertical { width: 10px; background: transparent; }
+QScrollBar::handle:vertical { background: #475569; border-radius: 5px; min-height: 30px; }
+QScrollBar::add-line, QScrollBar::sub-line { height: 0; }
+"""
+
+
+def plain_label(text="", style=""):
+    lbl = QLabel(text)
+    lbl.setTextFormat(PLAIN_TEXT)
+    if style:
+        lbl.setStyleSheet(style)
+    return lbl
+
+
+def touch_button(text, height=40, style=""):
+    btn = QPushButton(text)
+    btn.setFocusPolicy(NO_FOCUS)
+    btn.setMinimumHeight(height)
+    if style:
+        btn.setStyleSheet(style)
+    return btn
+
+
+# ---------------------------------------------------------------------------
+# Kachel
+# ---------------------------------------------------------------------------
+
+class Tile(QPushButton):
+    tapped = pyqtSignal()
+    held = pyqtSignal()
+
+    def __init__(self, icon, name, color, image="", edit_mode=False, parent=None):
+        super().__init__(parent)
+        self.icon_text = icon or ""
+        self.image = image or ""
+        self.setFocusPolicy(NO_FOCUS)
+        self.setSizePolicy(EXPANDING, EXPANDING)
+        self.setMinimumSize(60, 60)
+
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(6, 6, 6, 6)
+        lay.setSpacing(4)
+        self.icon_lbl = plain_label(self.icon_text)
+        self.name_lbl = plain_label(name, "font-size: 15px; font-weight: 600; color: white;")
+        self.name_lbl.setWordWrap(True)
+        for lbl in (self.icon_lbl, self.name_lbl):
+            lbl.setAlignment(ALIGN_CENTER)
+            lbl.setAttribute(WA_MOUSE_TRANSPARENT, True)
+        lay.addStretch(1)
+        lay.addWidget(self.icon_lbl)
+        lay.addWidget(self.name_lbl)
+        lay.addStretch(1)
+
+        base = QColor(color)
+        if not base.isValid():
+            base = QColor(COLORS[0])
+        border = "3px dashed rgba(255,255,255,0.8)" if edit_mode else "none"
+        self.setStyleSheet(
+            f"QPushButton {{ background: {base.name()}; border: {border}; border-radius: 16px; }}"
+            f"QPushButton:pressed {{ background: {base.darker(150).name()}; }}"
+        )
+
+        self._held = False
+        self._timer = QTimer(self)
+        self._timer.setSingleShot(True)
+        self._timer.setInterval(650)
+        self._timer.timeout.connect(self._on_hold)
+        self.pressed.connect(self._on_press)
+        self.released.connect(self._timer.stop)
+        self.clicked.connect(self._on_click)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        size = max(22, min(64, int(self.height() * 0.40)))
+        pm = image_pixmap(self.image, size) if self.image else None
+        if pm is not None:
+            self.icon_lbl.setStyleSheet("")
+            self.icon_lbl.setPixmap(pm)
+        else:
+            self.icon_lbl.setText(self.icon_text)
+            self.icon_lbl.setStyleSheet(f"font-size: {int(size * 0.8)}px;")
+
+    def _on_press(self):
+        self._held = False
+        self._timer.start()
+
+    def _on_hold(self):
+        if self.isDown():
+            self._held = True
+            self.setDown(False)
+            self.held.emit()
+
+    def _on_click(self):
+        self._timer.stop()
+        if not self._held:
+            self.tapped.emit()
+
+
+# ---------------------------------------------------------------------------
+# Bildschirmtastatur
+# ---------------------------------------------------------------------------
+
+class Keyboard(QWidget):
+    enter = pyqtSignal()
+
+    ABC = [
+        list("1234567890"),
+        list("qwertzuiopü"),
+        list("asdfghjklöä"),
+        ["SHIFT"] + list("yxcvbnm") + ["BKSP"],
+        ["SYM", "/", ":", "SPACE", ".", "-", "ENTER"],
+    ]
+    SYM = [
+        list("1234567890"),
+        list("-/:;()$&@\""),
+        list("_=+*#%~|\\'"),
+        list("[]{}<>!?,^") + ["BKSP"],
+        ["ABC", "SPACE", ".", "ENTER"],
+    ]
+    LABELS = {"SHIFT": "⇧", "BKSP": "⌫", "SYM": "?123", "ABC": "ABC",
+              "SPACE": "Leertaste", "ENTER": "↵"}
+    STRETCH = {"SPACE": 8, "SHIFT": 3, "BKSP": 3, "SYM": 3, "ABC": 3, "ENTER": 3}
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.target = None
+        self.shift = False
+        self.letter_buttons = []
+        self.setStyleSheet(
+            "QPushButton { background: #334155; font-size: 19px; padding: 0; border-radius: 8px; }"
+            "QPushButton:pressed { background: #64748b; }"
+            "QPushButton[special=\"true\"] { background: #1e293b; font-size: 17px; }"
+        )
+        self.pages = QStackedWidget(self)
+        self.pages.addWidget(self._build(self.ABC, letters=True))
+        self.pages.addWidget(self._build(self.SYM, letters=False))
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.addWidget(self.pages)
+
+    def _build(self, rows, letters):
+        page = QWidget()
+        v = QVBoxLayout(page)
+        v.setContentsMargins(2, 2, 2, 2)
+        v.setSpacing(4)
+        for row in rows:
+            h = QHBoxLayout()
+            h.setSpacing(4)
+            for key in row:
+                special = key in self.LABELS
+                label = self.LABELS.get(key, key).replace("&", "&&")
+                btn = QPushButton(label)
+                btn.setFocusPolicy(NO_FOCUS)
+                btn.setMinimumHeight(34)
+                btn.setSizePolicy(EXPANDING, EXPANDING)
+                if special:
+                    btn.setProperty("special", True)
+                if key == "BKSP":
+                    btn.setAutoRepeat(True)
+                    btn.setAutoRepeatDelay(400)
+                    btn.setAutoRepeatInterval(70)
+                btn.clicked.connect(lambda _=False, k=key: self._press(k))
+                if letters and not special and key.isalpha():
+                    self.letter_buttons.append((btn, key))
+                h.addWidget(btn, self.STRETCH.get(key, 2))
+            v.addLayout(h)
+        return page
+
+    def reset(self):
+        self.pages.setCurrentIndex(0)
+        self.set_shift(False)
+
+    def set_shift(self, on):
+        self.shift = on
+        for btn, key in self.letter_buttons:
+            btn.setText(key.upper() if on else key)
+
+    def _press(self, key):
+        if key == "SHIFT":
+            self.set_shift(not self.shift)
+            return
+        if key == "SYM":
+            self.pages.setCurrentIndex(1)
+            return
+        if key == "ABC":
+            self.pages.setCurrentIndex(0)
+            return
+        if key == "ENTER":
+            self.enter.emit()
+            return
+        if self.target is None:
+            return
+        if key == "BKSP":
+            self.target.backspace()
+            return
+        ch = " " if key == "SPACE" else key
+        if self.shift and ch.isalpha():
+            ch = ch.upper()
+            self.set_shift(False)
+        self.target.insert(ch)
+
+
+# ---------------------------------------------------------------------------
+# Auswahl-Raster (für Symbole, Logos, Programme)
+# ---------------------------------------------------------------------------
+
+class ChoiceGrid(QScrollArea):
+    """Scrollbares Raster aus Auswahlknöpfen. Wischen zum Scrollen."""
+    chosen = pyqtSignal(object)
+
+    def __init__(self, cell_w=96, cell_h=78, icon_size=40, parent=None):
+        super().__init__(parent)
+        self.cell_w, self.cell_h, self.icon_size = cell_w, cell_h, icon_size
+        self.setWidgetResizable(True)
+        self.setFrameShape(NO_FRAME)
+        self.setHorizontalScrollBarPolicy(SCROLLBAR_OFF)
+        self.inner = QWidget()
+        self.grid = QGridLayout(self.inner)
+        self.grid.setContentsMargins(0, 0, 0, 0)
+        self.grid.setSpacing(6)
+        self.grid.setAlignment(ALIGN_TOP_LEFT)
+        self.setWidget(self.inner)
+        QScroller.grabGesture(self.viewport(), SCROLL_GESTURE)
+        self.items = []
+        self.buttons = {}
+        self.message = None
+        self._cols = 0
+
+    def set_message(self, text):
+        self.items = []
+        self.message = text
+        self._rebuild()
+
+    def set_items(self, items):
+        """items: Liste von dicts mit key, label, emoji, image (Bildangabe)."""
+        self.items = items
+        self.message = None
+        self.verticalScrollBar().setValue(0)
+        self._rebuild()
+
+    def set_image(self, key, image):
+        btn = self.buttons.get(key)
+        if btn is None or not image:
+            return
+        pm = image_pixmap(image, self.icon_size)
+        if pm is not None:
+            btn.setIcon(QIcon(pm))
+
+    def _cols_for_width(self):
+        width = self.viewport().width() or self.width()
+        return max(1, (width + 6) // (self.cell_w + 6))
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if self._cols_for_width() != self._cols:
+            self._rebuild()
+
+    def _rebuild(self):
+        for btn in self.buttons.values():
+            self.grid.removeWidget(btn)
+            btn.hide()
+            btn.deleteLater()
+        self.buttons = {}
+        while self.grid.count():
+            item = self.grid.takeAt(0)
+            if item.widget():
+                item.widget().deleteLater()
+        self._cols = cols = self._cols_for_width()
+
+        if self.message is not None:
+            lbl = plain_label(self.message, "color: #94a3b8; font-size: 16px; padding: 10px;")
+            lbl.setWordWrap(True)
+            self.grid.addWidget(lbl, 0, 0, 1, max(1, cols))
+            return
+
+        for i, it in enumerate(self.items):
+            btn = QToolButton()
+            btn.setFocusPolicy(NO_FOCUS)
+            btn.setFixedSize(self.cell_w, self.cell_h)
+            label = it.get("label") or ""
+            if label:
+                btn.setToolButtonStyle(TEXT_UNDER_ICON)
+                btn.setText(btn.fontMetrics().elidedText(label, ELIDE_RIGHT, self.cell_w - 8))
+                btn.setIconSize(QSize(self.icon_size, self.icon_size))
+                pm = image_pixmap(it.get("image"), self.icon_size) if it.get("image") else None
+                if pm is not None:
+                    btn.setIcon(QIcon(pm))
+            else:
+                btn.setToolButtonStyle(TEXT_ONLY)
+                btn.setText(it.get("emoji", ""))
+                btn.setStyleSheet("font-size: 26px;")
+            btn.clicked.connect(lambda _=False, k=it["key"]: self.chosen.emit(k))
+            self.grid.addWidget(btn, i // cols, i % cols)
+            self.buttons[it["key"]] = btn
+
+
+class Panel(QFrame):
+    """Auswahlfläche mit Reitern, liegt im Editor über den Eingabefeldern."""
+    tab_changed = pyqtSignal(str)
+    closed = pyqtSignal()
+
+    def __init__(self, tabs, parent=None):
+        super().__init__(parent)
+        self.setObjectName("panel")
+        self.setStyleSheet("#panel { background: #0f172a; border-bottom: 2px solid #334155; }")
+        v = QVBoxLayout(self)
+        v.setContentsMargins(6, 4, 6, 6)
+        v.setSpacing(6)
+        head = QHBoxLayout()
+        head.setSpacing(6)
+        self.group = QButtonGroup(self)
+        self.group.setExclusive(True)
+        self.tab_btns = {}
+        for key, label in tabs:
+            btn = touch_button(label, 36)
+            btn.setCheckable(True)
+            btn.clicked.connect(lambda _=False, k=key: self.show_tab(k))
+            self.group.addButton(btn)
+            self.tab_btns[key] = btn
+            head.addWidget(btn, 1)
+        close = touch_button("✕", 36)
+        close.setFixedWidth(52)
+        close.clicked.connect(self.close_panel)
+        head.addWidget(close)
+        v.addLayout(head)
+        self.stack = QStackedWidget()
+        v.addWidget(self.stack, 1)
+        self.pages = {}
+        self.current = None
+        self.hide()
+
+    def close_panel(self):
+        self.hide()
+        self.closed.emit()
+
+    def add_page(self, key, widget):
+        self.pages[key] = widget
+        self.stack.addWidget(widget)
+
+    def show_tab(self, key):
+        self.current = key
+        self.tab_btns[key].setChecked(True)
+        self.stack.setCurrentWidget(self.pages[key])
+        self.tab_changed.emit(key)
+
+
+# ---------------------------------------------------------------------------
+# Editor (Button anlegen/bearbeiten)
+# ---------------------------------------------------------------------------
+
+class EditorPage(QWidget):
+    saved = pyqtSignal(dict)
+    delete_requested = pyqtSignal(str)
+    move_requested = pyqtSignal(str, int)
+    cancelled = pyqtSignal()
+
+    def __init__(self, logos, parent=None):
+        super().__init__(parent)
+        self.logos = logos
+        self.data = None
+        self.icon = ICONS[0]
+        self.image = ""
+        self.color = COLORS[0]
+        self.typ = "web"
+        self.desktop_apps = None
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(8, 6, 8, 4)
+        root.setSpacing(6)
+
+        # Zeile 1: Bild + Name + Vorlagen
+        r1 = QHBoxLayout()
+        self.icon_btn = touch_button("", 40, "font-size: 24px; padding: 0;")
+        self.icon_btn.setFixedWidth(64)
+        self.icon_btn.clicked.connect(self.open_symbols)
+        self.name_edit = QLineEdit()
+        self.name_edit.setPlaceholderText("Name")
+        self.name_edit.setFixedHeight(40)
+        tpl_btn = touch_button("📋 Vorlagen", 40, "background: #7c3aed; font-weight: 600;")
+        tpl_btn.clicked.connect(self.open_templates)
+        r1.addWidget(self.icon_btn)
+        r1.addWidget(self.name_edit, 1)
+        r1.addWidget(tpl_btn)
+
+        # Zeile 2: Typ
+        r2 = QHBoxLayout()
+        self.type_group = QButtonGroup(self)
+        self.type_group.setExclusive(True)
+        self.type_btns = {}
+        for key, label in TYPES:
+            btn = touch_button(label, 36)
+            btn.setCheckable(True)
+            btn.clicked.connect(lambda _=False, k=key: self.set_type(k))
+            self.type_group.addButton(btn)
+            self.type_btns[key] = btn
+            r2.addWidget(btn, 1)
+        self.confirm_cb = QCheckBox("Nachfragen")
+        self.confirm_cb.setFocusPolicy(NO_FOCUS)
+        r2.addWidget(self.confirm_cb)
+
+        # Zeile 3: Ziel
+        self.target_edit = QLineEdit()
+        self.target_edit.setFixedHeight(40)
+
+        # Zeile 4: Farben + Verschieben
+        r4 = QHBoxLayout()
+        r4.setSpacing(6)
+        self.color_btns = {}
+        for c in COLORS:
+            btn = QPushButton()
+            btn.setFocusPolicy(NO_FOCUS)
+            btn.setCheckable(True)
+            btn.setFixedSize(32, 32)
+            btn.setStyleSheet(
+                f"QPushButton {{ background: {c}; border-radius: 16px; border: 3px solid transparent; padding: 0; }}"
+                f"QPushButton:checked {{ border: 3px solid white; }}"
+            )
+            btn.clicked.connect(lambda _=False, col=c: self.set_color(col))
+            self.color_btns[c] = btn
+            r4.addWidget(btn)
+        r4.addStretch(1)
+        self.left_btn = touch_button("◀", 32)
+        self.right_btn = touch_button("▶", 32)
+        for btn, delta in ((self.left_btn, -1), (self.right_btn, 1)):
+            btn.setFixedWidth(48)
+            btn.clicked.connect(lambda _=False, d=delta: self._move(d))
+            r4.addWidget(btn)
+
+        # Zeile 5: Aktionen
+        r5 = QHBoxLayout()
+        self.del_btn = touch_button("🗑 Löschen", 40, "background: #7f1d1d;")
+        self.del_btn.clicked.connect(self._delete)
+        cancel_btn = touch_button("Abbrechen", 40)
+        cancel_btn.clicked.connect(self.cancelled.emit)
+        save_btn = touch_button("💾 Speichern", 40, "background: #15803d; font-weight: 600;")
+        save_btn.clicked.connect(self._save)
+        r5.addWidget(self.del_btn)
+        r5.addStretch(1)
+        r5.addWidget(cancel_btn)
+        r5.addWidget(save_btn)
+
+        self.kb = Keyboard(self)
+        self.kb.enter.connect(self._on_enter)
+
+        root.addLayout(r1)
+        root.addLayout(r2)
+        root.addWidget(self.target_edit)
+        root.addLayout(r4)
+        root.addLayout(r5)
+        root.addWidget(self.kb, 1)
+
+        self._build_symbol_panel()
+        self._build_template_panel()
+
+        self._search_timer = QTimer(self)
+        self._search_timer.setSingleShot(True)
+        self._search_timer.setInterval(400)
+        self._search_timer.timeout.connect(self._do_logo_search)
+        self.logos.index_changed.connect(self._index_changed)
+
+        QApplication.instance().focusChanged.connect(self._focus_changed)
+
+    # -- Auswahlflächen aufbauen -------------------------------------------
+
+    def _build_symbol_panel(self):
+        self.sym_panel = Panel([("emoji", "😀 Emoji"), ("logo", "🔍 Logo suchen"),
+                                ("own", "🖼 Eigene Bilder")], self)
+        self.emoji_grid = ChoiceGrid(52, 46)
+        self.emoji_grid.set_items([{"key": e, "emoji": e} for e in ICONS])
+        self.emoji_grid.chosen.connect(self._choose_emoji)
+        self.sym_panel.add_page("emoji", self.emoji_grid)
+
+        logo_page = QWidget()
+        lv = QVBoxLayout(logo_page)
+        lv.setContentsMargins(0, 0, 0, 0)
+        lv.setSpacing(6)
+        self.search_edit = QLineEdit()
+        self.search_edit.setPlaceholderText("Name der App eintippen, z. B. jellyfin")
+        self.search_edit.setFixedHeight(38)
+        self.search_edit.textChanged.connect(lambda _t: self._search_timer.start())
+        self.logo_grid = ChoiceGrid(96, 76, 40)
+        self.logo_grid.chosen.connect(self._choose_logo)
+        lv.addWidget(self.search_edit)
+        lv.addWidget(self.logo_grid, 1)
+        self.sym_panel.add_page("logo", logo_page)
+
+        self.own_grid = ChoiceGrid(96, 76, 40)
+        self.own_grid.chosen.connect(self._choose_own)
+        self.sym_panel.add_page("own", self.own_grid)
+        self.sym_panel.tab_changed.connect(self._symbol_tab)
+        self.sym_panel.closed.connect(self._panel_closed)
+
+    def _build_template_panel(self):
+        self.tpl_panel = Panel([("web", "🌐 Web-Apps"), ("pi", "🍓 Programme auf dem Pi")], self)
+        self.web_grid = ChoiceGrid(104, 76, 40)
+        self.web_grid.chosen.connect(self._choose_web_preset)
+        self.tpl_panel.add_page("web", self.web_grid)
+        self.app_grid = ChoiceGrid(104, 76, 40)
+        self.app_grid.chosen.connect(self._choose_desktop_app)
+        self.tpl_panel.add_page("pi", self.app_grid)
+        self.tpl_panel.tab_changed.connect(self._template_tab)
+        self.tpl_panel.closed.connect(self._panel_closed)
+
+    def _panel_closed(self):
+        self.name_edit.setFocus()
+        self.kb.target = self.name_edit
+
+    def _panel_geometry(self):
+        return QRect(0, 0, self.width(), max(120, self.kb.geometry().top() - 2))
+
+    def _show_panel(self, panel, tab):
+        for p in (self.sym_panel, self.tpl_panel):
+            if p is not panel:
+                p.hide()
+        panel.setGeometry(self._panel_geometry())
+        panel.show()
+        panel.raise_()
+        panel.show_tab(tab)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        for p in (self.sym_panel, self.tpl_panel):
+            if p.isVisible():
+                p.setGeometry(self._panel_geometry())
+
+    # -- Symbole -----------------------------------------------------------
+
+    def open_symbols(self):
+        tab = "logo" if self.image.startswith("logo-") else "emoji"
+        self._show_panel(self.sym_panel, tab)
+
+    def _symbol_tab(self, key):
+        if key == "logo":
+            self.search_edit.setFocus()
+            self.kb.target = self.search_edit
+            if not self.search_edit.text():
+                self.search_edit.setText(self.name_edit.text().strip())
+            self._do_logo_search()
+        elif key == "own":
+            self._fill_own_images()
+
+    def _index_changed(self, error):
+        if self.sym_panel.isVisible() and self.sym_panel.current == "logo":
+            if error:
+                self.logo_grid.set_message(error)
+            else:
+                self._do_logo_search(load_index=False)
+
+    def _do_logo_search(self, load_index=True):
+        query = self.search_edit.text().strip()
+        if not query:
+            self.logo_grid.set_message("Tippe den Namen einer App ein, z. B. „portainer“.")
+            return
+        if not self.logos.names:
+            self.logo_grid.set_message("Logo-Liste wird geladen …")
+            if load_index:
+                self.logos.ensure_index()
+            return
+        hits = self.logos.search(query)
+        if not hits:
+            self.logo_grid.set_message(f"Kein Logo für „{query}“ gefunden.")
+            return
+        self.logo_grid.set_items([{"key": s, "label": s, "image": logo_file(s)} for s in hits])
+        grid = self.logo_grid
+        for slug in hits:
+            if not os.path.isfile(os.path.join(ICON_DIR, logo_file(slug))):
+                self.logos.fetch(slug, lambda path, s=slug, g=grid: path and g.set_image(s, logo_file(s)))
+
+    def _choose_logo(self, slug):
+        self.sym_panel.hide()
+        self.kb.target = self.name_edit
+
+        def done(path, s=slug):
+            if path:
+                self._set_image(logo_file(s))
+            else:
+                self.window().toast("Logo konnte nicht geladen werden")
+        self.logos.fetch(slug, done)
+
+    def _fill_own_images(self):
+        files = []
+        if os.path.isdir(ICON_DIR):
+            for name in sorted(os.listdir(ICON_DIR)):
+                if name.startswith("logo-"):
+                    continue
+                if name.lower().endswith((".png", ".svg", ".jpg", ".jpeg", ".webp", ".xpm")):
+                    files.append(name)
+        if not files:
+            self.own_grid.set_message(
+                f"Noch keine eigenen Bilder. Kopiere PNG- oder SVG-Dateien nach\n{ICON_DIR}")
+        else:
+            self.own_grid.set_items([{"key": f, "label": os.path.splitext(f)[0], "image": f}
+                                     for f in files])
+
+    def _choose_own(self, name):
+        self.sym_panel.hide()
+        self.kb.target = self.name_edit
+        self._set_image(name)
+
+    def _choose_emoji(self, emoji):
+        self.sym_panel.hide()
+        self.kb.target = self.name_edit
+        self.icon = emoji
+        self._set_image("")
+
+    def _set_image(self, image):
+        self.image = image or ""
+        self._update_icon_btn()
+
+    def _update_icon_btn(self):
+        pm = image_pixmap(self.image, 30) if self.image else None
+        if pm is not None:
+            self.icon_btn.setText("")
+            self.icon_btn.setIcon(QIcon(pm))
+            self.icon_btn.setIconSize(QSize(30, 30))
+        else:
+            self.icon_btn.setIcon(QIcon())
+            self.icon_btn.setText(self.icon)
+
+    # -- Vorlagen ----------------------------------------------------------
+
+    def open_templates(self):
+        self._show_panel(self.tpl_panel, "web")
+
+    def _template_tab(self, key):
+        if key == "web":
+            items = [{"key": i, "label": name, "image": logo_file(slug)}
+                     for i, (name, slug, _url, _c) in enumerate(WEB_PRESETS)]
+            self.web_grid.set_items(items)
+            grid = self.web_grid
+            for i, (_name, slug, _url, _c) in enumerate(WEB_PRESETS):
+                if not os.path.isfile(os.path.join(ICON_DIR, logo_file(slug))):
+                    self.logos.fetch(slug, lambda path, k=i, s=slug, g=grid:
+                                     path and g.set_image(k, logo_file(s)))
+        elif key == "pi":
+            if self.desktop_apps is None:
+                self.desktop_apps = scan_desktop_apps()
+            if not self.desktop_apps:
+                self.app_grid.set_message("Keine installierten Programme gefunden.")
+            else:
+                self.app_grid.set_items([{"key": i, "label": a["name"], "image": a["image"]}
+                                         for i, a in enumerate(self.desktop_apps)])
+
+    def _choose_web_preset(self, index):
+        name, slug, url, color = WEB_PRESETS[index]
+        self.tpl_panel.hide()
+        self.name_edit.setText(name)
+        self.set_type("web")
+        self.set_color(color)
+        self.icon = "🌐"
+        self._set_image("")
+        self.logos.fetch(slug, lambda path, s=slug: path and self._set_image(logo_file(s)))
+        self.target_edit.setText(url)
+        self.target_edit.setFocus()
+        self.kb.target = self.target_edit
+        pos = url.find(IP_PLACEHOLDER)
+        if pos >= 0:
+            self.target_edit.setSelection(pos, len(IP_PLACEHOLDER))
+            self.window().toast("Jetzt die IP-Adresse eintippen")
+
+    def _choose_desktop_app(self, index):
+        app = self.desktop_apps[index]
+        self.tpl_panel.hide()
+        self.name_edit.setText(app["name"])
+        self.set_type("app")
+        self.target_edit.setText(app["target"])
+        self.icon = "🚀"
+        self._set_image(app["image"])
+        self.kb.target = self.name_edit
+
+    # -- Laden/Anzeigen ----------------------------------------------------
+
+    def load(self, data):
+        self.data = dict(data) if data else None
+        d = data or {"name": "", "icon": "⭐", "image": "", "color": COLORS[0],
+                     "type": "web", "target": "", "confirm": False}
+        self.name_edit.setText(d.get("name", ""))
+        self.target_edit.setText(d.get("target", ""))
+        self.icon = d.get("icon") or "⭐"
+        self._set_image(d.get("image") or "")
+        self.set_color(d.get("color") or COLORS[0])
+        self.set_type(d.get("type") or "web")
+        self.confirm_cb.setChecked(bool(d.get("confirm")))
+        existing = data is not None
+        self.del_btn.setVisible(existing)
+        self.left_btn.setVisible(existing)
+        self.right_btn.setVisible(existing)
+        self.sym_panel.hide()
+        self.tpl_panel.hide()
+        self.search_edit.clear()
+        self.kb.reset()
+        self.kb.target = self.name_edit
+
+    def focus_name(self):
+        self.name_edit.setFocus()
+        self.name_edit.end(False)
+        self.kb.target = self.name_edit
+
+    def _focus_changed(self, _old, new):
+        if new in (self.name_edit, self.target_edit, self.search_edit):
+            self.kb.target = new
+
+    # -- Felder ------------------------------------------------------------
+
+    def set_color(self, color):
+        self.color = color
+        for c, btn in self.color_btns.items():
+            btn.setChecked(c == color)
+
+    def set_type(self, typ):
+        if typ not in self.type_btns:
+            typ = "web"
+        self.typ = typ
+        self.type_btns[typ].setChecked(True)
+        self.confirm_cb.setVisible(typ == "cmd")
+        self.target_edit.setPlaceholderText(PLACEHOLDERS[typ])
+
+    # -- Aktionen ----------------------------------------------------------
+
+    def _on_enter(self):
+        if self.kb.target is self.search_edit:
+            self._search_timer.stop()
+            self._do_logo_search()
+        elif self.kb.target is self.name_edit:
+            self.target_edit.setFocus()
+            self.kb.target = self.target_edit
+        else:
+            self._save()
+
+    def _save(self):
+        name = self.name_edit.text().strip()
+        target = self.target_edit.text().strip()
+        if not name or not target:
+            self.window().toast("Bitte Name und Ziel ausfüllen")
+            return
+        if IP_PLACEHOLDER in target:
+            self.window().toast("Bitte die IP-Adresse eintragen")
+            return
+        if self.typ == "web":
+            target = normalize_url(target)
+        out = dict(self.data or {})
+        out.update(
+            id=out.get("id") or new_id(),
+            name=name,
+            icon=self.icon,
+            image=self.image,
+            color=self.color,
+            type=self.typ,
+            target=target,
+            confirm=self.confirm_cb.isChecked() if self.typ == "cmd" else False,
+        )
+        self.saved.emit(out)
+
+    def _delete(self):
+        if self.data:
+            self.delete_requested.emit(self.data["id"])
+
+    def _move(self, delta):
+        if self.data:
+            self.move_requested.emit(self.data["id"], delta)
+
+
+# ---------------------------------------------------------------------------
+# Startseite mit Kachel-Raster
+# ---------------------------------------------------------------------------
+
+class HomePage(QWidget):
+    tile_tapped = pyqtSignal(dict)
+    tile_held = pyqtSignal(dict)
+    add_requested = pyqtSignal()
+    exit_requested = pyqtSignal()
+
+    def __init__(self, cfg, parent=None):
+        super().__init__(parent)
+        self.cfg = cfg
+        self.edit_mode = False
+        self.page_index = 0
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(8, 6, 8, 4)
+        root.setSpacing(4)
+
+        top = QHBoxLayout()
+        top.addWidget(plain_label("TouchDeck", "font-size: 20px; font-weight: 700;"))
+        top.addStretch(1)
+        self.clock = plain_label("", "font-size: 20px; color: #94a3b8;")
+        top.addWidget(self.clock)
+        top.addSpacing(10)
+        self.exit_btn = touch_button("✕ Beenden", 38, "background: #7f1d1d;")
+        self.exit_btn.clicked.connect(self.exit_requested.emit)
+        self.exit_btn.hide()
+        top.addWidget(self.exit_btn)
+        self.edit_btn = touch_button("✎ Bearbeiten", 38)
+        self.edit_btn.setCheckable(True)
+        self.edit_btn.toggled.connect(self.set_edit_mode)
+        top.addWidget(self.edit_btn)
+        root.addLayout(top)
+
+        self.pages = QStackedWidget()
+        root.addWidget(self.pages, 1)
+
+        self.nav = QWidget()
+        bottom = QHBoxLayout(self.nav)
+        bottom.setContentsMargins(0, 0, 0, 0)
+        self.prev_btn = touch_button("‹", 36, "font-size: 26px; padding: 0 20px;")
+        self.next_btn = touch_button("›", 36, "font-size: 26px; padding: 0 20px;")
+        self.dots = plain_label("", "font-size: 16px; color: #94a3b8;")
+        self.dots.setAlignment(ALIGN_CENTER)
+        self.prev_btn.clicked.connect(lambda: self.go_page(self.page_index - 1))
+        self.next_btn.clicked.connect(lambda: self.go_page(self.page_index + 1))
+        bottom.addWidget(self.prev_btn)
+        bottom.addWidget(self.dots, 1)
+        bottom.addWidget(self.next_btn)
+        root.addWidget(self.nav)
+
+        self._rebuild_timer = QTimer(self)
+        self._rebuild_timer.setSingleShot(True)
+        self._rebuild_timer.setInterval(60)
+        self._rebuild_timer.timeout.connect(self.rebuild)
+
+        self._clock_timer = QTimer(self)
+        self._clock_timer.timeout.connect(self._tick)
+        self._clock_timer.start(5000)
+        self._tick()
+
+    def _tick(self):
+        self.clock.setText(datetime.now().strftime("%H:%M"))
+
+    def schedule_rebuild(self):
+        self._rebuild_timer.start()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._rebuild_timer.start()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self._rebuild_timer.start()
+
+    def set_edit_mode(self, on):
+        self.edit_mode = on
+        self.edit_btn.setText("✓ Fertig" if on else "✎ Bearbeiten")
+        self.exit_btn.setVisible(on)
+        self.rebuild()
+
+    def go_page(self, idx):
+        count = self.pages.count()
+        if count == 0:
+            return
+        self.page_index = max(0, min(count - 1, idx))
+        self.pages.setCurrentIndex(self.page_index)
+        self._update_nav()
+
+    def _update_nav(self):
+        count = self.pages.count()
+        self.nav.setVisible(count > 1)
+        self.dots.setText("  ".join("●" if i == self.page_index else "○" for i in range(count)))
+        self.prev_btn.setEnabled(self.page_index > 0)
+        self.next_btn.setEnabled(self.page_index < count - 1)
+
+    def rebuild(self):
+        # Platz grob abschätzen (Navigation ggf. unten abziehen)
+        w = max(self.pages.width(), 200)
+        h = max(self.pages.height() + (0 if self.nav.isVisible() else -44), 150)
+        cols = int(self.cfg.get("columns") or 0) or max(3, min(6, w // 165))
+        rows = int(self.cfg.get("rows") or 0) or max(2, min(5, h // 120))
+        per_page = cols * rows
+
+        buttons = list(self.cfg.get("buttons", []))
+        items = buttons + (["ADD"] if self.edit_mode or not buttons else [])
+        chunks = [items[i:i + per_page] for i in range(0, len(items), per_page)] or [[]]
+
+        while self.pages.count():
+            page = self.pages.widget(0)
+            self.pages.removeWidget(page)
+            page.deleteLater()
+
+        for chunk in chunks:
+            page = QWidget()
+            grid = QGridLayout(page)
+            grid.setContentsMargins(2, 4, 2, 4)
+            grid.setSpacing(10)
+            for i in range(per_page):
+                r, c = divmod(i, cols)
+                if i < len(chunk):
+                    item = chunk[i]
+                    if item == "ADD":
+                        tile = Tile("＋", "Neu", "#334155", edit_mode=True)
+                        tile.tapped.connect(self.add_requested.emit)
+                    else:
+                        tile = Tile(item.get("icon"), item.get("name", ""), item.get("color"),
+                                    image=item.get("image", ""), edit_mode=self.edit_mode)
+                        tile.tapped.connect(lambda b=item: self.tile_tapped.emit(b))
+                        tile.held.connect(lambda b=item: self.tile_held.emit(b))
+                    grid.addWidget(tile, r, c)
+                else:
+                    grid.addWidget(QWidget(), r, c)
+            for r in range(rows):
+                grid.setRowStretch(r, 1)
+            for c in range(cols):
+                grid.setColumnStretch(c, 1)
+            self.pages.addWidget(page)
+
+        self.go_page(self.page_index)
+
+
+# ---------------------------------------------------------------------------
+# Webseiten innerhalb der App
+# ---------------------------------------------------------------------------
+
+class LocalPage(QWebEnginePage):
+    """Akzeptiert selbstsignierte Zertifikate nur von Geräten im Heimnetz."""
+
+    def __init__(self, profile, parent=None):
+        super().__init__(profile, parent)
+        if QT6:
+            self.certificateError.connect(self._cert_error_qt6)
+
+    if not QT6:
+        def certificateError(self, error):  # noqa: N802 (Qt-Name)
+            return is_local_host(error.url().host())
+
+    def _cert_error_qt6(self, error):
+        if is_local_host(error.url().host()):
+            error.acceptCertificate()
+        else:
+            error.rejectCertificate()
+
+    def createWindow(self, _type):  # noqa: N802 (Qt-Name)
+        # Links, die ein neues Fenster öffnen wollen, im selben Fenster laden
+        return self
+
+
+class WebArea(QWidget):
+    home_requested = pyqtSignal()
+
+    def __init__(self, zoom, parent=None):
+        super().__init__(parent)
+        self.zoom = float(zoom or 1.0)
+        self.profile = None
+        self.views = {}
+        self.order = []
+        self.current = None
+        self.names = {}
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(0)
+
+        bar = QWidget()
+        bar.setObjectName("webbar")
+        bar.setAttribute(WA_STYLED_BG, True)
+        bar.setStyleSheet("#webbar { background: #111827; }")
+        top = QHBoxLayout(bar)
+        top.setContentsMargins(6, 4, 6, 4)
+        top.setSpacing(6)
+        home = touch_button("⌂ Start", 40, "font-weight: 600; background: #2563eb;")
+        back = touch_button("←", 40)
+        fwd = touch_button("→", 40)
+        reload_ = touch_button("↻", 40)
+        for b in (back, fwd, reload_):
+            b.setFixedWidth(52)
+        self.title = plain_label("", "font-size: 17px; font-weight: 600;")
+        close = touch_button("✕", 40)
+        close.setFixedWidth(52)
+        home.clicked.connect(self.home_requested.emit)
+        back.clicked.connect(lambda: self._cur() and self._cur().back())
+        fwd.clicked.connect(lambda: self._cur() and self._cur().forward())
+        reload_.clicked.connect(lambda: self._cur() and self._cur().reload())
+        close.clicked.connect(self.close_current)
+        for wdg in (home, back, fwd, reload_):
+            top.addWidget(wdg)
+        top.addWidget(self.title, 1)
+        top.addWidget(close)
+        root.addWidget(bar)
+
+        self.stack = QStackedWidget()
+        root.addWidget(self.stack, 1)
+
+    def _cur(self):
+        return self.views.get(self.current)
+
+    def _ensure_profile(self):
+        if self.profile is None:
+            # Eigenes Profil, damit Logins/Cookies erhalten bleiben
+            self.profile = QWebEngineProfile("touchdeck", self.window())
+            self.profile.setPersistentCookiesPolicy(FORCE_COOKIES)
+        return self.profile
+
+    def open(self, btn):
+        bid = btn["id"]
+        url = normalize_url(btn.get("target", ""))
+        self.names[bid] = btn.get("name", "")
+        view = self.views.get(bid)
+        if view is not None and view.property("td_url") != url:
+            self.drop(bid)
+            view = None
+        if view is None:
+            view = QWebEngineView()
+            view.setPage(LocalPage(self._ensure_profile(), view))
+            view.setZoomFactor(self.zoom)
+            view.setProperty("td_url", url)
+            view.loadProgress.connect(lambda p, b=bid: self._progress(b, p))
+            view.loadFinished.connect(lambda ok, b=bid: self._finished(b, ok))
+            view.load(QUrl(url))
+            self.stack.addWidget(view)
+            self.views[bid] = view
+        self.current = bid
+        if bid in self.order:
+            self.order.remove(bid)
+        self.order.append(bid)
+        self.stack.setCurrentWidget(view)
+        self.title.setText(self.names[bid])
+        while len(self.order) > MAX_CACHED_PAGES:
+            self.drop(self.order[0])
+
+    def _progress(self, bid, p):
+        if bid == self.current:
+            name = self.names.get(bid, "")
+            self.title.setText(name if p >= 100 else f"{name}  ·  {p} %")
+
+    def _finished(self, bid, ok):
+        if bid == self.current:
+            self.title.setText(self.names.get(bid, ""))
+            if not ok:
+                self.window().toast("Seite nicht erreichbar – Adresse prüfen")
+
+    def drop(self, bid):
+        view = self.views.pop(bid, None)
+        if bid in self.order:
+            self.order.remove(bid)
+        if view is not None:
+            self.stack.removeWidget(view)
+            view.deleteLater()
+        if self.current == bid:
+            self.current = None
+
+    def drop_all(self):
+        for bid in list(self.views):
+            self.drop(bid)
+
+    def close_current(self):
+        if self.current:
+            self.drop(self.current)
+        self.home_requested.emit()
+
+
+# ---------------------------------------------------------------------------
+# Rückfrage-Fenster und Hinweise
+# ---------------------------------------------------------------------------
+
+class Overlay(QWidget):
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.setObjectName("overlay")
+        self.setAttribute(WA_STYLED_BG, True)
+        self.setStyleSheet(
+            "#overlay { background: rgba(0, 0, 0, 170); }"
+            "#box { background: #1e293b; border-radius: 18px; }"
+        )
+        self._callback = None
+
+        self.box = QFrame()
+        self.box.setObjectName("box")
+        self.box.setMinimumWidth(300)
+        self.box.setMaximumWidth(520)
+        bl = QVBoxLayout(self.box)
+        bl.setContentsMargins(22, 20, 22, 20)
+        bl.setSpacing(18)
+        self.msg = plain_label("", "font-size: 19px;")
+        self.msg.setWordWrap(True)
+        self.msg.setAlignment(ALIGN_CENTER)
+        row = QHBoxLayout()
+        self.no_btn = touch_button("Abbrechen", 52, "background: #334155;")
+        self.yes_btn = touch_button("OK", 52)
+        self.no_btn.clicked.connect(self.hide)
+        self.yes_btn.clicked.connect(self._yes)
+        row.addWidget(self.no_btn, 1)
+        row.addWidget(self.yes_btn, 1)
+        bl.addWidget(self.msg)
+        bl.addLayout(row)
+
+        outer = QVBoxLayout(self)
+        outer.addStretch(1)
+        mid = QHBoxLayout()
+        mid.addStretch(1)
+        mid.addWidget(self.box, 3)
+        mid.addStretch(1)
+        outer.addLayout(mid)
+        outer.addStretch(1)
+        self.hide()
+
+    def ask(self, text, yes_text, callback, danger=False):
+        self._callback = callback
+        self.msg.setText(text)
+        self.yes_btn.setText(yes_text)
+        color = "#dc2626" if danger else "#2563eb"
+        self.yes_btn.setStyleSheet(f"background: {color}; font-weight: 600;")
+        self.sync()
+        self.show()
+        self.raise_()
+
+    def sync(self):
+        if self.parentWidget():
+            self.setGeometry(self.parentWidget().rect())
+
+    def _yes(self):
+        self.hide()
+        cb, self._callback = self._callback, None
+        if cb:
+            cb()
+
+
+class Toast(QLabel):
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.setObjectName("toast")
+        self.setTextFormat(PLAIN_TEXT)
+        self.setWordWrap(True)
+        self.setAlignment(ALIGN_CENTER)
+        self.setStyleSheet(
+            "#toast { background: #334155; color: white; border-radius: 14px;"
+            " padding: 10px 18px; font-size: 17px; }"
+        )
+        self._timer = QTimer(self)
+        self._timer.setSingleShot(True)
+        self._timer.timeout.connect(self.hide)
+        self.hide()
+
+    def show_text(self, text, ms=3500):
+        parent = self.parentWidget()
+        self.setText(text)
+        self.setMaximumWidth(max(200, parent.width() - 40))
+        self.adjustSize()
+        self.move((parent.width() - self.width()) // 2, 10)  # oben, damit die Tastatur frei bleibt
+        self.show()
+        self.raise_()
+        self._timer.start(ms)
+
+
+# ---------------------------------------------------------------------------
+# Hauptfenster
+# ---------------------------------------------------------------------------
+
+class MainWindow(QMainWindow):
+    def __init__(self, cfg):
+        super().__init__()
+        self.cfg = cfg
+        self.procs = set()
+        self.children_procs = []
+        self.setWindowTitle("TouchDeck")
+        self.logos = LogoService(self)
+
+        central = QWidget()
+        self.setCentralWidget(central)
+        lay = QVBoxLayout(central)
+        lay.setContentsMargins(0, 0, 0, 0)
+        self.stack = QStackedWidget()
+        lay.addWidget(self.stack)
+
+        self.home = HomePage(cfg)
+        self.web = WebArea(cfg.get("web_zoom", 0.8))
+        self.editor = EditorPage(self.logos)
+        for page in (self.home, self.web, self.editor):
+            self.stack.addWidget(page)
+
+        self.home.tile_tapped.connect(self.on_tile)
+        self.home.tile_held.connect(self.open_editor)
+        self.home.add_requested.connect(lambda: self.open_editor(None))
+        self.home.exit_requested.connect(
+            lambda: self.overlay.ask("TouchDeck beenden?", "Beenden",
+                                     QApplication.instance().quit, danger=True))
+        self.web.home_requested.connect(self.go_home)
+        self.editor.saved.connect(self.on_saved)
+        self.editor.cancelled.connect(self.go_home)
+        self.editor.delete_requested.connect(self.on_delete)
+        self.editor.move_requested.connect(self.on_move)
+
+        self.overlay = Overlay(central)
+        self.toast_lbl = Toast(central)
+
+        # beendete Programme aufräumen (keine Zombie-Prozesse)
+        self._reaper = QTimer(self)
+        self._reaper.timeout.connect(self._reap)
+        self._reaper.start(5000)
+
+        self._fetch_missing_logos()
+
+    # -- Allgemein ---------------------------------------------------------
+
+    def toast(self, text):
+        self.toast_lbl.show_text(text)
+
+    def go_home(self):
+        self.stack.setCurrentWidget(self.home)
+
+    def _fetch_missing_logos(self):
+        """Logos der vorhandenen Buttons nachladen (z. B. beim ersten Start)."""
+        for btn in self.cfg.get("buttons", []):
+            image = btn.get("image") or ""
+            if image.startswith("logo-") and image.endswith(".png"):
+                if not os.path.isfile(os.path.join(ICON_DIR, image)):
+                    slug = image[5:-4]
+                    self.logos.fetch(slug, lambda path: path and self.home.schedule_rebuild())
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if self.overlay.isVisible():
+            self.overlay.sync()
+
+    def keyPressEvent(self, event):
+        key = _ival(event.key())
+        if key == _ival(KEY_Q) and (event.modifiers() & CTRL_MOD):
+            QApplication.instance().quit()
+        elif key == _ival(KEY_ESCAPE):
+            if self.overlay.isVisible():
+                self.overlay.hide()
+            elif self.stack.currentWidget() is not self.home:
+                self.go_home()
+        else:
+            super().keyPressEvent(event)
+
+    def shutdown(self):
+        self.web.drop_all()
+
+    # -- Buttons ausführen -------------------------------------------------
+
+    def on_tile(self, btn):
+        if self.home.edit_mode:
+            self.open_editor(btn)
+            return
+        typ = btn.get("type")
+        if typ == "web":
+            self.web.open(btn)
+            self.stack.setCurrentWidget(self.web)
+        elif typ == "app":
+            self.launch_app(btn)
+        elif typ == "cmd":
+            if btn.get("confirm"):
+                self.overlay.ask(f"„{btn.get('name')}“ wirklich ausführen?", "Ausführen",
+                                 lambda b=btn: self.run_cmd(b), danger=True)
+            else:
+                self.run_cmd(btn)
+
+    def launch_app(self, btn):
+        try:
+            args = shlex.split(btn.get("target", ""))
+        except ValueError:
+            self.toast("Programmaufruf ist fehlerhaft (Anführungszeichen?)")
+            return
+        if not args:
+            return
+        try:
+            proc = subprocess.Popen(
+                args, start_new_session=True, stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except FileNotFoundError:
+            self.toast(f"Programm nicht gefunden: {args[0]}")
+            return
+        except OSError as exc:
+            self.toast(f"Start fehlgeschlagen: {exc}")
+            return
+        self.children_procs.append(proc)
+        self.toast(f"{btn.get('name', '')} wird gestartet …")
+
+    def _reap(self):
+        self.children_procs = [p for p in self.children_procs if p.poll() is None]
+
+    def run_cmd(self, btn):
+        proc = QProcess(self)
+        proc.setProcessChannelMode(MERGED_CHANNELS)
+        self.procs.add(proc)
+        proc.finished.connect(lambda *a, p=proc, b=btn: self._cmd_done(p, b))
+        proc.errorOccurred.connect(lambda err, p=proc, b=btn: self._cmd_error(p, b, err))
+        # pipefail: ein Fehler irgendwo in einer Befehlskette zählt als Fehler
+        proc.start("/bin/bash", ["-o", "pipefail", "-c", btn.get("target", "")])
+        self.toast(f"{btn.get('name', '')} läuft …")
+        QTimer.singleShot(120000, lambda p=proc: self._cmd_timeout(p))
+
+    def _cmd_done(self, proc, btn):
+        if proc not in self.procs:
+            return
+        out = bytes(proc.readAll()).decode("utf-8", errors="replace").strip()
+        last = out.splitlines()[-1].strip() if out else ""
+        if len(last) > 90:
+            last = last[:87] + "…"
+        code = proc.exitCode()
+        ok = proc.exitStatus() == NORMAL_EXIT and code == 0
+        name = btn.get("name", "")
+        if ok:
+            self.toast(f"✓ {name}" + (f": {last}" if last else ""))
+        else:
+            self.toast(f"✗ {name} (Fehler {code})" + (f": {last}" if last else ""))
+        self.procs.discard(proc)
+        proc.deleteLater()
+
+    def _cmd_error(self, proc, btn, err):
+        if err == FAILED_TO_START and proc in self.procs:
+            self.toast(f"✗ {btn.get('name', '')}: konnte nicht gestartet werden")
+            self.procs.discard(proc)
+            proc.deleteLater()
+
+    def _cmd_timeout(self, proc):
+        if proc in self.procs and proc.state() != NOT_RUNNING:
+            proc.kill()
+            self.toast("Befehl hat zu lange gedauert und wurde abgebrochen")
+
+    # -- Bearbeiten --------------------------------------------------------
+
+    def open_editor(self, btn):
+        self.editor.load(btn)
+        self.stack.setCurrentWidget(self.editor)
+        QTimer.singleShot(50, self.editor.focus_name)
+
+    def _index(self, bid):
+        for i, b in enumerate(self.cfg["buttons"]):
+            if b.get("id") == bid:
+                return i
+        return -1
+
+    def _persist(self):
+        try:
+            save_config(self.cfg)
+        except OSError as exc:
+            self.toast(f"Speichern fehlgeschlagen: {exc}")
+        self.home.rebuild()
+
+    def on_saved(self, data):
+        idx = self._index(data["id"])
+        if idx >= 0:
+            self.cfg["buttons"][idx] = data
+        else:
+            self.cfg["buttons"].append(data)
+        self.web.drop(data["id"])  # geänderte Adresse beim nächsten Öffnen neu laden
+        self._persist()
+        self.go_home()
+        self.toast("Gespeichert")
+
+    def on_delete(self, bid):
+        def really():
+            idx = self._index(bid)
+            if idx >= 0:
+                del self.cfg["buttons"][idx]
+            self.web.drop(bid)
+            self._persist()
+            self.go_home()
+            self.toast("Gelöscht")
+        self.overlay.ask("Diesen Button wirklich löschen?", "Löschen", really, danger=True)
+
+    def on_move(self, bid, delta):
+        idx = self._index(bid)
+        new = idx + delta
+        buttons = self.cfg["buttons"]
+        if idx < 0 or not 0 <= new < len(buttons):
+            return
+        buttons[idx], buttons[new] = buttons[new], buttons[idx]
+        self._persist()
+        self.toast(f"Jetzt an Position {new + 1}")
+
+
+def main():
+    windowed = "--windowed" in sys.argv
+    QApplication.setAttribute(AA_SHARE_GL)
+    app = QApplication(sys.argv)
+    app.setApplicationName("TouchDeck")
+    app.setStyleSheet(APP_STYLE)
+    setup_icon_theme()
+
+    cfg = load_config()
+    win = MainWindow(cfg)
+    app.aboutToQuit.connect(win.shutdown)
+
+    if cfg.get("hide_cursor") and not windowed:
+        app.setOverrideCursor(BLANK_CURSOR)
+    if cfg.get("fullscreen", True) and not windowed:
+        win.showFullScreen()
+    else:
+        win.resize(800, 480)
+        win.show()
+
+    rc = app.exec()
+    del win
+    sys.exit(rc)
+
+
+if __name__ == "__main__":
+    main()
