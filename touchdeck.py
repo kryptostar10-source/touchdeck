@@ -41,7 +41,7 @@ import uuid
 from datetime import datetime
 from urllib.parse import parse_qs, urlencode, urlparse
 
-__version__ = "1.6.0"
+__version__ = "2.0.0"
 
 # Touch-Gesten (Wischen/Zoomen) in Webseiten erlauben
 _flags = os.environ.get("QTWEBENGINE_CHROMIUM_FLAGS", "")
@@ -61,7 +61,7 @@ try:
         QSizePolicy, QCheckBox, QButtonGroup, QScrollArea, QScroller, QToolButton,
         QSlider, QProgressBar,
     )
-    from PyQt6.QtNetwork import QNetworkAccessManager, QNetworkRequest, QNetworkReply
+    from PyQt6.QtNetwork import QNetworkAccessManager, QNetworkRequest, QNetworkReply, QTcpSocket
     QT6 = True
 except ImportError:
     try:
@@ -74,7 +74,7 @@ except ImportError:
             QSizePolicy, QCheckBox, QButtonGroup, QScrollArea, QScroller, QToolButton,
             QSlider, QProgressBar,
         )
-        from PyQt5.QtNetwork import QNetworkAccessManager, QNetworkRequest, QNetworkReply
+        from PyQt5.QtNetwork import QNetworkAccessManager, QNetworkRequest, QNetworkReply, QTcpSocket
         QT6 = False
     except ImportError:
         sys.stderr.write(
@@ -214,13 +214,44 @@ KEYWORD_IMAGES = [
     ("musik", "builtin:music"), ("music", "builtin:music"), ("vlc", "builtin:television"),
 ]
 TYPE_IMAGES = {"web": "builtin:web", "app": "builtin:application", "cmd": "builtin:cog",
-               "spotify": "logo-spotify.png"}
+               "spotify": "logo-spotify.png", "stats": "builtin:chip", "clock": "",
+               "weather": "", "check": "builtin:server", "docker": "logo-docker.png",
+               "timer": "builtin:clock-outline", "printer": "logo-bambu-lab.png"}
 
 TYPES = [("web", "🌐 Webseite"), ("app", "🚀 Programm"), ("cmd", "⚡ Befehl"),
-         ("spotify", "🎵 Spotify")]
+         ("spotify", "🎵 Spotify"), ("stats", "📊 Pi-Status"), ("clock", "🕒 Uhr"),
+         ("weather", "🌤 Wetter"), ("check", "🟢 Erreichbar?"), ("docker", "🐳 Docker"),
+         ("timer", "⏱ Timer"), ("printer", "🖨️ Bambu-Drucker")]
+TYPE_NAMES = dict(TYPES)
+NO_TARGET_TYPES = {"spotify", "stats", "clock"}      # brauchen kein Ziel
+WIDGET_TYPES = {"stats", "clock", "weather", "check", "docker", "timer", "printer"}
+SIZES = ["1x1", "2x1", "1x2", "2x2"]
+WEATHER_GEO = os.environ.get("TOUCHDECK_WEATHER_GEO", "https://geocoding-api.open-meteo.com/v1/search")
+WEATHER_API = os.environ.get("TOUCHDECK_WEATHER_API", "https://api.open-meteo.com/v1/forecast")
+WEATHER_CODES = {
+    0: ("☀️", "Klar"), 1: ("🌤️", "Überwiegend klar"), 2: ("⛅", "Teils bewölkt"), 3: ("☁️", "Bewölkt"),
+    45: ("🌫️", "Nebel"), 48: ("🌫️", "Nebel mit Reif"), 51: ("🌦️", "Leichter Niesel"),
+    53: ("🌦️", "Niesel"), 55: ("🌧️", "Starker Niesel"), 56: ("🌧️", "Gefrierender Niesel"),
+    57: ("🌧️", "Gefrierender Niesel"), 61: ("🌧️", "Leichter Regen"), 63: ("🌧️", "Regen"),
+    65: ("🌧️", "Starker Regen"), 66: ("🌧️", "Gefrierender Regen"), 67: ("🌧️", "Gefrierender Regen"),
+    71: ("🌨️", "Leichter Schnee"), 73: ("🌨️", "Schnee"), 75: ("❄️", "Starker Schnee"),
+    77: ("🌨️", "Schneegriesel"), 80: ("🌦️", "Regenschauer"), 81: ("🌧️", "Regenschauer"),
+    82: ("⛈️", "Heftige Schauer"), 85: ("🌨️", "Schneeschauer"), 86: ("🌨️", "Schneeschauer"),
+    95: ("⛈️", "Gewitter"), 96: ("⛈️", "Gewitter mit Hagel"), 99: ("⛈️", "Gewitter mit Hagel"),
+}
+WEEKDAYS = ["Montag", "Dienstag", "Mittwoch", "Donnerstag", "Freitag", "Samstag", "Sonntag"]
+MONTHS = ["Januar", "Februar", "März", "April", "Mai", "Juni", "Juli", "August", "September",
+          "Oktober", "November", "Dezember"]
 
 PLACEHOLDERS = {
     "spotify": "– nicht nötig, öffnet die Spotify-Seite –",
+    "stats": "– nicht nötig, zeigt Temperatur, CPU, RAM und Speicher –",
+    "clock": "– nicht nötig –",
+    "weather": "Ort, z. B. Rostock",
+    "check": "Adresse, z. B. http://192.168.2.147:9003 oder 192.168.2.10:22",
+    "docker": "leer = dieser Pi, oder ssh://benutzer@server",
+    "timer": "Minuten, z. B. 25",
+    "printer": "IP Seriennummer Zugangscode, z. B. 192.168.2.60 03919C123456789 12345678",
     "web": "Adresse, z. B. http://192.168.2.147:9003",
     "app": "Programm, z. B. lxterminal",
     "cmd": "Befehl, z. B. docker restart portainer",
@@ -280,6 +311,18 @@ def logo_file(slug):
     return f"logo-{slug}.png"
 
 
+def default_widgets():
+    def w(name, icon, image, color, typ, target, size):
+        return {"id": new_id(), "name": name, "icon": icon, "image": image, "color": color,
+                "type": typ, "target": target, "confirm": False, "size": size}
+    return [
+        w("Uhr", "🕒", "", "#334155", "clock", "clock", "2x1"),
+        w("Pi-Status", "📊", "builtin:chip", "#0f766e", "stats", "stats", "2x1"),
+        w("Wetter", "🌤️", "", "#0369a1", "weather", "Rostock", "1x1"),
+        w("Docker", "🐳", logo_file("docker"), "#1d4ed8", "docker", "", "1x1"),
+    ]
+
+
 def default_config():
     def b(name, icon, image, color, typ, target, confirm=False):
         return {"id": new_id(), "name": name, "icon": icon, "image": image, "color": color,
@@ -295,7 +338,8 @@ def default_config():
         "rows": 0,     # 0 = automatisch
         "spotify_added": True,
         "auto_images_done": True,
-        "buttons": [
+        "widgets_added": True,
+        "buttons": default_widgets() + [
             b("Spotify", "🎵", logo_file("spotify"), "#1db954", "spotify", "spotify"),
             b("Portainer", "🐳", logo_file("portainer"), "#2563eb", "web",
               "http://192.168.2.147:9003"),
@@ -384,7 +428,7 @@ def load_config():
 
     cfg.pop("fullscreen", None)  # alte Einstellung (Version 1.0/1.1)
     for key, value in defaults.items():
-        if key not in ("buttons", "spotify_added", "auto_images_done"):
+        if key not in ("buttons", "spotify_added", "auto_images_done", "widgets_added"):
             cfg.setdefault(key, value)
     cfg.setdefault("buttons", [])
     if not cfg.get("spotify_added"):
@@ -397,7 +441,16 @@ def load_config():
             save_config(cfg)
         except OSError:
             pass
+    if not cfg.get("widgets_added"):
+        # Ab Version 2.0: Dashboard-Widgets vorne einfügen
+        cfg["buttons"][0:0] = default_widgets()
+        cfg["widgets_added"] = True
+        try:
+            save_config(cfg)
+        except OSError:
+            pass
     for btn in cfg["buttons"]:
+        btn.setdefault("size", "1x1")
         if btn.get("target") in OLD_SPOTIFY_CMDS + (SPOTIFY_CMD,) and btn.get("name") == "Spotify":
             # Ab Version 1.6 öffnet der Spotify-Button die eingebaute Spotify-Seite
             btn["type"], btn["target"] = "spotify", "spotify"
@@ -548,6 +601,8 @@ def auto_image(btn, logo_names):
     keyword = next((img for kw, img in KEYWORD_IMAGES if kw in text), None)
     if typ == "cmd":
         return keyword or (logo_file(logo) if logo else None) or TYPE_IMAGES["cmd"]
+    if typ in WIDGET_TYPES:
+        return TYPE_IMAGES.get(typ, "")
     return (logo_file(logo) if logo else None) or keyword or TYPE_IMAGES.get(typ, "builtin:star")
 
 
@@ -808,6 +863,10 @@ class Tile(QPushButton):
         super().__init__(parent)
         self.icon_text = icon or ""
         self.image = image or ""
+        self.base_color = color
+        self.edit_mode = edit_mode
+        self.alert = False
+        self.live = False
         self.setFocusPolicy(NO_FOCUS)
         self.setSizePolicy(EXPANDING, EXPANDING)
         self.setMinimumSize(60, 60)
@@ -821,19 +880,51 @@ class Tile(QPushButton):
         for lbl in (self.icon_lbl, self.name_lbl):
             lbl.setAlignment(ALIGN_CENTER)
             lbl.setAttribute(WA_MOUSE_TRANSPARENT, True)
+        self.sub_lbl = plain_label("", "font-size: 13px; color: rgba(255,255,255,0.85);")
+        self.sub_lbl.setWordWrap(True)
+        self.sub_lbl.setAlignment(ALIGN_CENTER)
+        self.sub_lbl.setAttribute(WA_MOUSE_TRANSPARENT, True)
+        self.sub_lbl.hide()
         lay.addStretch(1)
         lay.addWidget(self.icon_lbl)
         lay.addWidget(self.name_lbl)
+        lay.addWidget(self.sub_lbl)
         lay.addStretch(1)
+        self._restyle()
 
-        base = QColor(color)
+    def _restyle(self):
+        base = QColor("#b91c1c" if self.alert else self.base_color)
         if not base.isValid():
             base = QColor(COLORS[0])
-        border = "3px dashed rgba(255,255,255,0.8)" if edit_mode else "none"
+        border = "3px dashed rgba(255,255,255,0.8)" if self.edit_mode else "none"
         self.setStyleSheet(
             f"QPushButton {{ background: {base.name()}; border: {border}; border-radius: 16px; }}"
             f"QPushButton:pressed {{ background: {base.darker(150).name()}; }}"
         )
+
+    def set_live(self, main, sub="", alert=None, icon_text=None):
+        """Live-Wert anzeigen (für Widgets wie Uhr, Wetter, Pi-Status)."""
+        self.live = True
+        self.name_lbl.setText(main)
+        self.sub_lbl.setText(sub)
+        self.sub_lbl.setVisible(bool(sub))
+        if icon_text is not None and icon_text != self.icon_text:
+            self.icon_text = icon_text
+            if not self.image:
+                self.icon_lbl.setText(icon_text)
+        self.icon_lbl.setVisible(bool(self.image or self.icon_text))
+        if alert is not None and alert != self.alert:
+            self.alert = alert
+            self._restyle()
+        self._scale_fonts()
+
+    def _scale_fonts(self):
+        h = self.height()
+        if self.live:
+            main = max(17, min(54, int(h * 0.24)))
+            self.name_lbl.setStyleSheet(f"font-size: {main}px; font-weight: 700; color: white;")
+            sub = max(12, min(18, int(h * 0.09)))
+            self.sub_lbl.setStyleSheet(f"font-size: {sub}px; color: rgba(255,255,255,0.88);")
 
         self._held = False
         self._timer = QTimer(self)
@@ -846,7 +937,13 @@ class Tile(QPushButton):
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
-        size = max(22, min(64, int(self.height() * 0.40)))
+        factor = 0.26 if self.live else 0.40
+        size = max(20, min(64, int(min(self.height(), self.width()) * factor)))
+        self._scale_fonts()
+        if self.live and not self.image and not self.icon_text:
+            self.icon_lbl.hide()
+            return
+        self.icon_lbl.show()
         pm = image_pixmap(self.image, size) if self.image else None
         if pm is not None:
             self.icon_lbl.setStyleSheet("")
@@ -1158,18 +1255,15 @@ class EditorPage(QWidget):
         r1.addWidget(self.name_edit, 1)
         r1.addWidget(tpl_btn)
 
-        # Zeile 2: Typ
+        # Zeile 2: Typ und Größe
         r2 = QHBoxLayout()
-        self.type_group = QButtonGroup(self)
-        self.type_group.setExclusive(True)
-        self.type_btns = {}
-        for key, label in TYPES:
-            btn = touch_button(label, 36)
-            btn.setCheckable(True)
-            btn.clicked.connect(lambda _=False, k=key: self.set_type(k))
-            self.type_group.addButton(btn)
-            self.type_btns[key] = btn
-            r2.addWidget(btn, 1)
+        self.type_btn = touch_button("", 36, "font-weight: 600; background: #2563eb;")
+        self.type_btn.clicked.connect(self.open_types)
+        r2.addWidget(self.type_btn, 2)
+        self.size = "1x1"
+        self.size_btn = touch_button("", 36)
+        self.size_btn.clicked.connect(self._cycle_size)
+        r2.addWidget(self.size_btn, 1)
         self.confirm_cb = QCheckBox("Nachfragen")
         self.confirm_cb.setFocusPolicy(NO_FOCUS)
         r2.addWidget(self.confirm_cb)
@@ -1227,6 +1321,13 @@ class EditorPage(QWidget):
 
         self._build_symbol_panel()
         self._build_template_panel()
+        self.type_panel = Panel([("types", "Was soll der Button sein?")], self)
+        self.type_grid = ChoiceGrid(150, 44, 0)
+        self.type_grid.set_items([{"key": k, "label": label} for k, label in TYPES])
+        self.type_grid.chosen.connect(self._choose_type)
+        self.type_panel.add_page("types", self.type_grid)
+        self.type_panel.closed.connect(self._panel_closed)
+        self._panels = [self.sym_panel, self.tpl_panel, self.type_panel]
 
         self._search_timer = QTimer(self)
         self._search_timer.setSingleShot(True)
@@ -1272,7 +1373,11 @@ class EditorPage(QWidget):
         self.sym_panel.closed.connect(self._panel_closed)
 
     def _build_template_panel(self):
-        self.tpl_panel = Panel([("web", "⭐ Apps && Web-Dienste"), ("pi", "🍓 Programme auf dem Pi")], self)
+        self.tpl_panel = Panel([("widgets", "🧩 Widgets"), ("web", "⭐ Apps && Web-Dienste"),
+                                ("pi", "🍓 Programme")], self)
+        self.widget_grid = ChoiceGrid(120, 76, 40)
+        self.widget_grid.chosen.connect(self._choose_widget)
+        self.tpl_panel.add_page("widgets", self.widget_grid)
         self.web_grid = ChoiceGrid(104, 76, 40)
         self.web_grid.chosen.connect(self._choose_web_preset)
         self.tpl_panel.add_page("web", self.web_grid)
@@ -1290,7 +1395,7 @@ class EditorPage(QWidget):
         return QRect(0, 0, self.width(), max(120, self.kb.geometry().top() - 2))
 
     def _show_panel(self, panel, tab):
-        for p in (self.sym_panel, self.tpl_panel):
+        for p in self._panels:
             if p is not panel:
                 p.hide()
         panel.setGeometry(self._panel_geometry())
@@ -1300,7 +1405,7 @@ class EditorPage(QWidget):
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
-        for p in (self.sym_panel, self.tpl_panel):
+        for p in getattr(self, "_panels", []):
             if p.isVisible():
                 p.setGeometry(self._panel_geometry())
 
@@ -1411,10 +1516,60 @@ class EditorPage(QWidget):
     # -- Vorlagen ----------------------------------------------------------
 
     def open_templates(self):
-        self._show_panel(self.tpl_panel, "web")
+        self._show_panel(self.tpl_panel, "widgets" if not self.data else "web")
+
+    WIDGET_PRESETS = [
+        ("Uhr", "clock", "clock", "2x1", "#334155", ""),
+        ("Pi-Status", "stats", "stats", "2x1", "#0f766e", "builtin:chip"),
+        ("Wetter", "weather", "Rostock", "1x1", "#0369a1", ""),
+        ("Docker", "docker", "", "1x1", "#1d4ed8", "logo-docker.png"),
+        ("Portainer erreichbar?", "check", "http://IP-ADRESSE:9000", "1x1", "#15803d",
+         "logo-portainer.png"),
+        ("Proxmox erreichbar?", "check", "IP-ADRESSE:8006", "1x1", "#15803d", "logo-proxmox.png"),
+        ("Pomodoro 25 min", "timer", "25", "1x1", "#be123c", "builtin:clock-outline"),
+        ("Bambu Lab A1", "printer", "IP-ADRESSE SERIENNUMMER ZUGANGSCODE", "2x1", "#0f766e",
+         "logo-bambu-lab.png"),
+    ]
+
+    def _choose_widget(self, index):
+        name, typ, target, size, color, image = self.WIDGET_PRESETS[index]
+        self.tpl_panel.hide()
+        self.name_edit.setText(name)
+        self.set_type(typ)
+        self.set_size(size)
+        self.set_color(color)
+        self.icon = {"clock": "🕒", "weather": "🌤️"}.get(typ, "⭐")
+        self.icon_chosen = typ in ("clock", "weather")
+        self._set_image("")
+        if image.startswith("logo-"):
+            self.logos.fetch(image[5:-4], lambda path, img=image: path and self._set_image(img))
+        elif image:
+            self._set_image(image)
+        if typ not in NO_TARGET_TYPES:
+            self.target_edit.setText(target)
+            self.target_edit.setFocus()
+            self.kb.target = self.target_edit
+            pos = target.find(IP_PLACEHOLDER)
+            if pos >= 0:
+                self.target_edit.setSelection(pos, len(IP_PLACEHOLDER))
+                self.window().toast("Jetzt die IP-Adresse eintippen")
+            if typ == "printer":
+                self.target_edit.setSelection(0, len(target))
+                self.window().toast("IP, Seriennummer und Zugangscode des Druckers eintragen")
+        else:
+            self.kb.target = self.name_edit
 
     def _template_tab(self, key):
-        if key == "web":
+        if key == "widgets":
+            self.widget_grid.set_items([{"key": i, "label": p[0], "image": p[5] or "builtin:star"}
+                                        for i, p in enumerate(self.WIDGET_PRESETS)])
+            grid = self.widget_grid
+            for i, p in enumerate(self.WIDGET_PRESETS):
+                img = p[5]
+                if img.startswith("logo-") and not os.path.isfile(os.path.join(ICON_DIR, img)):
+                    self.logos.fetch(img[5:-4], lambda path, k=i, im=img, g=grid:
+                                     path and g.set_image(k, im))
+        elif key == "web":
             items = [{"key": i, "label": p[0], "image": logo_file(p[1])}
                      for i, p in enumerate(WEB_PRESETS)]
             self.web_grid.set_items(items)
@@ -1488,7 +1643,7 @@ class EditorPage(QWidget):
     def load(self, data):
         self.data = dict(data) if data else None
         d = data or {"name": "", "icon": "⭐", "image": "", "color": COLORS[0],
-                     "type": "web", "target": "", "confirm": False}
+                     "type": "web", "target": "", "confirm": False, "size": "1x1"}
         self.name_edit.setText(d.get("name", ""))
         self.target_edit.setText(d.get("target", ""))
         self.icon = d.get("icon") or "⭐"
@@ -1501,9 +1656,10 @@ class EditorPage(QWidget):
         self.del_btn.setVisible(existing)
         self.left_btn.setVisible(existing)
         self.right_btn.setVisible(existing)
-        self.sym_panel.hide()
-        self.tpl_panel.hide()
+        for p in self._panels:
+            p.hide()
         self.search_edit.clear()
+        self.set_size(d.get("size") or "1x1")
         self.kb.reset()
         self.kb.target = self.name_edit
 
@@ -1523,15 +1679,39 @@ class EditorPage(QWidget):
         for c, btn in self.color_btns.items():
             btn.setChecked(c == color)
 
+    def open_types(self):
+        self._show_panel(self.type_panel, "types")
+
+    def _choose_type(self, typ):
+        self.type_panel.hide()
+        old = self.typ
+        self.set_type(typ)
+        if typ in WIDGET_TYPES and old != typ:
+            name = self.name_edit.text().strip()
+            if not name or name in {TYPE_NAMES[t][2:].strip() for t in WIDGET_TYPES}:
+                self.name_edit.setText(TYPE_NAMES[typ].split(" ", 1)[1])
+            if typ == "weather" and not self.target_edit.text().strip():
+                self.target_edit.setText("Rostock")
+            if typ in ("stats", "clock") and self.size == "1x1":
+                self.set_size("2x1")
+        self.kb.target = self.target_edit if typ not in NO_TARGET_TYPES else self.name_edit
+
+    def set_size(self, size):
+        self.size = size if size in SIZES else "1x1"
+        self.size_btn.setText("Größe " + self.size.replace("x", "×"))
+
+    def _cycle_size(self):
+        self.set_size(SIZES[(SIZES.index(self.size) + 1) % len(SIZES)] if self.size in SIZES else "1x1")
+
     def set_type(self, typ):
-        if typ not in self.type_btns:
+        if typ not in TYPE_NAMES:
             typ = "web"
         self.typ = typ
-        self.type_btns[typ].setChecked(True)
+        self.type_btn.setText("Typ: " + TYPE_NAMES[typ] + "  ▾")
         self.confirm_cb.setVisible(typ == "cmd")
         self.target_edit.setPlaceholderText(PLACEHOLDERS[typ])
-        self.target_edit.setEnabled(typ != "spotify")
-        if typ == "spotify":
+        self.target_edit.setEnabled(typ not in NO_TARGET_TYPES)
+        if typ in NO_TARGET_TYPES:
             self.target_edit.setText("")
 
     # -- Aktionen ----------------------------------------------------------
@@ -1549,9 +1729,25 @@ class EditorPage(QWidget):
     def _save(self):
         name = self.name_edit.text().strip()
         target = self.target_edit.text().strip()
-        if self.typ == "spotify":
-            target = "spotify"
-        if not name or not target:
+        if self.typ in NO_TARGET_TYPES:
+            target = self.typ
+        if self.typ == "timer":
+            try:
+                minutes = float(target.replace(",", "."))
+            except ValueError:
+                minutes = 0
+            if not 0 < minutes <= 1440:
+                self.window().toast("Beim Timer bitte die Minuten eintragen, z. B. 25")
+                return
+        if self.typ == "docker" and target and not target.startswith(("ssh://", "tcp://", "unix://")):
+            self.window().toast("Docker-Ziel: leer lassen oder z. B. ssh://pi@192.168.2.147")
+            return
+        if self.typ == "printer" and not parse_printer_target(target):
+            self.window().toast("Drucker: „IP Seriennummer Zugangscode“ (IP aus dem Heimnetz) eintragen")
+            return
+        if self.typ == "docker" and not target:
+            target = ""
+        elif not name or not target:
             self.window().toast("Bitte Name und Ziel ausfüllen")
             return
         if IP_PLACEHOLDER in target:
@@ -1575,6 +1771,7 @@ class EditorPage(QWidget):
             type=self.typ,
             target=target,
             confirm=self.confirm_cb.isChecked() if self.typ == "cmd" else False,
+            size=self.size,
         )
         self.saved.emit(out)
 
@@ -1716,6 +1913,7 @@ class HomePage(QWidget):
         self.cfg = cfg
         self.edit_mode = False
         self.page_index = 0
+        self.tiles = {}
 
         root = QVBoxLayout(self)
         root.setContentsMargins(8, 6, 8, 4)
@@ -1815,44 +2013,85 @@ class HomePage(QWidget):
         self.prev_btn.setEnabled(self.page_index > 0)
         self.next_btn.setEnabled(self.page_index < count - 1)
 
+    rebuilt = pyqtSignal()
+
     def rebuild(self):
         # Platz grob abschätzen (Navigation ggf. unten abziehen)
         w = max(self.pages.width(), 200)
-        h = max(self.pages.height() + (0 if self.nav.isVisible() else -44)
-                + (0 if self.media.isVisible() else -50), 150)
+        h = max(self.pages.height() + (0 if self.nav.isVisible() else -44), 150)
         cols = int(self.cfg.get("columns") or 0) or max(3, min(6, w // 165))
         rows = int(self.cfg.get("rows") or 0) or max(2, min(5, h // 120))
-        per_page = cols * rows
 
         buttons = list(self.cfg.get("buttons", []))
         items = buttons + (["ADD"] if self.edit_mode or not buttons else [])
-        chunks = [items[i:i + per_page] for i in range(0, len(items), per_page)] or [[]]
+
+        # Kacheln mit Größe (1x1, 2x1, 1x2, 2x2) der Reihe nach ins Raster packen
+        pages = []
+        grid_used = None
+
+        def new_page():
+            nonlocal grid_used
+            pages.append([])
+            grid_used = [[False] * cols for _ in range(rows)]
+
+        def fits(r, c, w, h):
+            if r + h > rows or c + w > cols:
+                return False
+            return all(not grid_used[r + dr][c + dc] for dr in range(h) for dc in range(w))
+
+        def place(item, w, h):
+            for r in range(rows):
+                for c in range(cols):
+                    if fits(r, c, w, h):
+                        for dr in range(h):
+                            for dc in range(w):
+                                grid_used[r + dr][c + dc] = True
+                        pages[-1].append((item, r, c, w, h))
+                        return True
+            return False
+
+        new_page()
+        for item in items:
+            size = "1x1" if item == "ADD" else str(item.get("size") or "1x1")
+            try:
+                w, h = (int(x) for x in size.lower().split("x"))
+            except ValueError:
+                w, h = 1, 1
+            w, h = max(1, min(w, cols)), max(1, min(h, rows))
+            if not place(item, w, h):
+                new_page()
+                place(item, w, h)
 
         while self.pages.count():
             page = self.pages.widget(0)
             self.pages.removeWidget(page)
             page.deleteLater()
 
-        for chunk in chunks:
+        self.tiles = {}
+        for placed in pages:
             page = QWidget()
             grid = QGridLayout(page)
             grid.setContentsMargins(2, 4, 2, 4)
             grid.setSpacing(10)
-            for i in range(per_page):
-                r, c = divmod(i, cols)
-                if i < len(chunk):
-                    item = chunk[i]
-                    if item == "ADD":
-                        tile = Tile("＋", "Neu", "#334155", edit_mode=True)
-                        tile.tapped.connect(self.add_requested.emit)
-                    else:
-                        tile = Tile(item.get("icon"), item.get("name", ""), item.get("color"),
-                                    image=item.get("image", ""), edit_mode=self.edit_mode)
-                        tile.tapped.connect(lambda b=item: self.tile_tapped.emit(b))
-                        tile.held.connect(lambda b=item: self.tile_held.emit(b))
-                    grid.addWidget(tile, r, c)
+            used = [[False] * cols for _ in range(rows)]
+            for item, r, c, w, h in placed:
+                for dr in range(h):
+                    for dc in range(w):
+                        used[r + dr][c + dc] = True
+                if item == "ADD":
+                    tile = Tile("＋", "Neu", "#334155", edit_mode=True)
+                    tile.tapped.connect(self.add_requested.emit)
                 else:
-                    grid.addWidget(QWidget(), r, c)
+                    tile = Tile(item.get("icon"), item.get("name", ""), item.get("color"),
+                                image=item.get("image", ""), edit_mode=self.edit_mode)
+                    tile.tapped.connect(lambda b=item: self.tile_tapped.emit(b))
+                    tile.held.connect(lambda b=item: self.tile_held.emit(b))
+                    self.tiles[item.get("id")] = tile
+                grid.addWidget(tile, r, c, h, w)
+            for r in range(rows):
+                for c in range(cols):
+                    if not used[r][c]:
+                        grid.addWidget(QWidget(), r, c)
             for r in range(rows):
                 grid.setRowStretch(r, 1)
             for c in range(cols):
@@ -1860,6 +2099,7 @@ class HomePage(QWidget):
             self.pages.addWidget(page)
 
         self.go_page(self.page_index)
+        self.rebuilt.emit()
 
 
 # ---------------------------------------------------------------------------
@@ -2982,6 +3222,1019 @@ class SpotifyPage(QWidget):
                                   self.client.logout, danger=True)
 
 
+# ---------------------------------------------------------------------------
+# Dashboard: Live-Widgets, Docker-Seite, Bambu-Lab-Drucker
+# ---------------------------------------------------------------------------
+
+def page_bar(title, back_text="⌂ Start"):
+    """Kopfleiste für Unterseiten: (Leiste, Layout, Zurück-Knopf, Titel)."""
+    bar = QWidget()
+    bar.setObjectName("pagebar")
+    bar.setAttribute(WA_STYLED_BG, True)
+    bar.setStyleSheet("#pagebar { background: #111827; }")
+    h = QHBoxLayout(bar)
+    h.setContentsMargins(6, 4, 6, 4)
+    h.setSpacing(6)
+    back = touch_button(back_text, 40, "font-weight: 600; background: #2563eb;")
+    h.addWidget(back)
+    lbl = plain_label(title, "font-size: 17px; font-weight: 600;")
+    h.addWidget(lbl, 1)
+    return bar, h, back, lbl
+
+
+def read_system_stats(prev_cpu):
+    """CPU, RAM, Temperatur, Speicher und Laufzeit des Pi lesen (ohne Zusatzprogramme)."""
+    out = {"cpu": None, "ram": None, "temp": None, "disk": None, "uptime": None, "load": None}
+    cpu_sample = prev_cpu
+    try:
+        with open("/proc/stat", encoding="ascii") as f:
+            vals = [int(x) for x in f.readline().split()[1:]]
+        idle = vals[3] + (vals[4] if len(vals) > 4 else 0)
+        total = sum(vals)
+        if prev_cpu:
+            d_total, d_idle = total - prev_cpu[0], idle - prev_cpu[1]
+            if d_total > 0:
+                out["cpu"] = max(0.0, min(100.0, 100.0 * (1 - d_idle / d_total)))
+        cpu_sample = (total, idle)
+    except (OSError, ValueError, IndexError):
+        pass
+    try:
+        info = {}
+        with open("/proc/meminfo", encoding="ascii") as f:
+            for line in f:
+                key, _, rest = line.partition(":")
+                info[key] = int(rest.split()[0])
+        if info.get("MemTotal"):
+            out["ram"] = 100.0 * (1 - info.get("MemAvailable", 0) / info["MemTotal"])
+    except (OSError, ValueError, IndexError):
+        pass
+    try:
+        with open("/sys/class/thermal/thermal_zone0/temp", encoding="ascii") as f:
+            out["temp"] = int(f.read().strip()) / 1000.0
+    except (OSError, ValueError):
+        pass
+    try:
+        du = shutil.disk_usage("/")
+        out["disk"] = 100.0 * du.used / du.total
+    except OSError:
+        pass
+    try:
+        with open("/proc/uptime", encoding="ascii") as f:
+            out["uptime"] = float(f.read().split()[0])
+        out["load"] = os.getloadavg()[0]
+    except (OSError, ValueError, IndexError):
+        pass
+    return out, cpu_sample
+
+
+def _fmt_duration(seconds):
+    seconds = int(seconds or 0)
+    d, rest = divmod(seconds, 86400)
+    h, rest = divmod(rest, 3600)
+    m = rest // 60
+    if d:
+        return f"{d} T {h} Std"
+    if h:
+        return f"{h} Std {m} min"
+    return f"{m} min"
+
+
+class MiniMqtt(QObject):
+    """Kleiner MQTT-Client (3.1.1, TLS) – reicht für den lokalen Bambu-Lab-Drucker."""
+    connected = pyqtSignal()
+    disconnected = pyqtSignal(str)
+    message = pyqtSignal(str, bytes)
+
+    MAX_BUFFER = 4 * 1024 * 1024
+
+    def __init__(self, host, port, username, password, parent=None):
+        super().__init__(parent)
+        from_qt = __import__(("PyQt6" if QT6 else "PyQt5") + ".QtNetwork", fromlist=["QSslSocket"])
+        self.host, self.port = host, port
+        self.username, self.password = username, password
+        self.client_id = "touchdeck-" + uuid.uuid4().hex[:8]
+        self.sock = from_qt.QSslSocket(self)
+        verify_none = _enum(from_qt.QSslSocket, "PeerVerifyMode", "VerifyNone")
+        # Der Drucker hat ein eigenes Zertifikat – nur im Heimnetz erlaubt (siehe BambuPrinter)
+        self.sock.setPeerVerifyMode(verify_none)
+        self.sock.encrypted.connect(self._send_connect)
+        self.sock.readyRead.connect(self._read)
+        self.sock.disconnected.connect(lambda: self._closed("Verbindung getrennt"))
+        self.sock.sslErrors.connect(lambda _errs: self.sock.ignoreSslErrors())
+        err_signal = getattr(self.sock, "errorOccurred", None)
+        if err_signal is not None:
+            err_signal.connect(lambda _e: self._closed(self.sock.errorString()))
+        self.buf = b""
+        self.packet_id = 1
+        self.is_open = False
+        self.ping = QTimer(self)
+        self.ping.timeout.connect(lambda: self._packet(0xC0, b""))
+        self.connect_timeout = QTimer(self)
+        self.connect_timeout.setSingleShot(True)
+        self.connect_timeout.timeout.connect(lambda: self._closed("Drucker antwortet nicht"))
+
+    @staticmethod
+    def _enc_len(n):
+        out = bytearray()
+        while True:
+            byte = n % 128
+            n //= 128
+            out.append(byte | (0x80 if n else 0))
+            if not n:
+                return bytes(out)
+
+    @staticmethod
+    def _str(text):
+        data = text.encode("utf-8")
+        return len(data).to_bytes(2, "big") + data
+
+    def start(self):
+        self.connect_timeout.start(10000)
+        self.sock.connectToHostEncrypted(self.host, self.port)
+
+    def stop(self):
+        self.ping.stop()
+        self.connect_timeout.stop()
+        if self.is_open:
+            self._packet(0xE0, b"")
+        self.is_open = False
+        self.sock.abort()
+
+    def _packet(self, header, body):
+        self.sock.write(bytes([header]) + self._enc_len(len(body)) + body)
+
+    def _send_connect(self):
+        flags = 0x02 | 0x80 | 0x40   # neue Sitzung, Benutzername, Passwort
+        head = self._str("MQTT") + bytes([4, flags]) + (60).to_bytes(2, "big")
+        body = self._str(self.client_id) + self._str(self.username) + self._str(self.password)
+        self._packet(0x10, head + body)
+
+    def subscribe(self, topic):
+        self.packet_id = self.packet_id % 65535 + 1
+        self._packet(0x82, self.packet_id.to_bytes(2, "big") + self._str(topic) + b"\x00")
+
+    def publish(self, topic, payload):
+        if self.is_open:
+            self._packet(0x30, self._str(topic) + payload)
+
+    def _read(self):
+        self.buf += bytes(self.sock.readAll())
+        if len(self.buf) > self.MAX_BUFFER:
+            self._closed("Zu große Antwort vom Drucker")
+            return
+        while len(self.buf) >= 2:
+            value, mult, i = 0, 1, 1
+            while True:
+                if i >= len(self.buf):
+                    return
+                byte = self.buf[i]
+                value += (byte & 0x7F) * mult
+                mult *= 128
+                i += 1
+                if not byte & 0x80:
+                    break
+                if i > 4:
+                    self._closed("Ungültige Antwort vom Drucker")
+                    return
+            if len(self.buf) < i + value:
+                return
+            ptype, flags = self.buf[0] >> 4, self.buf[0] & 0x0F
+            body = self.buf[i:i + value]
+            self.buf = self.buf[i + value:]
+            if ptype == 2:                       # CONNACK
+                self.connect_timeout.stop()
+                if len(body) >= 2 and body[1] == 0:
+                    self.is_open = True
+                    self.ping.start(30000)
+                    self.connected.emit()
+                else:
+                    self._closed("Drucker hat die Anmeldung abgelehnt – Zugangscode prüfen")
+                    return
+            elif ptype == 3 and len(body) >= 2:  # PUBLISH
+                tlen = int.from_bytes(body[:2], "big")
+                topic = body[2:2 + tlen].decode("utf-8", errors="replace")
+                pos = 2 + tlen
+                qos = (flags >> 1) & 3
+                if qos:
+                    pid = body[pos:pos + 2]
+                    pos += 2
+                    if qos == 1:
+                        self._packet(0x40, pid)  # PUBACK
+                self.message.emit(topic, body[pos:])
+
+    def _closed(self, reason):
+        was = self.is_open or self.connect_timeout.isActive()
+        self.is_open = False
+        self.ping.stop()
+        self.connect_timeout.stop()
+        if was or reason:
+            self.disconnected.emit(reason)
+        self.sock.abort()
+
+
+PRINT_STATES = {"IDLE": "Bereit", "PREPARE": "Bereitet vor", "RUNNING": "Druckt",
+                "PAUSE": "Pausiert", "FINISH": "Fertig", "FAILED": "Fehler", "SLICING": "Slicen",
+                "INIT": "Startet"}
+
+
+def parse_printer_target(target):
+    """„IP Seriennummer Zugangscode“ zerlegen und prüfen."""
+    parts = (target or "").split()
+    if len(parts) != 3:
+        return None
+    ip, serial, code = parts
+    if not is_local_host(ip):
+        return None   # Zugangscode niemals ins Internet schicken
+    if not re.fullmatch(r"[A-Za-z0-9]{6,24}", serial) or not re.fullmatch(r"[A-Za-z0-9]{4,16}", code):
+        return None
+    return ip, serial.upper(), code
+
+
+class BambuPrinter(QObject):
+    """Verbindung zu einem Bambu-Lab-Drucker im Heimnetz (lokaler MQTT, Port 8883)."""
+    changed = pyqtSignal()
+    command_result = pyqtSignal(str)
+
+    def __init__(self, ip, serial, code, parent=None):
+        super().__init__(parent)
+        self.ip, self.serial, self.code = ip, serial, code
+        self.state = {}
+        self.online = False
+        self.error = "Verbinde …"
+        self.seq = 0
+        self.last_full = 0.0
+        self.mqtt = None
+        self.retry = QTimer(self)
+        self.retry.setSingleShot(True)
+        self.retry.timeout.connect(self.start)
+
+    def start(self):
+        if self.mqtt is not None:
+            self.mqtt.deleteLater()
+        self.mqtt = MiniMqtt(self.ip, 8883, "bblp", self.code, self)
+        self.mqtt.connected.connect(self._on_connected)
+        self.mqtt.disconnected.connect(self._on_disconnected)
+        self.mqtt.message.connect(self._on_message)
+        self.mqtt.start()
+
+    def stop(self):
+        self.retry.stop()
+        if self.mqtt is not None:
+            self.mqtt.stop()
+
+    def _on_connected(self):
+        self.online = True
+        self.error = ""
+        self.mqtt.subscribe(f"device/{self.serial}/report")
+        self.request_full(force=True)
+        self.changed.emit()
+
+    def _on_disconnected(self, reason):
+        self.online = False
+        self.error = reason or "Verbindung getrennt"
+        self.changed.emit()
+        self.retry.start(20000)
+
+    def _request(self, payload):
+        if self.mqtt is not None:
+            self.seq += 1
+            self.mqtt.publish(f"device/{self.serial}/request", json.dumps(payload).encode())
+
+    def request_full(self, force=False):
+        # A1/P1 senden sonst nur Änderungen; „pushall“ höchstens alle paar Minuten anfordern
+        if force or time.time() - self.last_full > 300:
+            self.last_full = time.time()
+            self._request({"pushing": {"sequence_id": str(self.seq), "command": "pushall"}})
+
+    def _on_message(self, _topic, payload):
+        try:
+            data = json.loads(payload.decode("utf-8", errors="replace"))
+        except ValueError:
+            return
+        if not isinstance(data, dict):
+            return
+        report = data.get("print")
+        if isinstance(report, dict):
+            cmd = report.get("command")
+            if cmd in ("pause", "resume", "stop") and report.get("result"):
+                ok = str(report.get("result")).lower() == "success"
+                self.command_result.emit("✓ Befehl ausgeführt" if ok else
+                                         "✗ Drucker hat den Befehl abgelehnt – Entwicklermodus an?")
+            self.state.update({k: v for k, v in report.items() if k not in ("command", "sequence_id")})
+            self.changed.emit()
+
+    def command(self, cmd):
+        self._request({"print": {"sequence_id": str(self.seq), "command": cmd, "param": ""}})
+
+    def light(self, on):
+        self._request({"system": {"sequence_id": str(self.seq), "command": "ledctrl",
+                                  "led_node": "chamber_light", "led_mode": "on" if on else "off",
+                                  "led_on_time": 500, "led_off_time": 500, "loop_times": 0,
+                                  "interval_time": 0}})
+
+    def summary(self):
+        s = self.state
+        gstate = str(s.get("gcode_state") or "")
+        def num(key):
+            try:
+                return float(s.get(key))
+            except (TypeError, ValueError):
+                return None
+        return {
+            "state": gstate,
+            "state_text": PRINT_STATES.get(gstate, gstate.title() if gstate else
+                                           ("Verbunden" if self.online else self.error)),
+            "percent": num("mc_percent"),
+            "remaining": num("mc_remaining_time"),
+            "nozzle": num("nozzle_temper"), "nozzle_target": num("nozzle_target_temper"),
+            "bed": num("bed_temper"), "bed_target": num("bed_target_temper"),
+            "file": str(s.get("subtask_name") or s.get("gcode_file") or ""),
+            "layer": s.get("layer_num"), "layers": s.get("total_layer_num"),
+            "online": self.online, "error": self.error,
+        }
+
+
+class WidgetHub(QObject):
+    """Holt die Live-Daten für alle Widgets und schreibt sie in die Kacheln."""
+    printer_changed = pyqtSignal(str)
+
+    def __init__(self, win):
+        super().__init__(win)
+        self.win = win
+        self.values = {}
+        self.nam = QNetworkAccessManager(self)
+        if hasattr(self.nam, "setRedirectPolicy"):
+            self.nam.setRedirectPolicy(REDIRECT_POLICY)
+        self.cpu_prev = None
+        self.stats = {}
+        self.timers = {}
+        self.printers = {}
+        self.docker = {}
+        self.weather_time = {}
+        self.geo = {}
+        self.visible = False
+        self._busy = set()
+        try:
+            with open(os.path.join(CACHE_DIR, "geo.json"), encoding="utf-8") as f:
+                self.geo = json.load(f)
+        except (OSError, ValueError):
+            self.geo = {}
+
+        self.fast = QTimer(self)
+        self.fast.timeout.connect(self._tick_fast)
+        self.fast.start(1000)
+        self.slow = QTimer(self)
+        self.slow.timeout.connect(self._tick_slow)
+        self.win.home.rebuilt.connect(self.reapply)
+
+    # -- allgemein ---------------------------------------------------------
+
+    def buttons(self, typ):
+        return [b for b in self.win.cfg.get("buttons", []) if b.get("type") == typ]
+
+    def set(self, bid, main, sub="", alert=None, icon=None):
+        self.values[bid] = (main, sub, alert, icon)
+        tile = self.win.home.tiles.get(bid)
+        if tile is not None:
+            tile.set_live(main, sub, alert, icon)
+
+    def reapply(self):
+        for btn in self.win.cfg.get("buttons", []):
+            if btn.get("type") not in WIDGET_TYPES:
+                continue
+            value = self.values.get(btn.get("id"))
+            tile = self.win.home.tiles.get(btn.get("id"))
+            if tile is None:
+                continue
+            if value is None:
+                tile.set_live(btn.get("name", ""), "…")
+            else:
+                tile.set_live(*value)
+        self._tick_fast(force=True)
+
+    def set_visible(self, on):
+        """Nur messen und abfragen, solange die Startseite zu sehen ist."""
+        self.visible = on
+        if on:
+            self.slow.start(30000)
+            self._tick_fast(force=True)
+            QTimer.singleShot(200, self._tick_slow)
+        else:
+            self.slow.stop()
+
+    def sync(self):
+        """Nach Änderungen an den Buttons: Drucker-Verbindungen anpassen."""
+        wanted = {}
+        for btn in self.buttons("printer"):
+            parsed = parse_printer_target(btn.get("target"))
+            if parsed:
+                wanted[btn["id"]] = parsed
+        for bid in list(self.printers):
+            printer = self.printers[bid]
+            if wanted.get(bid) != (printer.ip, printer.serial, printer.code):
+                printer.stop()
+                printer.deleteLater()
+                del self.printers[bid]
+        for bid, (ip, serial, code) in wanted.items():
+            if bid not in self.printers:
+                printer = BambuPrinter(ip, serial, code, self)
+                printer.changed.connect(lambda b=bid: self._printer_update(b))
+                printer.command_result.connect(self.win.toast)
+                self.printers[bid] = printer
+                printer.start()
+        for btn in self.buttons("printer"):
+            if btn["id"] not in wanted:
+                self.set(btn["id"], btn.get("name", ""), "Ziel: IP Seriennummer Zugangscode", alert=True)
+        known = {b.get("id") for b in self.win.cfg.get("buttons", [])}
+        for bid in list(self.values):
+            if bid not in known:
+                del self.values[bid]
+        self.weather_time.clear()
+        if self.visible:
+            QTimer.singleShot(100, self._tick_slow)
+
+    def shutdown(self):
+        for printer in self.printers.values():
+            printer.stop()
+
+    def _tick_fast(self, force=False):
+        now = time.time()
+        for btn in self.buttons("timer"):
+            self._show_timer(btn, now)
+        if not (self.visible or force):
+            return
+        for btn in self.buttons("clock"):
+            dt = datetime.now()
+            self.set(btn["id"], dt.strftime("%H:%M"),
+                     f"{WEEKDAYS[dt.weekday()]}, {dt.day}. {MONTHS[dt.month - 1]}", icon="")
+        if self.buttons("stats") and (force or int(now) % 3 == 0):
+            self.stats, self.cpu_prev = read_system_stats(self.cpu_prev)
+            for btn in self.buttons("stats"):
+                self._show_stats(btn)
+
+    def _tick_slow(self):
+        for btn in self.buttons("check"):
+            self.check(btn)
+        targets = {b.get("target", "") for b in self.buttons("docker")}
+        for target in targets:
+            self.refresh_docker(target)
+        for btn in self.buttons("weather"):
+            if time.time() - self.weather_time.get(btn["id"], 0) > 600:
+                self.refresh_weather(btn)
+
+    # -- Pi-Status ---------------------------------------------------------
+
+    def _show_stats(self, btn):
+        st = self.stats
+        temp, cpu, ram, disk = st.get("temp"), st.get("cpu"), st.get("ram"), st.get("disk")
+        parts = []
+        if cpu is not None:
+            parts.append(f"CPU {cpu:.0f} %")
+        if ram is not None:
+            parts.append(f"RAM {ram:.0f} %")
+        if disk is not None:
+            parts.append(f"SD {disk:.0f} %")
+        if temp is not None:
+            main = f"{temp:.0f} °C"
+        elif cpu is not None:
+            main = f"CPU {cpu:.0f} %"
+            parts = parts[1:]
+        else:
+            main = "…"
+        hot = (temp or 0) >= 75 or (disk or 0) >= 95
+        self.set(btn["id"], main, " · ".join(parts), alert=hot)
+
+    def stats_text(self):
+        st = self.stats
+        lines = []
+        if st.get("temp") is not None:
+            lines.append(f"Temperatur {st['temp']:.1f} °C")
+        if st.get("cpu") is not None:
+            lines.append(f"CPU {st['cpu']:.0f} %")
+        if st.get("load") is not None:
+            lines.append(f"Last {st['load']:.2f}")
+        if st.get("ram") is not None:
+            lines.append(f"RAM {st['ram']:.0f} %")
+        if st.get("disk") is not None:
+            lines.append(f"Speicher {st['disk']:.0f} % belegt")
+        if st.get("uptime") is not None:
+            lines.append(f"läuft seit {_fmt_duration(st['uptime'])}")
+        return " · ".join(lines) or "Keine Werte"
+
+    # -- Erreichbarkeit ----------------------------------------------------
+
+    def check(self, btn):
+        bid = btn["id"]
+        if bid in self._busy:
+            return
+        target = (btn.get("target") or "").strip()
+        name = btn.get("name", "")
+        start = time.time()
+
+        def done(ok, detail=""):
+            self._busy.discard(bid)
+            ms = int((time.time() - start) * 1000)
+            if ok:
+                self.set(bid, name, f"✓ online · {ms} ms", alert=False)
+            else:
+                self.set(bid, name, "✗ nicht erreichbar" + (f" ({detail})" if detail else ""), alert=True)
+
+        self._busy.add(bid)
+        if "://" in target:
+            url = QUrl(normalize_url(target))
+            req = QNetworkRequest(url)
+            reply = self.nam.head(req)
+            host = url.host()
+            reply.sslErrors.connect(lambda _e, r=reply: is_local_host(host) and r.ignoreSslErrors())
+            finished = {"done": False}
+
+            def on_finished(r=reply):
+                if finished["done"]:
+                    return
+                finished["done"] = True
+                status = r.attribute(HTTP_STATUS_ATTR)
+                r.deleteLater()
+                done(status is not None, "" if status is not None else "keine Antwort")
+
+            reply.finished.connect(on_finished)
+            QTimer.singleShot(6000, lambda r=reply: (not finished["done"]) and r.abort())
+        else:
+            host, _, port = target.rpartition(":")
+            if not host or not port.isdigit():
+                self._busy.discard(bid)
+                self.set(bid, name, "Ziel: http://… oder IP:Port", alert=True)
+                return
+            sock = QTcpSocket(self)
+            state = {"done": False}
+
+            def finish(ok, detail=""):
+                if state["done"]:
+                    return
+                state["done"] = True
+                sock.abort()
+                sock.deleteLater()
+                done(ok, detail)
+
+            sock.connected.connect(lambda: finish(True))
+            err = getattr(sock, "errorOccurred", None)
+            if err is not None:
+                err.connect(lambda _e: finish(False))
+            sock.connectToHost(host.strip("[]"), int(port))
+            QTimer.singleShot(4000, lambda: finish(False, "Zeitüberschreitung"))
+
+    # -- Docker -------------------------------------------------------------
+
+    def docker_env(self, target):
+        env = QProcessEnvironment.systemEnvironment()
+        env.remove("QTWEBENGINE_CHROMIUM_FLAGS")
+        if target:
+            env.insert("DOCKER_HOST", target)
+        return env
+
+    def refresh_docker(self, target, callback=None):
+        key = "docker:" + target
+        if key in self._busy:
+            return
+        self._busy.add(key)
+        proc = QProcess(self)
+        proc.setProcessEnvironment(self.docker_env(target))
+
+        def finished(*_a):
+            self._busy.discard(key)
+            out = bytes(proc.readAllStandardOutput()).decode("utf-8", errors="replace")
+            err = bytes(proc.readAllStandardError()).decode("utf-8", errors="replace").strip()
+            containers = []
+            for line in out.splitlines():
+                try:
+                    item = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(item, dict):
+                    containers.append(item)
+            ok = proc.exitStatus() == NORMAL_EXIT and proc.exitCode() == 0
+            self.docker[target] = {"ok": ok, "containers": containers,
+                                   "error": err.splitlines()[-1] if err else ""}
+            proc.deleteLater()
+            self._show_docker(target)
+            if callback:
+                callback(self.docker[target])
+
+        def failed(e):
+            if e == FAILED_TO_START:
+                self._busy.discard(key)
+                self.docker[target] = {"ok": False, "containers": [],
+                                       "error": "Docker ist nicht installiert"}
+                proc.deleteLater()
+                self._show_docker(target)
+                if callback:
+                    callback(self.docker[target])
+
+        proc.finished.connect(finished)
+        proc.errorOccurred.connect(failed)
+        proc.start("docker", ["ps", "-a", "--format", "{{json .}}"])
+        QTimer.singleShot(20000, lambda: key in self._busy and proc.state() != NOT_RUNNING
+                          and proc.kill())
+
+    def _show_docker(self, target):
+        info = self.docker.get(target, {})
+        conts = info.get("containers", [])
+        running = sum(1 for c in conts if str(c.get("State", "")).lower() == "running")
+        trouble = any(str(c.get("State", "")).lower() == "restarting"
+                      or "unhealthy" in str(c.get("Status", "")).lower() for c in conts)
+        for btn in self.buttons("docker"):
+            if btn.get("target", "") != target:
+                continue
+            if not info.get("ok"):
+                hint = info.get("error", "")
+                if "permission denied" in hint.lower():
+                    hint = "keine Berechtigung – neu anmelden"
+                self.set(btn["id"], "–", hint[:60] or "Docker nicht erreichbar", alert=True)
+            else:
+                self.set(btn["id"], f"{running} / {len(conts)}",
+                         "Container laufen" + (" · ⚠ Problem" if trouble else ""), alert=trouble)
+
+    # -- Wetter --------------------------------------------------------------
+
+    def refresh_weather(self, btn, announce=False):
+        bid = btn["id"]
+        city = (btn.get("target") or "").strip() or "Rostock"
+        self.weather_time[bid] = time.time()
+        geo = self.geo.get(city.lower())
+        if geo is None:
+            url = WEATHER_GEO + "?" + urlencode({"name": city, "count": 1, "language": "de",
+                                                  "format": "json"})
+            reply = self.nam.get(QNetworkRequest(QUrl(url)))
+
+            def geo_done(r=reply):
+                data = bytes(r.readAll())
+                r.deleteLater()
+                try:
+                    res = json.loads(data.decode("utf-8")).get("results") or []
+                    first = res[0]
+                    self.geo[city.lower()] = [float(first["latitude"]), float(first["longitude"]),
+                                              str(first.get("name", city))]
+                except (ValueError, KeyError, IndexError, TypeError, AttributeError):
+                    self.set(bid, "–", f"Ort „{city}“ nicht gefunden", icon="🌐")
+                    return
+                try:
+                    private_dir(CACHE_DIR)
+                    with open(os.path.join(CACHE_DIR, "geo.json"), "w", encoding="utf-8") as f:
+                        json.dump(self.geo, f)
+                except OSError:
+                    pass
+                self.refresh_weather(btn, announce)
+            reply.finished.connect(geo_done)
+            return
+        lat, lon, place = geo
+        url = WEATHER_API + "?" + urlencode({
+            "latitude": lat, "longitude": lon, "timezone": "auto",
+            "current": "temperature_2m,apparent_temperature,weather_code,wind_speed_10m"})
+        reply = self.nam.get(QNetworkRequest(QUrl(url)))
+
+        def done(r=reply):
+            data = bytes(r.readAll())
+            r.deleteLater()
+            try:
+                cur = json.loads(data.decode("utf-8"))["current"]
+                temp = float(cur["temperature_2m"])
+                code = int(cur.get("weather_code", 0))
+            except (ValueError, KeyError, TypeError):
+                self.set(bid, "–", "Wetter nicht erreichbar", icon="🌐")
+                return
+            icon, text = WEATHER_CODES.get(code, ("🌡️", "Wetter"))
+            self.set(bid, f"{temp:.0f}°", f"{text} · {place}", icon=icon)
+            if announce:
+                feels = cur.get("apparent_temperature")
+                wind = cur.get("wind_speed_10m")
+                extra = []
+                if feels is not None:
+                    extra.append(f"gefühlt {float(feels):.0f}°")
+                if wind is not None:
+                    extra.append(f"Wind {float(wind):.0f} km/h")
+                self.win.toast(f"{icon} {place}: {temp:.0f}°, {text}" +
+                               (" · " + " · ".join(extra) if extra else ""))
+        reply.finished.connect(done)
+
+    # -- Timer ---------------------------------------------------------------
+
+    def _minutes(self, btn):
+        try:
+            return max(0.1, min(1440.0, float(str(btn.get("target", "25")).replace(",", "."))))
+        except ValueError:
+            return 25.0
+
+    def toggle_timer(self, btn):
+        bid = btn["id"]
+        st = self.timers.get(bid)
+        if st and st.get("end") and st["end"] > time.time():
+            self.timers[bid] = {"end": None, "done": False}       # anhalten
+            self.win.toast("⏱ Timer gestoppt")
+        else:
+            self.timers[bid] = {"end": time.time() + self._minutes(btn) * 60, "done": False}
+            self.win.toast(f"⏱ Timer läuft: {btn.get('name', '')}")
+        self._show_timer(btn, time.time())
+
+    def _show_timer(self, btn, now):
+        bid = btn["id"]
+        st = self.timers.get(bid) or {}
+        total = self._minutes(btn) * 60
+        if st.get("end"):
+            left = st["end"] - now
+            if left <= 0:
+                if not st.get("done"):
+                    st["done"] = True
+                    QApplication.beep()
+                    self.win.toast(f"⏰ {btn.get('name', 'Timer')}: Zeit ist um!")
+                self.set(bid, "00:00", "⏰ Zeit ist um! Tippen = neu starten", alert=True)
+                return
+            m, s = divmod(int(left + 0.999), 60)
+            self.set(bid, f"{m:02d}:{s:02d}", f"{btn.get('name', '')} · tippen = stoppen", alert=False)
+        else:
+            m, s = divmod(int(total), 60)
+            self.set(bid, f"{m:02d}:{s:02d}", f"{btn.get('name', '')} · tippen = starten", alert=False)
+
+    # -- Drucker -------------------------------------------------------------
+
+    def _printer_update(self, bid):
+        printer = self.printers.get(bid)
+        btn = next((b for b in self.buttons("printer") if b.get("id") == bid), None)
+        if printer is None or btn is None:
+            return
+        info = printer.summary()
+        state = info["state"]
+        if not info["online"] and not state:
+            self.set(bid, btn.get("name", ""), info["error"] or "offline", alert=False)
+        elif state in ("RUNNING", "PAUSE", "PREPARE") and info["percent"] is not None:
+            sub = []
+            if info["remaining"] is not None:
+                sub.append(f"noch {_fmt_duration(info['remaining'] * 60)}")
+            if info["nozzle"] is not None:
+                sub.append(f"🔥 {info['nozzle']:.0f}°/{info['bed'] or 0:.0f}°")
+            label = f"{info['percent']:.0f} %" + (" ⏸" if state == "PAUSE" else "")
+            self.set(bid, label, " · ".join(sub), alert=False)
+        else:
+            sub = info["file"] if state in ("FINISH", "FAILED") and info["file"] else btn.get("name", "")
+            self.set(bid, info["state_text"] + (" ✓" if state == "FINISH" else ""), sub,
+                     alert=state == "FAILED")
+        self.printer_changed.emit(bid)
+
+
+class DockerPage(QWidget):
+    """Alle Container mit Status – starten, stoppen, neu starten."""
+    home_requested = pyqtSignal()
+
+    def __init__(self, hub, parent=None):
+        super().__init__(parent)
+        self.hub = hub
+        self.target = ""
+        v = QVBoxLayout(self)
+        v.setContentsMargins(0, 0, 0, 0)
+        v.setSpacing(4)
+        bar, h, back, self.title = page_bar("🐳 Docker")
+        back.clicked.connect(self.home_requested.emit)
+        reload_ = touch_button("↻", 40)
+        reload_.setFixedWidth(52)
+        reload_.clicked.connect(self.refresh)
+        h.addWidget(reload_)
+        v.addWidget(bar)
+        self.area = QScrollArea()
+        self.area.setWidgetResizable(True)
+        self.area.setFrameShape(NO_FRAME)
+        self.area.setHorizontalScrollBarPolicy(SCROLLBAR_OFF)
+        self.inner = QWidget()
+        self.list = QVBoxLayout(self.inner)
+        self.list.setContentsMargins(8, 4, 8, 8)
+        self.list.setSpacing(6)
+        self.list.addStretch(1)
+        self.area.setWidget(self.inner)
+        QScroller.grabGesture(self.area.viewport(), SCROLL_GESTURE)
+        v.addWidget(self.area, 1)
+
+    def open(self, btn):
+        self.target = btn.get("target", "") or ""
+        where = self.target.replace("ssh://", "") if self.target else "dieser Pi"
+        self.title.setText(f"🐳 Docker – {where}")
+        self._show(self.hub.docker.get(self.target))
+        self.refresh()
+
+    def refresh(self):
+        self.hub.refresh_docker(self.target, callback=self._show)
+
+    def _clear(self):
+        while self.list.count() > 1:
+            item = self.list.takeAt(0)
+            if item.widget():
+                item.widget().deleteLater()
+
+    def _show(self, info):
+        self._clear()
+        if info is None:
+            self.list.insertWidget(0, plain_label("Wird geladen …", "color: #94a3b8; padding: 10px;"))
+            return
+        if not info.get("ok"):
+            msg = info.get("error") or "Docker ist nicht erreichbar."
+            if "permission denied" in msg.lower():
+                msg = ("Keine Berechtigung für Docker. Einmal im Terminal "
+                       "„sudo usermod -aG docker $USER“ eingeben und neu anmelden.")
+            lbl = plain_label(msg, "color: #fca5a5; padding: 10px; font-size: 15px;")
+            lbl.setWordWrap(True)
+            self.list.insertWidget(0, lbl)
+            return
+        conts = sorted(info.get("containers", []), key=lambda c: (c.get("State") != "running",
+                                                                   str(c.get("Names", "")).lower()))
+        if not conts:
+            self.list.insertWidget(0, plain_label("Keine Container gefunden.", "color: #94a3b8;"))
+        for i, c in enumerate(conts):
+            self.list.insertWidget(i, self._row(c))
+
+    def _row(self, c):
+        name = str(c.get("Names", "?"))
+        state = str(c.get("State", "")).lower()
+        status = str(c.get("Status", ""))
+        color = {"running": "#22c55e", "restarting": "#f59e0b", "paused": "#f59e0b"}.get(state, "#ef4444")
+        if "unhealthy" in status.lower():
+            color = "#f59e0b"
+        row = QFrame()
+        row.setObjectName("crow")
+        row.setStyleSheet("#crow { background: #1e293b; border-radius: 12px; }")
+        h = QHBoxLayout(row)
+        h.setContentsMargins(12, 6, 6, 6)
+        dot = plain_label("●", f"font-size: 22px; color: {color};")
+        h.addWidget(dot)
+        texts = QVBoxLayout()
+        texts.setSpacing(0)
+        texts.addWidget(plain_label(name, "font-size: 17px; font-weight: 600;"))
+        texts.addWidget(plain_label(f"{status} · {c.get('Image', '')}"[:70], "font-size: 13px; color: #94a3b8;"))
+        h.addLayout(texts, 1)
+        actions = [("▶", "start")] if state != "running" else [("↻", "restart"), ("⏹", "stop")]
+        for text, action in actions:
+            b = touch_button(text, 44, "font-size: 20px; padding: 0; background: #334155;")
+            b.setFixedWidth(54)
+            b.clicked.connect(lambda _=False, a=action, n=name: self._action(a, n))
+            h.addWidget(b)
+        return row
+
+    def _action(self, action, name):
+        def run():
+            proc = QProcess(self)
+            proc.setProcessEnvironment(self.hub.docker_env(self.target))
+            proc.setProcessChannelMode(MERGED_CHANNELS)
+
+            def finished(*_a):
+                ok = proc.exitStatus() == NORMAL_EXIT and proc.exitCode() == 0
+                out = bytes(proc.readAll()).decode("utf-8", errors="replace").strip().splitlines()
+                proc.deleteLater()
+                words = {"start": "gestartet", "stop": "gestoppt", "restart": "neu gestartet"}
+                self.window().toast(f"✓ {name} {words[action]}" if ok else
+                                    f"✗ {name}: {out[-1][:80] if out else 'Fehler'}")
+                self.refresh()
+            proc.finished.connect(finished)
+            proc.start("docker", [action, name])
+            self.window().toast(f"{name} …")
+        if action == "stop":
+            self.window().overlay.ask(f"Container „{name}“ stoppen?", "Stoppen", run, danger=True)
+        else:
+            run()
+
+
+class PrinterPage(QWidget):
+    """Bambu-Lab-Drucker: Fortschritt, Temperaturen, Steuerung."""
+    home_requested = pyqtSignal()
+
+    def __init__(self, hub, parent=None):
+        super().__init__(parent)
+        self.hub = hub
+        self.bid = None
+        self.light_on = False
+        v = QVBoxLayout(self)
+        v.setContentsMargins(0, 0, 0, 0)
+        v.setSpacing(6)
+        bar, _h, back, self.title = page_bar("🖨️ Drucker")
+        back.clicked.connect(self.home_requested.emit)
+        v.addWidget(bar)
+
+        body = QVBoxLayout()
+        body.setContentsMargins(16, 6, 16, 8)
+        body.setSpacing(8)
+        top = QHBoxLayout()
+        self.percent = plain_label("–", "font-size: 56px; font-weight: 800; color: white;")
+        top.addWidget(self.percent)
+        texts = QVBoxLayout()
+        self.state_lbl = plain_label("", "font-size: 22px; font-weight: 700;")
+        self.file_lbl = plain_label("", "font-size: 15px; color: #cbd5e1;")
+        self.file_lbl.setWordWrap(True)
+        texts.addWidget(self.state_lbl)
+        texts.addWidget(self.file_lbl)
+        top.addLayout(texts, 1)
+        body.addLayout(top)
+        self.bar = QProgressBar()
+        self.bar.setTextVisible(False)
+        self.bar.setFixedHeight(14)
+        self.bar.setRange(0, 100)
+        self.bar.setStyleSheet("QProgressBar { background: #334155; border: none; border-radius: 7px; }"
+                               "QProgressBar::chunk { background: #22c55e; border-radius: 7px; }")
+        body.addWidget(self.bar)
+        grid = QGridLayout()
+        grid.setHorizontalSpacing(12)
+        self.cells = {}
+        for i, (key, label) in enumerate([("time", "⏳ Restzeit"), ("eta", "🏁 Fertig um"),
+                                          ("layer", "🧱 Schicht"), ("nozzle", "🔥 Düse"),
+                                          ("bed", "🛏 Bett"), ("conn", "📶 Verbindung")]):
+            box = QFrame()
+            box.setObjectName("cell")
+            box.setStyleSheet("#cell { background: #1e293b; border-radius: 12px; }")
+            bl = QVBoxLayout(box)
+            bl.setContentsMargins(10, 6, 10, 6)
+            bl.addWidget(plain_label(label, "font-size: 13px; color: #94a3b8;"))
+            val = plain_label("–", "font-size: 19px; font-weight: 700;")
+            bl.addWidget(val)
+            self.cells[key] = val
+            grid.addWidget(box, i // 3, i % 3)
+        body.addLayout(grid)
+        ctrl = QHBoxLayout()
+        self.pause_btn = touch_button("⏸ Pause", 48)
+        self.pause_btn.clicked.connect(self._pause_resume)
+        stop = touch_button("⏹ Abbrechen", 48, "background: #7f1d1d;")
+        stop.clicked.connect(self._stop)
+        self.light_btn = touch_button("💡 Licht", 48)
+        self.light_btn.clicked.connect(self._light)
+        for b in (self.pause_btn, stop, self.light_btn):
+            ctrl.addWidget(b, 1)
+        body.addLayout(ctrl)
+        hint = plain_label("Anzeigen klappt immer. Steuern nur, wenn am Drucker „LAN-only“ und "
+                           "„Entwicklermodus“ eingeschaltet sind.", "font-size: 12px; color: #64748b;")
+        hint.setWordWrap(True)
+        body.addWidget(hint)
+        body.addStretch(1)
+        v.addLayout(body, 1)
+        self.hub.printer_changed.connect(self._changed)
+
+    def open(self, btn):
+        self.bid = btn["id"]
+        self.title.setText(f"🖨️ {btn.get('name', 'Drucker')}")
+        printer = self.hub.printers.get(self.bid)
+        if printer is not None:
+            printer.request_full()
+        self._changed(self.bid)
+
+    def _printer(self):
+        return self.hub.printers.get(self.bid)
+
+    def _changed(self, bid):
+        if bid != self.bid:
+            return
+        printer = self._printer()
+        if printer is None:
+            self.state_lbl.setText("Nicht eingerichtet")
+            self.file_lbl.setText("Im Editor als Ziel eintragen: IP Seriennummer Zugangscode")
+            return
+        info = printer.summary()
+        pct = info["percent"]
+        self.percent.setText(f"{pct:.0f} %" if pct is not None else "–")
+        self.bar.setValue(int(pct or 0))
+        self.state_lbl.setText(info["state_text"])
+        self.file_lbl.setText(info["file"])
+        rem = info["remaining"]
+        active = info["state"] in ("RUNNING", "PAUSE", "PREPARE")
+        self.cells["time"].setText(_fmt_duration(rem * 60) if rem is not None and active else "–")
+        self.cells["eta"].setText(datetime.fromtimestamp(time.time() + rem * 60).strftime("%H:%M")
+                                  if rem is not None and active else "–")
+        lay, lays = info["layer"], info["layers"]
+        self.cells["layer"].setText(f"{lay} / {lays}" if lay is not None and lays else "–")
+
+        def temp(cur, target):
+            if cur is None:
+                return "–"
+            return f"{cur:.0f}°" + (f" → {target:.0f}°" if target else "")
+        self.cells["nozzle"].setText(temp(info["nozzle"], info["nozzle_target"]))
+        self.cells["bed"].setText(temp(info["bed"], info["bed_target"]))
+        self.cells["conn"].setText("verbunden" if info["online"] else (info["error"] or "offline")[:24])
+        self.pause_btn.setText("▶ Weiter" if info["state"] == "PAUSE" else "⏸ Pause")
+
+    def _pause_resume(self):
+        printer = self._printer()
+        if printer is None:
+            return
+        printer.command("resume" if printer.summary()["state"] == "PAUSE" else "pause")
+        self.window().toast("Befehl gesendet")
+
+    def _stop(self):
+        printer = self._printer()
+        if printer is None:
+            return
+        self.window().overlay.ask("Druck wirklich abbrechen?", "Abbrechen",
+                                  lambda: (printer.command("stop"), self.window().toast("Befehl gesendet")),
+                                  danger=True)
+
+    def _light(self):
+        printer = self._printer()
+        if printer is None:
+            return
+        self.light_on = not self.light_on
+        printer.light(self.light_on)
+        self.window().toast("💡 Licht an" if self.light_on else "💡 Licht aus")
+
+
 class PinPad(QWidget):
     """Zahlenfeld für die PIN, liegt über dem ganzen Fenster."""
 
@@ -3104,8 +4357,14 @@ class MainWindow(QMainWindow):
         self.editor = EditorPage(self.logos)
         self.spotify = SpotifyClient(self)
         self.spotify_page = SpotifyPage(self.spotify, self.web)
-        for page in (self.home, self.web, self.editor, self.spotify_page):
+        self.hub = WidgetHub(self)
+        self.docker_page = DockerPage(self.hub)
+        self.printer_page = PrinterPage(self.hub)
+        for page in (self.home, self.web, self.editor, self.spotify_page, self.docker_page,
+                     self.printer_page):
             self.stack.addWidget(page)
+        self.docker_page.home_requested.connect(self.go_home)
+        self.printer_page.home_requested.connect(self.go_home)
         self.spotify_page.home_requested.connect(self.go_home)
         self.spotify.message.connect(self.toast)
         self.spotify.state_changed.connect(lambda _st: self._update_media_bar())
@@ -3155,6 +4414,10 @@ class MainWindow(QMainWindow):
         self.spotify.login_changed.connect(lambda _ok: self._page_changed(0))
         if cfg.get("media_bar", True):
             QTimer.singleShot(300, self.media.start)
+
+        # Live-Widgets starten
+        QTimer.singleShot(100, self.hub.sync)
+        QTimer.singleShot(150, lambda: self._page_changed(0))
 
         # Browser-Teil kurz nach dem Start im Hintergrund vorladen
         if cfg.get("preload_web", True):
@@ -3223,6 +4486,7 @@ class MainWindow(QMainWindow):
 
     def _page_changed(self, _index):
         """Spotify oft abfragen, wenn die Seite offen ist – sonst selten (spart Anfragen)."""
+        self.hub.set_visible(self.stack.currentWidget() is self.home)
         if not self.spotify.logged_in:
             self.spotify.poll.stop()
             return
@@ -3352,6 +4616,7 @@ class MainWindow(QMainWindow):
             super().keyPressEvent(event)
 
     def shutdown(self):
+        self.hub.shutdown()
         self.media.stop()
         self.web.drop_all()
 
@@ -3369,6 +4634,30 @@ class MainWindow(QMainWindow):
         elif typ == "spotify":
             self.spotify_page.open()
             self.stack.setCurrentWidget(self.spotify_page)
+        elif typ == "stats":
+            self.toast("📊 " + self.hub.stats_text())
+        elif typ == "clock":
+            now = datetime.now()
+            self.toast(f"🕒 {WEEKDAYS[now.weekday()]}, {now.day}. {MONTHS[now.month - 1]} {now.year}"
+                       f" · KW {now.isocalendar()[1]}")
+        elif typ == "weather":
+            self.hub.refresh_weather(btn, announce=True)
+        elif typ == "check":
+            if "://" in (btn.get("target") or ""):
+                self.web.open(btn)
+                if self.web.current:
+                    self.stack.setCurrentWidget(self.web)
+            else:
+                self.hub.check(btn)
+                self.toast("Prüfe …")
+        elif typ == "docker":
+            self.docker_page.open(btn)
+            self.stack.setCurrentWidget(self.docker_page)
+        elif typ == "timer":
+            self.hub.toggle_timer(btn)
+        elif typ == "printer":
+            self.printer_page.open(btn)
+            self.stack.setCurrentWidget(self.printer_page)
         elif typ == "app":
             self.launch_app(btn)
         elif typ == "cmd":
@@ -3496,6 +4785,7 @@ class MainWindow(QMainWindow):
         except OSError as exc:
             self.toast(f"Speichern fehlgeschlagen: {exc}")
         self.home.rebuild()
+        self.hub.sync()
 
     def on_saved(self, data):
         idx = self._index(data["id"])

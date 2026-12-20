@@ -3,9 +3,23 @@
 **Ein Stream-Deck-artiger Starter für den Raspberry Pi mit 7-Zoll-Touchscreen.**
 Große Kacheln mit echten Logos öffnen Weboberflächen direkt in der App, starten Programme auf dem Pi oder führen Befehle aus. Eingerichtet wird alles direkt am Touchscreen.
 
-![Startseite](docs/startseite.png)
+![Dashboard](docs/dashboard.png)
 
 ## Funktionen
+
+### Dashboard-Widgets (Live)
+
+| Widget | Zeigt | Antippen |
+|---|---|---|
+| 🕒 **Uhr** | Uhrzeit und Datum | Datum mit Kalenderwoche |
+| 📊 **Pi-Status** | Temperatur, CPU, RAM, Speicher – wird rot ab 75 °C | alle Werte inkl. Laufzeit |
+| 🌤 **Wetter** | Temperatur und Wetterlage für deinen Ort (Open-Meteo, ohne Anmeldung) | gefühlte Temperatur und Wind |
+| 🟢 **Erreichbar?** | ob ein Dienst antwortet (Webadresse oder IP:Port) – wird rot bei Ausfall | öffnet die Seite |
+| 🐳 **Docker** | laufende Container (dieser Pi oder per `ssh://` ein anderer Server) | Docker-Seite: Container starten, stoppen, neu starten |
+| ⏱ **Timer** | Countdown, z. B. Pomodoro 25 min | starten / stoppen |
+| 🖨️ **Bambu-Drucker** | Fortschritt, Restzeit, Düse und Bett | Druckerseite mit Pause, Abbrechen, Licht |
+
+Kacheln gibt es in vier Größen: **1×1, 2×1, 1×2, 2×2**. Neue Widgets findest du im Editor unter „📋 Vorlagen“ → „🧩 Widgets“.
 
 - **🌐 Webseiten in der App:** Portainer, Proxmox, Home Assistant, NAS und so weiter öffnen sich im Vollbild in TouchDeck. Oben gibt es Start, Zurück, Vor und Neu laden. Logins bleiben gespeichert, bis zu 4 Seiten bleiben im Hintergrund offen.
 - **🚀 Programme:** startet Programme auf dem Pi, zum Beispiel Terminal, Dateimanager oder VLC.
@@ -56,6 +70,15 @@ cd touchdeck
 git pull
 bash install.sh
 ```
+
+## Bambu-Lab-Drucker einrichten
+
+Als Ziel trägst du drei Dinge mit Leerzeichen getrennt ein: **IP-Adresse, Seriennummer, Zugangscode**, zum Beispiel `192.168.2.60 03919C123456789 12345678`.
+
+- IP-Adresse und Zugangscode (Access Code) stehen am Drucker-Display in den Netzwerk-/LAN-Einstellungen.
+- Die Seriennummer findest du in Bambu Studio oder Bambu Handy bei den Geräteinformationen.
+
+**Anzeigen** (Fortschritt, Temperaturen) klappt immer. **Steuern** (Pause, Abbrechen, Licht) erlaubt Bambu Lab nur, wenn am Drucker **LAN-only-Modus** und **Entwicklermodus** eingeschaltet sind. TouchDeck verbindet sich nur mit Druckern im Heimnetz, der Zugangscode geht nie ins Internet.
 
 ## Spotify einrichten (einmalig, braucht Premium)
 
