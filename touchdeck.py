@@ -41,7 +41,7 @@ import uuid
 from datetime import datetime
 from urllib.parse import parse_qs, urlencode, urlparse
 
-__version__ = "2.1.0"
+__version__ = "2.2.0"
 
 # Touch-Gesten (Wischen/Zoomen) in Webseiten erlauben
 _flags = os.environ.get("QTWEBENGINE_CHROMIUM_FLAGS", "")
@@ -2582,6 +2582,7 @@ class SpotifyClient(QObject):
     playlists_changed = pyqtSignal(list)
     login_changed = pyqtSignal(bool)
     message = pyqtSignal(str)
+    api_status = pyqtSignal(str)   # "" = alles gut, sonst Fehlerbeschreibung zum Anzeigen
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -2597,6 +2598,7 @@ class SpotifyClient(QObject):
         self._refreshing = False
         self._waiting = []
         self.last_state = None
+        self._errors = {}
         self.poll = QTimer(self)
         self.poll.timeout.connect(self.refresh_state)
         self._load()
@@ -2752,6 +2754,22 @@ class SpotifyClient(QObject):
             except ValueError:
                 js = None
         if status == 0 or status >= 400:
+            detail = ""
+            if isinstance(js, dict) and isinstance(js.get("error"), dict):
+                detail = str(js["error"].get("message", ""))
+            if method == "GET":
+                if status == 0:
+                    text = "Spotify ist nicht erreichbar – Internetverbindung prüfen"
+                elif status == 403:
+                    text = ("Spotify verweigert den Zugriff (403)" + (f": {detail}" if detail else "")
+                            + " – ist dein Konto in der Spotify-App unter „User Management“"
+                            " eingetragen und hast du Premium?")
+                elif status == 429:
+                    text = "Spotify: zu viele Anfragen – kurz warten"
+                else:
+                    text = f"Spotify-Fehler {status}" + (f": {detail}" if detail else "")
+                self._errors[path] = text
+                self.api_status.emit(" · ".join(dict.fromkeys(self._errors.values())))
             if method != "GET":
                 detail = ""
                 if isinstance(js, dict) and isinstance(js.get("error"), dict):
@@ -2767,6 +2785,9 @@ class SpotifyClient(QObject):
             elif callback:
                 callback(None)
             return
+        if method == "GET" and path in self._errors:
+            del self._errors[path]
+            self.api_status.emit(" · ".join(dict.fromkeys(self._errors.values())))
         if callback:
             callback(js)
 
@@ -2935,6 +2956,7 @@ class SpotifyPage(QWidget):
         self.client.devices_changed.connect(self._show_devices)
         self.client.playlists_changed.connect(self._show_playlists)
         self.client.login_changed.connect(self._login_changed)
+        self.client.api_status.connect(self._api_status)
 
         self._tick = QTimer(self)
         self._tick.timeout.connect(self._advance)
@@ -3087,9 +3109,18 @@ class SpotifyPage(QWidget):
                                       "font-size: 16px; color: #cbd5e1;")
         self.artist_lbl.setWordWrap(True)
         self.album_lbl = plain_label("", "font-size: 14px; color: #94a3b8;")
+        self.error_lbl = plain_label("", "font-size: 14px; color: #fbbf24;")
+        self.error_lbl.setWordWrap(True)
+        self.error_lbl.hide()
+        self.here_btn = touch_button("▶ Auf diesem Pi abspielen", 44,
+                                     "background: #1db954; color: black; font-weight: 700;")
+        self.here_btn.clicked.connect(self._play_here)
+        self.here_btn.hide()
         info.addWidget(self.title_lbl)
         info.addWidget(self.artist_lbl)
         info.addWidget(self.album_lbl)
+        info.addWidget(self.error_lbl)
+        info.addWidget(self.here_btn)
         info.addStretch(1)
 
         prog = QHBoxLayout()
@@ -3195,10 +3226,23 @@ class SpotifyPage(QWidget):
         self.client.refresh_state()
         self.client.load_playlists()
 
+    def _api_status(self, text):
+        self.error_lbl.setText("⚠ " + text if text else "")
+        self.error_lbl.setVisible(bool(text))
+
+    def _play_here(self):
+        """Den Spotify-Webplayer auf dem Pi öffnen – er wird dann ein Spotify-Gerät."""
+        self.window().launch_app({"name": "Spotify Webplayer", "target": SPOTIFY_CMD})
+        self.window().toast("Webplayer startet – danach oben bei 🔊 „Web Player“ wählen "
+                            "oder unten eine Playlist antippen")
+        QTimer.singleShot(8000, self.client.load_devices)
+
     def show_state(self, st):
+        self.here_btn.setVisible(not (st or {}).get("is_playing"))
         if not st or not st.get("item"):
             self.title_lbl.setText("Gerade läuft nichts")
-            self.artist_lbl.setText("Wähle unten eine Playlist oder oben ein Gerät")
+            self.artist_lbl.setText("Starte Spotify auf dem Handy oder PC, wähle oben bei 🔊 ein Gerät, "
+                                    "oder spiele direkt auf dem Pi ab.")
             self.album_lbl.setText("")
             self.playing = False
             self.duration_ms = self.progress_ms = 0
@@ -3280,7 +3324,7 @@ class SpotifyPage(QWidget):
             self.playlists[key] = pl
             grid_items.append({"key": key, "label": pl.get("name", "")})
         if not grid_items:
-            self.playlist_grid.set_message("Keine Playlists gefunden.")
+            self.playlist_grid.set_message("Keine Playlists gefunden (oder Spotify hat sie nicht geliefert).")
             return
         self.playlist_grid.set_items(grid_items)
         for key, pl in self.playlists.items():
