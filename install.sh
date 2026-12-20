@@ -2,13 +2,26 @@
 # TouchDeck installieren (Raspberry Pi OS mit Desktop, Bookworm oder neuer)
 #   bash install.sh             → als App im Menü und auf dem Desktop
 #   bash install.sh --autostart → zusätzlich beim Hochfahren automatisch starten
+#   bash install.sh --tailscale → zusätzlich Tailscale installieren (Fernzugriff)
+#   (beides zusammen geht auch: bash install.sh --autostart --tailscale)
 set -e
+
+AUTOSTART=0
+TAILSCALE=0
+for arg in "$@"; do
+    case "$arg" in
+        --autostart) AUTOSTART=1 ;;
+        --tailscale) TAILSCALE=1 ;;
+        *) echo "Unbekannte Option: $arg (möglich: --autostart, --tailscale)"; exit 1 ;;
+    esac
+done
 
 APP_DIR="$(cd "$(dirname "$0")" && pwd)"   # die App läuft direkt aus diesem Ordner
 
 echo "==> Pakete installieren …"
 sudo apt update
 sudo apt install -y playerctl || true   # Musik-Leiste (Spotify & Co.)
+sudo apt install -y qrencode || true    # QR-Code für die Tailscale-Anmeldung
 if apt-cache show python3-pyqt6.qtwebengine >/dev/null 2>&1; then
     sudo apt install -y python3-pyqt6 python3-pyqt6.qtwebengine fonts-noto-color-emoji
     sudo apt install -y qt6-svg-plugins || true            # für SVG-Symbole, optional
@@ -41,12 +54,25 @@ if [ -d "$DESK_DIR" ]; then
     gio set "$DESK_DIR/touchdeck.desktop" metadata::trusted true 2>/dev/null || true
 fi
 
-if [ "$1" = "--autostart" ]; then
+if [ "$AUTOSTART" = 1 ]; then
     echo "==> Autostart einschalten …"
     mkdir -p "$HOME/.config/autostart"
     echo "$DESKTOP" > "$HOME/.config/autostart/touchdeck.desktop"
 else
     rm -f "$HOME/.config/autostart/touchdeck.desktop"   # alten Autostart entfernen
+fi
+
+# Tailscale: auf Wunsch installieren (offizielles Skript von tailscale.com)
+if [ "$TAILSCALE" = 1 ] && ! command -v tailscale >/dev/null 2>&1; then
+    echo "==> Tailscale installieren …"
+    curl -fsSL https://tailscale.com/install.sh | sh
+    command -v tailscale >/dev/null 2>&1 || echo "    Tailscale konnte nicht installiert werden (Internet?)."
+fi
+# Damit TouchDeck Tailscale verbinden, trennen und den Exit-Node wählen darf (ohne sudo)
+if command -v tailscale >/dev/null 2>&1; then
+    echo "==> TouchDeck darf Tailscale steuern (Benutzer $USER als Operator) …"
+    sudo tailscale set --operator="$USER" || \
+        echo "    Ging gerade nicht – später im Terminal: sudo tailscale set --operator=$USER"
 fi
 
 # Damit die Docker-Buttons ohne sudo funktionieren
@@ -58,3 +84,6 @@ fi
 echo
 echo "Fertig! TouchDeck findest du im Menü unter Zubehör und auf dem Desktop."
 echo "Direkt starten: python3 $APP_DIR/touchdeck.py"
+if command -v tailscale >/dev/null 2>&1 && ! tailscale status >/dev/null 2>&1; then
+    echo "Tailscale anmelden: in TouchDeck auf die Tailscale-Kachel tippen → „Anmelden“ → QR-Code mit dem Handy scannen."
+fi

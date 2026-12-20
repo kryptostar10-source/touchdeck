@@ -13,7 +13,7 @@ Die Startseite zeigt wie [PhoneBox](https://github.com/ersinkoc/phonebox) Uhr, W
 
 ### Startseite im PhoneBox-Stil
 
-- **Uhr** mit Sekunden, Datum und Name des Pi.
+- **Uhr** mit Sekunden, Datum und Name des Pi. Der Punkt vor dem Namen zeigt Tailscale (grün = verbunden), Antippen öffnet die Tailscale-Seite.
 - **Wetter** für deinen Ort mit Höchst- und Tiefstwert (Open-Meteo, ohne Anmeldung). Antippen zeigt Wind und Details, **lange drücken ändert den Ort**.
 - **CPU, GPU, RAM und Netzwerk** als Karten mit Verlaufskurve, dazu CPU-Temperatur, Grafiktakt und Ping.
 - **Medien-Karte** mit Albumcover, Titel, Fortschritt, ⏮ ⏯ ⏭ und Lautstärke. Die Farbe der Seite passt sich dem Cover an. Sie zeigt, was in Spotify läuft (auf jedem Gerät, wenn du Spotify in TouchDeck verbunden hast, siehe unten) oder was auf dem Pi spielt (z. B. YouTube in Chromium oder VLC).
@@ -31,6 +31,7 @@ Die Startseite zeigt wie [PhoneBox](https://github.com/ersinkoc/phonebox) Uhr, W
 | 🐳 **Docker** | laufende Container (dieser Pi oder per `ssh://` ein anderer Server) | Docker-Seite: Container starten, stoppen, neu starten |
 | ⏱ **Timer** | Countdown, z. B. Pomodoro 25 min | starten / stoppen |
 | 🖨️ **Bambu-Drucker** | Fortschritt, Restzeit, Düse und Bett | Druckerseite mit Pause, Abbrechen, Licht |
+| 🔗 **Tailscale** | wie viele deiner Geräte online sind und die Tailscale-IP des Pi – rot, wenn getrennt | Tailscale-Seite (siehe unten) |
 
 Kacheln gibt es in vier Größen: **1×1, 2×1, 1×2, 2×2**. Neue Widgets findest du im Editor unter „📋 Vorlagen“ → „🧩 Widgets“.
 
@@ -83,6 +84,7 @@ cd touchdeck
 git pull
 bash install.sh
 ```
+Mit `--tailscale` (siehe unten) wird zusätzlich Tailscale eingerichtet, mit `--autostart` startet TouchDeck beim Hochfahren. Beides lässt sich kombinieren.
 
 ## PhoneBox (das Original) in TouchDeck
 
@@ -105,6 +107,26 @@ Danach zeigt der Button immer direkt dein PhoneBox. Das Layout, die Widgets und 
 **Einen anderen Rechner zeigen** (z. B. deinen Windows-PC): PhoneBox dort installieren, Browser panel einschalten, in TouchDeck einen neuen Button mit der Adresse `https://<PC-Adresse>:8766/panel/` und Haken bei **Vollbild** anlegen, dann wie oben koppeln.
 
 **Sicherheit:** Das Browser-Panel nutzt den Port 8766 im Heimnetz. Nur Geräte, die du mit einem Code gekoppelt hast, kommen an die Daten. Unter **Revoke** in den PhoneBox-Einstellungen entfernst du ein Gerät wieder.
+
+## Tailscale
+
+![Tailscale-Seite](docs/tailscale.png)
+
+Die Tailscale-Seite zeigt alle Geräte in deinem Tailnet mit Online-Status, System und IP-Adresse. Dazu kommen:
+
+- **Ping:** misst die Zeit zum Gerät und zeigt, ob die Verbindung direkt oder über ein Tailscale-Relay läuft.
+- **Verbinden / Trennen:** schaltet Tailscale auf dem Pi an und aus.
+- **Exit-Node:** leitet das Internet des Pi über ein anderes Gerät, zum Beispiel deinen Server. Dein Heimnetz bleibt dabei erreichbar. **Exit-Node aus** schaltet es wieder ab.
+- **Anmelden:** Ist der Pi noch nicht angemeldet, zeigt TouchDeck einen QR-Code. Den scannst du mit dem Handy und meldest dich dort an.
+
+**Einrichten (einmalig):**
+```bash
+cd touchdeck
+bash install.sh --tailscale
+```
+Das installiert Tailscale (offizielles Skript von tailscale.com), falls es noch fehlt. Außerdem erlaubt es deinem Benutzer, Tailscale ohne `sudo` zu steuern (`tailscale set --operator=$USER`), und installiert `qrencode` für den QR-Code. Danach in TouchDeck die Tailscale-Kachel antippen und auf **Anmelden** tippen. Ist Tailscale schon installiert und angemeldet, reicht ein normales `bash install.sh`.
+
+**Sicherheit:** TouchDeck öffnet dafür keinen Port, es fragt nur den `tailscale`-Befehl auf dem Pi. Trennen und Exit-Node fragen vorher nach, mit PIN auch nach der PIN.
 
 ## Bambu-Lab-Drucker einrichten
 

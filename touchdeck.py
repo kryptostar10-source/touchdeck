@@ -38,10 +38,10 @@ import subprocess
 import sys
 import time
 import uuid
-from datetime import datetime
+from datetime import datetime, timezone
 from urllib.parse import parse_qs, urlencode, urlparse
 
-__version__ = "3.0.1"
+__version__ = "3.1.0"
 
 # Touch-Gesten (Wischen/Zoomen) in Webseiten erlauben
 _flags = os.environ.get("QTWEBENGINE_CHROMIUM_FLAGS", "")
@@ -152,6 +152,8 @@ HTTP_STATUS_ATTR = _enum(QNetworkRequest, "Attribute", "HttpStatusCodeAttribute"
 CONTENT_TYPE_HEADER = _enum(QNetworkRequest, "KnownHeaders", "ContentTypeHeader")
 HORIZONTAL = _enum(Qt, "Orientation", "Horizontal")
 KEEP_ASPECT_EXPAND = _enum(Qt, "AspectRatioMode", "KeepAspectRatioByExpanding")
+KEEP_ASPECT = _enum(Qt, "AspectRatioMode", "KeepAspectRatio")
+FAST = _enum(Qt, "TransformationMode", "FastTransformation")
 SMOOTH = _enum(Qt, "TransformationMode", "SmoothTransformation")
 
 
@@ -239,15 +241,16 @@ KEYWORD_IMAGES = [
 TYPE_IMAGES = {"web": "builtin:web", "app": "builtin:application", "cmd": "builtin:cog",
                "spotify": "logo-spotify.png", "stats": "builtin:chip", "clock": "",
                "weather": "", "check": "builtin:server", "docker": "logo-docker.png",
-               "timer": "builtin:clock-outline", "printer": "logo-bambu-lab.png"}
+               "timer": "builtin:clock-outline", "printer": "logo-bambu-lab.png",
+               "tailscale": "logo-tailscale-light.png"}
 
 TYPES = [("web", "🌐 Webseite"), ("app", "🚀 Programm"), ("cmd", "⚡ Befehl"),
          ("spotify", "🎵 Spotify"), ("stats", "📊 Pi-Status"), ("clock", "🕒 Uhr"),
          ("weather", "🌤 Wetter"), ("check", "🟢 Erreichbar?"), ("docker", "🐳 Docker"),
-         ("timer", "⏱ Timer"), ("printer", "🖨️ Bambu-Drucker")]
+         ("timer", "⏱ Timer"), ("printer", "🖨️ Bambu-Drucker"), ("tailscale", "🔗 Tailscale")]
 TYPE_NAMES = dict(TYPES)
-NO_TARGET_TYPES = {"spotify", "stats", "clock"}      # brauchen kein Ziel
-WIDGET_TYPES = {"stats", "clock", "weather", "check", "docker", "timer", "printer"}
+NO_TARGET_TYPES = {"spotify", "stats", "clock", "tailscale"}      # brauchen kein Ziel
+WIDGET_TYPES = {"stats", "clock", "weather", "check", "docker", "timer", "printer", "tailscale"}
 SIZES = ["1x1", "2x1", "1x2", "2x2"]
 WEATHER_GEO = os.environ.get("TOUCHDECK_WEATHER_GEO", "https://geocoding-api.open-meteo.com/v1/search")
 WEATHER_API = os.environ.get("TOUCHDECK_WEATHER_API", "https://api.open-meteo.com/v1/forecast")
@@ -275,6 +278,7 @@ PLACEHOLDERS = {
     "docker": "leer = dieser Pi, oder ssh://benutzer@server",
     "timer": "Minuten, z. B. 25",
     "printer": "IP Seriennummer Zugangscode, z. B. 192.168.2.60 03919C123456789 12345678",
+    "tailscale": "– nicht nötig, zeigt deine Tailscale-Geräte –",
     "web": "Adresse, z. B. http://192.168.2.147:9003",
     "app": "Programm, z. B. lxterminal",
     "cmd": "Befehl, z. B. docker restart portainer",
@@ -348,6 +352,7 @@ def default_widgets():
         w("Pi-Status", "📊", "builtin:chip", "#0f766e", "stats", "stats", "2x1"),
         w("Wetter", "🌤️", "", "#0369a1", "weather", "Rostock", "1x1"),
         w("Docker", "🐳", logo_file("docker"), "#1d4ed8", "docker", "", "1x1"),
+        w("Tailscale", "🔗", logo_file("tailscale-light"), "#334155", "tailscale", "tailscale", "1x1"),
     ]
 
 
@@ -370,6 +375,7 @@ def default_config():
         "widgets_added": True,
         "phonebox_added": True,
         "dashboard_v3": True,
+        "tailscale_added": True,
         "buttons": [{"id": new_id(), "name": "PhoneBox", "icon": "📱",
                      "image": "builtin:monitor-dashboard", "color": "#7c3aed", "type": "web",
                      "target": PHONEBOX_URL, "confirm": False, "size": "2x1", "kiosk": True,
@@ -463,7 +469,7 @@ def load_config():
     cfg.pop("fullscreen", None)  # alte Einstellung (Version 1.0/1.1)
     for key, value in defaults.items():
         if key not in ("buttons", "spotify_added", "auto_images_done", "widgets_added",
-                       "phonebox_added", "dashboard_v3"):
+                       "phonebox_added", "dashboard_v3", "tailscale_added"):
             cfg.setdefault(key, value)
     cfg.setdefault("buttons", [])
     if not cfg.get("spotify_added"):
@@ -506,6 +512,17 @@ def load_config():
             cfg["buttons"] = [b for b in cfg["buttons"]
                               if (b.get("name"), b.get("type")) not in duplicates]
         cfg["dashboard_v3"] = True
+        try:
+            save_config(cfg)
+        except OSError:
+            pass
+    if not cfg.get("tailscale_added"):
+        # Ab Version 3.1: Tailscale-Kachel (gleich hinter Docker)
+        if not any(b.get("type") == "tailscale" for b in cfg["buttons"]):
+            pos = next((i + 1 for i, b in enumerate(cfg["buttons"]) if b.get("type") == "docker"),
+                       min(1, len(cfg["buttons"])))
+            cfg["buttons"].insert(pos, default_widgets()[4])
+        cfg["tailscale_added"] = True
         try:
             save_config(cfg)
         except OSError:
@@ -1587,6 +1604,7 @@ class EditorPage(QWidget):
         ("Pi-Status", "stats", "stats", "2x1", "#0f766e", "builtin:chip"),
         ("Wetter", "weather", "Rostock", "1x1", "#0369a1", ""),
         ("Docker", "docker", "", "1x1", "#1d4ed8", "logo-docker.png"),
+        ("Tailscale", "tailscale", "tailscale", "1x1", "#334155", "logo-tailscale-light.png"),
         ("Portainer erreichbar?", "check", "http://IP-ADRESSE:9000", "1x1", "#15803d",
          "logo-portainer.png"),
         ("Proxmox erreichbar?", "check", "IP-ADRESSE:8006", "1x1", "#15803d", "logo-proxmox.png"),
@@ -2391,6 +2409,7 @@ class DashboardPage(QWidget):
     media_action = pyqtSignal(str)
     volume_set = pyqtSignal(int)
     weather_city_requested = pyqtSignal()
+    tailscale_requested = pyqtSignal()
 
     def __init__(self, cfg, parent=None):
         super().__init__(parent)
@@ -2407,9 +2426,25 @@ class DashboardPage(QWidget):
 
         left = QVBoxLayout()
         left.setSpacing(2)
+        # Name des Pi – der Punkt zeigt Tailscale (grün = verbunden), antippen öffnet Tailscale
+        self.host_btn = QPushButton()
+        self.host_btn.setFocusPolicy(NO_FOCUS)
+        self.host_btn.setFixedHeight(24)
+        self.host_btn.setStyleSheet("QPushButton { background: transparent; border: none; padding: 0; }"
+                                    "QPushButton:pressed { background: rgba(255,255,255,18); border-radius: 8px; }")
+        hl = QHBoxLayout(self.host_btn)
+        hl.setContentsMargins(0, 0, 6, 0)
+        hl.setSpacing(8)
+        self.host_dot = plain_label("●", "font-size: 13px; color: #cbd5e1;")
         self.host = plain_label("", "font-size: 14px; color: #cbd5e1;")
+        self.ts_lbl = plain_label("", "font-size: 12px; color: #94a3b8;")
+        for wdg in (self.host_dot, self.host, self.ts_lbl):
+            wdg.setAttribute(WA_MOUSE_TRANSPARENT, True)
+            hl.addWidget(wdg)
+        hl.addStretch(1)
+        self.host_btn.clicked.connect(self.tailscale_requested.emit)
         left.addStretch(2)
-        left.addWidget(self.host)
+        left.addWidget(self.host_btn)
         clock_row = QHBoxLayout()
         clock_row.setSpacing(4)
         self.clock = plain_label("", "color: white; font-weight: 300;")
@@ -2492,10 +2527,9 @@ class DashboardPage(QWidget):
 
         try:
             import socket
-            self.host.setText("●  " + socket.gethostname())
+            self.host.setText(socket.gethostname())
         except OSError:
             self.host.setText("")
-        self.host.setStyleSheet("font-size: 14px; color: #cbd5e1;")
         self.gpu_text = None
         self.tick()
 
@@ -2615,6 +2649,21 @@ class DashboardPage(QWidget):
 
     def set_gpu(self, mhz):
         self.gpu_text = (f"{mhz:.0f}", "MHz", "Grafiktakt (V3D)") if mhz else None
+
+    def set_tailscale(self, st):
+        if not st.get("installed") or not st.get("time"):
+            self.host_dot.setStyleSheet("font-size: 13px; color: #cbd5e1;")
+            self.ts_lbl.setText("")
+            return
+        state = st.get("state") if st.get("ok") else ""
+        color = TAILSCALE_COLORS.get(state, "#64748b")
+        self.host_dot.setStyleSheet(f"font-size: 13px; color: {color};")
+        if state == "Running":
+            ip = (st.get("self") or {}).get("ip", "")
+            self.ts_lbl.setText("Tailscale" + (f" · {ip}" if ip else "")
+                                + (f" · über {st['exit_node']}" if st.get("exit_node") else ""))
+        else:
+            self.ts_lbl.setText("Tailscale · " + TAILSCALE_STATES.get(state, "nicht erreichbar"))
 
     def set_ping(self, ms):
         self.ping_ms = ms
@@ -4689,6 +4738,346 @@ class BambuPrinter(QObject):
         }
 
 
+# ---------------------------------------------------------------------------
+# Tailscale (über den Befehl „tailscale“, ohne eigenen Netzwerk-Port)
+# ---------------------------------------------------------------------------
+
+TAILSCALE_OS = {
+    "linux": ("🐧", "Linux"), "windows": ("💻", "Windows"), "macos": ("💻", "macOS"),
+    "ios": ("📱", "iOS"), "android": ("📱", "Android"), "tvos": ("📺", "Apple TV"),
+    "freebsd": ("🖥️", "FreeBSD"), "openbsd": ("🖥️", "OpenBSD"),
+}
+TAILSCALE_STATES = {
+    "Running": "Verbunden", "Stopped": "Getrennt", "NeedsLogin": "Anmeldung nötig",
+    "NeedsMachineAuth": "Wartet auf Freigabe", "Starting": "Startet …", "NoState": "Startet …",
+}
+TAILSCALE_COLORS = {"Running": "#22c55e", "Stopped": "#ef4444", "NeedsLogin": "#f59e0b",
+                    "NeedsMachineAuth": "#f59e0b"}
+
+
+def _ts_time(text):
+    """Zeitangabe aus „tailscale status“ (RFC 3339) – None, wenn unbekannt."""
+    text = str(text or "")
+    if not text or text.startswith("0001-"):
+        return None
+    text = re.sub(r"(\.\d{6})\d+", r"\1", text.replace("Z", "+00:00"))
+    try:
+        dt = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+
+
+def _ago(dt):
+    if dt is None:
+        return ""
+    secs = max(0.0, (datetime.now(timezone.utc) - dt).total_seconds())
+    if secs < 120:
+        return "gerade eben"
+    if secs < 3600:
+        return f"vor {int(secs // 60)} Min."
+    if secs < 86400:
+        return f"vor {int(secs // 3600)} Std."
+    days = int(secs // 86400)
+    return "vor 1 Tag" if days == 1 else f"vor {days} Tagen"
+
+
+def _ts_node(p):
+    ips = [str(x) for x in (p.get("TailscaleIPs") or []) if x]
+    ip4 = next((x for x in ips if "." in x), ips[0] if ips else "")
+    dns = str(p.get("DNSName") or "").rstrip(".")
+    host = str(p.get("HostName") or "")
+    return {
+        "id": str(p.get("ID") or ""), "name": (dns.split(".")[0] if dns else "") or host or ip4 or "?",
+        "host": host, "dns": dns, "ip": ip4, "os": str(p.get("OS") or ""),
+        "online": bool(p.get("Online")), "active": bool(p.get("Active")),
+        "exit_node": bool(p.get("ExitNode")), "exit_option": bool(p.get("ExitNodeOption")),
+        "relay": str(p.get("Relay") or ""), "cur_addr": str(p.get("CurAddr") or ""),
+        "last_seen": _ts_time(p.get("LastSeen")),
+    }
+
+
+def parse_tailscale_status(text, err=""):
+    """Ausgabe von „tailscale status --json“ in ein einfaches dict übersetzen."""
+    st = {"installed": True, "ok": False, "state": "", "error": "", "self": {}, "tailnet": "",
+          "peers": [], "exit_node": "", "auth_url": "", "time": time.time()}
+    try:
+        js = json.loads(text) if text and text.strip() else None
+    except ValueError:
+        js = None
+    if not isinstance(js, dict):
+        low = (err or "").lower()
+        if "doesn't appear to be running" in low or "failed to connect" in low or "connection refused" in low:
+            st["error"] = "Der Tailscale-Dienst läuft nicht"
+        else:
+            lines = [x for x in (err or "").splitlines() if x.strip()]
+            st["error"] = lines[-1][:120] if lines else "Keine Antwort von Tailscale"
+        return st
+    st["ok"] = True
+    st["state"] = str(js.get("BackendState") or "")
+    url = str(js.get("AuthURL") or "")
+    st["auth_url"] = url if url.startswith("https://") else ""
+    tailnet = js.get("CurrentTailnet")
+    st["tailnet"] = str(tailnet.get("Name") or "") if isinstance(tailnet, dict) else ""
+    me = js.get("Self")
+    st["self"] = _ts_node(me if isinstance(me, dict) else {})
+    if not st["self"]["ip"]:
+        ips = [str(x) for x in (js.get("TailscaleIPs") or [])]
+        st["self"]["ip"] = next((x for x in ips if "." in x), "")
+    peers = js.get("Peer")
+    if isinstance(peers, dict):
+        for peer in peers.values():
+            if isinstance(peer, dict) and not peer.get("Location"):   # Mullvad-Exit-Nodes weglassen
+                st["peers"].append(_ts_node(peer))
+    if st["state"] != "Running":
+        for node in st["peers"]:       # getrennt: alte Online-Angaben nicht anzeigen
+            node["online"] = False
+    st["peers"].sort(key=lambda n: (not n["online"], n["name"].lower()))
+    st["exit_node"] = next((n["name"] for n in st["peers"] if n["exit_node"]), "")
+    return st
+
+
+def tailscale_summary(st):
+    """Kurzfassung für die Kachel: (Hauptwert, Zusatz, Alarm)."""
+    if not st.get("installed"):
+        return "–", "nicht installiert", False
+    if not st.get("time"):
+        return "…", "wird geladen", False
+    if not st.get("ok"):
+        return "–", st.get("error") or "keine Verbindung", True
+    state = st.get("state")
+    if state == "Running":
+        peers = st.get("peers", [])
+        online = sum(1 for p in peers if p["online"])
+        extra = f"über {st['exit_node']}" if st.get("exit_node") else (st.get("self") or {}).get("ip", "")
+        return f"{online} / {len(peers)}", "online" + (f" · {extra}" if extra else ""), False
+    if state == "Stopped":
+        return "Aus", "getrennt – antippen", True
+    if state == "NeedsLogin":
+        return "Anmelden", "antippen zum Anmelden", True
+    if state == "NeedsMachineAuth":
+        return "Warten", "Freigabe in der Tailscale-Verwaltung", True
+    return "…", "startet", False
+
+
+def describe_ping(out):
+    """„pong from pc (100.64.0.3) via DERP(fra) in 32ms“ → „32 ms · über Relay fra“."""
+    m = re.search(r"pong from \S+ \([^)]*\) via (\S+) in ([\d.]+)\s*ms", out or "")
+    if not m:
+        lines = [x for x in (out or "").splitlines() if x.strip()]
+        last = lines[-1] if lines else ""
+        if not last or "timeout" in last.lower() or "no reply" in last.lower():
+            return "keine Antwort"
+        return last[:90]
+    via, ms = m.group(1), float(m.group(2))
+    how = f"über Relay {via[5:].rstrip(')')}" if via.startswith("DERP(") else "direkte Verbindung"
+    return f"{ms:.0f} ms · {how}"
+
+
+def qr_pixmap(text, size, parent, callback):
+    """QR-Code als Bild (mit dem Programm qrencode); callback(QPixmap oder None)."""
+    if not shutil.which("qrencode") or not text.startswith("https://") or len(text) > 400:
+        callback(None)
+        return
+    proc = QProcess(parent)
+
+    def finished(*_a):
+        pm = QPixmap()
+        ok = pm.loadFromData(bytes(proc.readAllStandardOutput()), "PNG")
+        proc.deleteLater()
+        callback(pm.scaled(size, size, KEEP_ASPECT, FAST) if ok and not pm.isNull() else None)
+
+    proc.finished.connect(finished)
+    proc.errorOccurred.connect(lambda e: e == FAILED_TO_START and (proc.deleteLater(), callback(None)))
+    proc.start("qrencode", ["-t", "PNG", "-o", "-", "-s", "8", "-m", "2", text])
+
+
+class TailscaleService(QObject):
+    """Tailscale: Zustand lesen, verbinden, trennen, Exit-Node, Ping, Anmelden."""
+    changed = pyqtSignal(dict)
+    message = pyqtSignal(str)
+    login_url = pyqtSignal(str)        # Anmelde-Adresse, "" = Anmeldung vorbei
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.status = {"installed": bool(shutil.which("tailscale")), "ok": False, "state": "",
+                       "error": "", "self": {}, "tailnet": "", "peers": [], "exit_node": "",
+                       "auth_url": "", "time": 0}
+        self._proc = None
+        self._login = None
+        self.timer = QTimer(self)
+        self.timer.timeout.connect(self.refresh)
+
+    def set_interval(self, ms):
+        """Wie oft der Zustand abgefragt wird (0 = gar nicht)."""
+        if ms <= 0:
+            self.timer.stop()
+            return
+        if not self.timer.isActive() or self.timer.interval() != ms:
+            self.timer.start(ms)
+        if time.time() - self.status.get("time", 0) > ms / 1000:
+            QTimer.singleShot(50, self.refresh)
+
+    def _publish(self, st):
+        self.status = st
+        self.changed.emit(st)
+
+    def refresh(self):
+        if self._proc is not None:
+            return
+        if not shutil.which("tailscale"):
+            self._publish(dict(self.status, installed=False, ok=False, time=time.time()))
+            return
+        proc = QProcess(self)
+        self._proc = proc
+
+        def finished(*_a):
+            if self._proc is not proc:
+                return
+            self._proc = None
+            out = bytes(proc.readAllStandardOutput()).decode("utf-8", errors="replace")
+            err = bytes(proc.readAllStandardError()).decode("utf-8", errors="replace")
+            proc.deleteLater()
+            self._publish(parse_tailscale_status(out, err))
+
+        def failed(e):
+            if e == FAILED_TO_START and self._proc is proc:
+                self._proc = None
+                proc.deleteLater()
+                self._publish(dict(self.status, installed=False, ok=False, time=time.time()))
+
+        def give_up():
+            if self._proc is proc:
+                proc.kill()
+
+        proc.finished.connect(finished)
+        proc.errorOccurred.connect(failed)
+        proc.start("tailscale", ["status", "--json"])
+        QTimer.singleShot(10000, give_up)
+
+    @staticmethod
+    def explain(out):
+        low = (out or "").lower()
+        if "access denied" in low or "permission denied" in low or "use 'sudo" in low:
+            user = os.environ.get("USER") or "$USER"
+            return f"✗ Keine Berechtigung – einmal im Terminal: sudo tailscale set --operator={user}"
+        lines = [x for x in (out or "").splitlines() if x.strip()]
+        return "✗ Tailscale: " + (lines[-1][:100] if lines else "Fehler")
+
+    def _run(self, args, ok_text):
+        proc = QProcess(self)
+        proc.setProcessChannelMode(MERGED_CHANNELS)
+
+        def finished(*_a):
+            ok = proc.exitStatus() == NORMAL_EXIT and proc.exitCode() == 0
+            out = bytes(proc.readAll()).decode("utf-8", errors="replace").strip()
+            proc.deleteLater()
+            self.message.emit(ok_text if ok else self.explain(out))
+            QTimer.singleShot(400, self.refresh)
+
+        def failed(e):
+            if e == FAILED_TO_START:
+                proc.deleteLater()
+                self.message.emit("Tailscale ist nicht installiert")
+
+        proc.finished.connect(finished)
+        proc.errorOccurred.connect(failed)
+        proc.start("tailscale", args)
+
+    def bring_up(self):
+        if self.status.get("state") == "NeedsLogin":
+            self.login()
+        else:
+            self._run(["up"], "✓ Tailscale verbunden")
+
+    def bring_down(self):
+        self._run(["down"], "Tailscale getrennt")
+
+    def set_exit_node(self, node):
+        """node = Gerät aus status["peers"] oder None (Exit-Node aus)."""
+        if node is None:
+            self._run(["set", "--exit-node="], "Exit-Node aus – das Internet geht wieder direkt raus")
+            return
+        try:
+            ip = str(ipaddress.ip_address(node.get("ip", "")))
+        except ValueError:
+            self.message.emit("Dieses Gerät hat keine gültige Tailscale-Adresse")
+            return
+        # LAN-Zugriff behalten, sonst wären Portainer, Proxmox & Co. im Heimnetz weg
+        self._run(["set", f"--exit-node={ip}", "--exit-node-allow-lan-access=true"],
+                  f"✓ Das Internet läuft jetzt über {node.get('name', ip)}")
+
+    def ping(self, node, callback):
+        try:
+            ip = str(ipaddress.ip_address(node.get("ip", "")))
+        except ValueError:
+            callback("keine gültige Adresse")
+            return
+        proc = QProcess(self)
+        proc.setProcessChannelMode(MERGED_CHANNELS)
+
+        def finished(*_a):
+            out = bytes(proc.readAll()).decode("utf-8", errors="replace")
+            proc.deleteLater()
+            callback(describe_ping(out) if "access denied" not in out.lower() else self.explain(out))
+
+        proc.finished.connect(finished)
+        proc.errorOccurred.connect(lambda e: e == FAILED_TO_START and (proc.deleteLater(),
+                                                                       callback("Tailscale fehlt")))
+        proc.start("tailscale", ["ping", "-c", "1", "--timeout=5s", ip])
+
+    def login(self):
+        """„tailscale up“ starten und die Anmelde-Adresse weitergeben (für den QR-Code)."""
+        if self._login is not None:
+            if self.status.get("auth_url"):
+                self.login_url.emit(self.status["auth_url"])
+            return
+        proc = QProcess(self)
+        proc.setProcessChannelMode(MERGED_CHANNELS)
+        self._login = proc
+        buf = []
+
+        def read():
+            buf.append(bytes(proc.readAll()).decode("utf-8", errors="replace"))
+            m = re.search(r"(https://\S+)\s", "".join(buf))
+            if m and len(m.group(1)) < 400:
+                self.login_url.emit(m.group(1))
+
+        def finished(*_a):
+            if self._login is proc:
+                self._login = None
+            ok = proc.exitStatus() == NORMAL_EXIT and proc.exitCode() == 0
+            buf.append(bytes(proc.readAll()).decode("utf-8", errors="replace"))
+            proc.deleteLater()
+            self.login_url.emit("")
+            if ok:
+                self.message.emit("✓ Tailscale angemeldet und verbunden")
+            elif proc.exitStatus() == NORMAL_EXIT:
+                self.message.emit(self.explain("".join(buf)))
+            QTimer.singleShot(400, self.refresh)
+
+        def failed(e):
+            if e == FAILED_TO_START:
+                self._login = None
+                proc.deleteLater()
+                self.message.emit("Tailscale ist nicht installiert")
+
+        proc.readyRead.connect(read)
+        proc.finished.connect(finished)
+        proc.errorOccurred.connect(failed)
+        proc.start("tailscale", ["up"])
+        self.message.emit("Anmeldung wird vorbereitet …")
+        QTimer.singleShot(600000, self.cancel_login)        # nach 10 Minuten aufgeben
+
+    def cancel_login(self):
+        if self._login is not None:
+            self._login.kill()
+
+    def shutdown(self):
+        self.timer.stop()
+        self.cancel_login()
+
+
 class WidgetHub(QObject):
     """Holt die Live-Daten für alle Widgets und schreibt sie in die Kacheln."""
     printer_changed = pyqtSignal(str)
@@ -4721,6 +5110,7 @@ class WidgetHub(QObject):
         self.slow = QTimer(self)
         self.slow.timeout.connect(self._tick_slow)
         self.win.home.rebuilt.connect(self.reapply)
+        self.win.tailscale.changed.connect(self._show_tailscale)
 
     # -- allgemein ---------------------------------------------------------
 
@@ -4785,6 +5175,8 @@ class WidgetHub(QObject):
             if bid not in known:
                 del self.values[bid]
         self.weather_time.clear()
+        if self.buttons("tailscale"):
+            self._show_tailscale(self.win.tailscale.status)
         if self.visible:
             QTimer.singleShot(100, self._tick_slow)
 
@@ -4816,6 +5208,13 @@ class WidgetHub(QObject):
         for btn in self.buttons("weather"):
             if time.time() - self.weather_time.get(btn["id"], 0) > 600:
                 self.refresh_weather(btn)
+
+    # -- Tailscale ---------------------------------------------------------
+
+    def _show_tailscale(self, st):
+        main, sub, alert = tailscale_summary(st)
+        for btn in self.buttons("tailscale"):
+            self.set(btn["id"], main, sub, alert=alert)
 
     # -- Pi-Status ---------------------------------------------------------
 
@@ -5308,6 +5707,280 @@ class DockerPage(QWidget):
             run()
 
 
+class TailscalePage(QWidget):
+    """Tailscale: Zustand, Geräte im Tailnet, Verbinden/Trennen, Exit-Node, Anmelden."""
+    home_requested = pyqtSignal()
+
+    def __init__(self, service, parent=None):
+        super().__init__(parent)
+        self.svc = service
+        self._sig = None
+        self._login_url = ""
+        v = QVBoxLayout(self)
+        v.setContentsMargins(0, 0, 0, 0)
+        v.setSpacing(6)
+        bar, h, back, self.title = page_bar("🔗 Tailscale")
+        back.clicked.connect(self.home_requested.emit)
+        reload_ = touch_button("↻", 40)
+        reload_.setFixedWidth(52)
+        reload_.clicked.connect(self.svc.refresh)
+        h.addWidget(reload_)
+        v.addWidget(bar)
+
+        # Zustand dieses Pi
+        card = QFrame()
+        card.setObjectName("tscard")
+        card.setStyleSheet("#tscard { background: #1e293b; border-radius: 14px; }")
+        ch = QHBoxLayout(card)
+        ch.setContentsMargins(14, 8, 10, 8)
+        ch.setSpacing(12)
+        self.dot = plain_label("●", "font-size: 30px; color: #64748b;")
+        ch.addWidget(self.dot)
+        texts = QVBoxLayout()
+        texts.setSpacing(1)
+        self.state_lbl = plain_label("…", "font-size: 20px; font-weight: 700;")
+        self.me_lbl = plain_label("", "font-size: 14px; color: #cbd5e1;")
+        self.net_lbl = plain_label("", "font-size: 13px; color: #94a3b8;")
+        for lbl in (self.state_lbl, self.me_lbl, self.net_lbl):
+            lbl.setWordWrap(True)
+            texts.addWidget(lbl)
+        ch.addLayout(texts, 1)
+        self.exit_off_btn = touch_button("Exit-Node aus", 44, "background: #334155; padding: 0 12px;")
+        self.exit_off_btn.clicked.connect(self._exit_off)
+        self.toggle_btn = touch_button("", 44)
+        self.toggle_btn.setMinimumWidth(130)
+        self.toggle_btn.clicked.connect(self._toggle)
+        ch.addWidget(self.exit_off_btn)
+        ch.addWidget(self.toggle_btn)
+        wrap = QHBoxLayout()
+        wrap.setContentsMargins(8, 0, 8, 0)
+        wrap.addWidget(card)
+        v.addLayout(wrap)
+
+        # Anmelden mit QR-Code
+        self.login_box = QFrame()
+        self.login_box.setObjectName("tslogin")
+        self.login_box.setStyleSheet("#tslogin { background: #0f172a; border: 1px solid #334155;"
+                                     " border-radius: 14px; }")
+        lh = QHBoxLayout(self.login_box)
+        lh.setContentsMargins(12, 10, 12, 10)
+        lh.setSpacing(14)
+        self.qr = QLabel()
+        self.qr.setFixedSize(176, 176)
+        self.qr.setAlignment(ALIGN_CENTER)
+        self.qr.setWordWrap(True)
+        self.qr.setStyleSheet("background: white; color: #0f172a; border-radius: 10px; font-size: 13px;")
+        lh.addWidget(self.qr)
+        lt = QVBoxLayout()
+        lt.setSpacing(6)
+        lt.addWidget(plain_label("Bei Tailscale anmelden", "font-size: 18px; font-weight: 700;"))
+        info = plain_label("Scanne den Code mit dem Handy und melde dich dort an. "
+                           "Oder öffne die Adresse am PC:", "font-size: 14px; color: #cbd5e1;")
+        info.setWordWrap(True)
+        lt.addWidget(info)
+        self.url_lbl = plain_label("", "font-size: 14px; color: #93c5fd;")
+        self.url_lbl.setWordWrap(True)
+        lt.addWidget(self.url_lbl)
+        lt.addStretch(1)
+        row = QHBoxLayout()
+        cancel = touch_button("Abbrechen", 40, "background: #334155; padding: 0 14px;")
+        cancel.clicked.connect(self.svc.cancel_login)
+        row.addWidget(cancel)
+        row.addStretch(1)
+        lt.addLayout(row)
+        lh.addLayout(lt, 1)
+        self.login_box.hide()
+        lw = QHBoxLayout()
+        lw.setContentsMargins(8, 0, 8, 0)
+        lw.addWidget(self.login_box)
+        v.addLayout(lw)
+
+        # Geräte im Tailnet
+        self.area = QScrollArea()
+        self.area.setWidgetResizable(True)
+        self.area.setFrameShape(NO_FRAME)
+        self.area.setHorizontalScrollBarPolicy(SCROLLBAR_OFF)
+        self.inner = QWidget()
+        self.list = QVBoxLayout(self.inner)
+        self.list.setContentsMargins(8, 2, 8, 8)
+        self.list.setSpacing(6)
+        self.list.addStretch(1)
+        self.area.setWidget(self.inner)
+        QScroller.grabGesture(self.area.viewport(), SCROLL_GESTURE)
+        v.addWidget(self.area, 1)
+
+        self.svc.changed.connect(self._show)
+        self.svc.login_url.connect(self._show_login)
+
+    def open(self):
+        self._sig = None
+        self._show(self.svc.status)
+        self.svc.refresh()
+
+    # -- Anzeige -----------------------------------------------------------
+
+    def _show(self, st):
+        installed, ok, state = st.get("installed"), st.get("ok"), st.get("state", "")
+        peers = st.get("peers", []) if ok else []
+        online = sum(1 for p in peers if p["online"])
+        if ok and state == "Running":
+            self.title.setText(f"🔗 Tailscale – {online} von {len(peers)} Geräten online")
+        else:
+            self.title.setText("🔗 Tailscale")
+        color = TAILSCALE_COLORS.get(state, "#64748b") if ok else ("#64748b" if not installed else "#ef4444")
+        self.dot.setStyleSheet(f"font-size: 30px; color: {color};")
+        if not installed:
+            self.state_lbl.setText("Nicht installiert")
+            self.me_lbl.setText("Tailscale ist auf diesem Pi noch nicht installiert.")
+            self.net_lbl.setText("Im Terminal im TouchDeck-Ordner:  bash install.sh --tailscale")
+        elif not st.get("time"):
+            self.state_lbl.setText("Wird geladen …")
+            self.me_lbl.setText("")
+            self.net_lbl.setText("")
+        elif not ok:
+            err = st.get("error") or "Keine Verbindung zu Tailscale"
+            self.state_lbl.setText(err)
+            self.me_lbl.setText("Im Terminal:  sudo systemctl enable --now tailscaled"
+                                if "läuft nicht" in err else "")
+            self.net_lbl.setText("")
+        else:
+            me = st.get("self") or {}
+            self.state_lbl.setText(TAILSCALE_STATES.get(state, state or "…"))
+            self.me_lbl.setText(" · ".join(x for x in (me.get("name"), me.get("ip"), st.get("tailnet")) if x))
+            if state == "Running":
+                self.net_lbl.setText(f"Internet: über {st['exit_node']} (Exit-Node)" if st.get("exit_node")
+                                     else "Internet: direkt, kein Exit-Node")
+            elif state == "Stopped":
+                self.net_lbl.setText("Der Pi ist gerade nicht in deinem Tailnet.")
+            elif state == "NeedsLogin":
+                self.net_lbl.setText("Tippe auf „Anmelden“ und scanne den QR-Code mit dem Handy.")
+            elif state == "NeedsMachineAuth":
+                self.net_lbl.setText("Gib den Pi in der Tailscale-Verwaltung (login.tailscale.com) frei.")
+            else:
+                self.net_lbl.setText("")
+        show_toggle = bool(installed and ok and state in ("Running", "Stopped", "NeedsLogin"))
+        self.toggle_btn.setVisible(show_toggle)
+        if state == "Running":
+            text, bg = "Trennen", "#7f1d1d"
+        elif state == "NeedsLogin":
+            text, bg = "Anmelden", "#2563eb"
+        else:
+            text, bg = "Verbinden", "#15803d"
+        self.toggle_btn.setText(text)
+        self.toggle_btn.setStyleSheet(f"background: {bg}; font-weight: 600; padding: 0 14px;")
+        self.exit_off_btn.setVisible(bool(ok and state == "Running" and st.get("exit_node")))
+        if state == "NeedsLogin" and st.get("auth_url") and not self._login_url:
+            self._show_login(st["auth_url"])
+        elif state == "Running" and self._login_url:
+            self._show_login("")
+        self._rows(st, peers)
+
+    def _rows(self, st, peers):
+        sig = json.dumps([st.get("state"), st.get("ok")] +
+                         [(p["name"], p["ip"], p["os"], p["online"], p["exit_node"], p["exit_option"],
+                           _ago(p["last_seen"])) for p in peers])
+        if sig == self._sig:
+            return          # nichts geändert: Liste nicht neu bauen (sonst flackert sie beim Tippen)
+        self._sig = sig
+        while self.list.count() > 1:
+            item = self.list.takeAt(0)
+            if item.widget():
+                item.widget().deleteLater()
+        if not peers:
+            if st.get("ok") and st.get("state") == "Running":
+                self.list.insertWidget(0, plain_label("Noch keine anderen Geräte in deinem Tailnet.",
+                                                      "color: #94a3b8; padding: 10px;"))
+            return
+        for i, p in enumerate(peers):
+            self.list.insertWidget(i, self._row(p))
+
+    def _row(self, p):
+        row = QFrame()
+        row.setObjectName("tsrow")
+        row.setStyleSheet("#tsrow { background: #1e293b; border-radius: 12px; }")
+        h = QHBoxLayout(row)
+        h.setContentsMargins(12, 6, 6, 6)
+        h.setSpacing(8)
+        h.addWidget(plain_label("●", f"font-size: 20px; color: {'#22c55e' if p['online'] else '#475569'};"))
+        icon, os_name = TAILSCALE_OS.get(p["os"].lower(), ("🖥️", p["os"] or "Gerät"))
+        h.addWidget(plain_label(icon, "font-size: 22px;"))
+        texts = QVBoxLayout()
+        texts.setSpacing(0)
+        texts.addWidget(plain_label(p["name"], "font-size: 17px; font-weight: 600;"))
+        if p["online"]:
+            how = "online" + (" · Exit-Node aktiv" if p["exit_node"] else "")
+        else:
+            seen = _ago(p["last_seen"])
+            how = "offline" + (f" · zuletzt online {seen}" if seen else "")
+        texts.addWidget(plain_label(" · ".join(x for x in (os_name, p["ip"], how) if x),
+                                    "font-size: 13px; color: #94a3b8;"))
+        h.addLayout(texts, 1)
+        ping = touch_button("Ping", 44, "background: #334155; padding: 0 10px;")
+        ping.setFixedWidth(70)
+        ping.clicked.connect(lambda _=False, n=p: self._ping(n))
+        h.addWidget(ping)
+        if p["exit_option"]:
+            active = p["exit_node"]
+            ex = touch_button("✓ Exit-Node" if active else "Exit-Node", 44,
+                              f"QPushButton {{ background: {'#15803d' if active else '#334155'}; padding: 0 10px; }}"
+                              "QPushButton:disabled { background: #1f2937; color: #64748b; }")
+            ex.setFixedWidth(112)
+            ex.setEnabled(p["online"] or active)
+            ex.clicked.connect(lambda _=False, n=p: self._exit(n))
+            h.addWidget(ex)
+        return row
+
+    def _show_login(self, url):
+        self._login_url = url
+        if not url:
+            self.login_box.hide()
+            return
+        self.url_lbl.setText(url.replace("/", "/\u200b"))
+        self.qr.setPixmap(QPixmap())
+        self.qr.setText("QR-Code wird erstellt …")
+        qr_pixmap(url, 160, self, lambda pm, u=url: self._set_qr(u, pm))
+        self.login_box.show()
+
+    def _set_qr(self, url, pm):
+        if url != self._login_url:
+            return
+        if pm is None:
+            self.qr.setText("Kein QR-Code möglich (Programm „qrencode“ fehlt) – die Adresse rechts geht auch.")
+        else:
+            self.qr.setPixmap(pm)
+
+    # -- Aktionen ----------------------------------------------------------
+
+    def _toggle(self):
+        win = self.window()
+        state = self.svc.status.get("state")
+        if state == "Running":
+            win.require_unlock(lambda: win.overlay.ask(
+                "Tailscale trennen? Der Pi ist dann nicht mehr über Tailscale erreichbar.",
+                "Trennen", self.svc.bring_down, danger=True))
+        elif state == "NeedsLogin":
+            win.require_unlock(self.svc.login)
+        else:
+            win.require_unlock(self.svc.bring_up)
+
+    def _exit(self, node):
+        win = self.window()
+        if node.get("exit_node"):
+            self._exit_off()
+            return
+        win.require_unlock(lambda: win.overlay.ask(
+            f"Das ganze Internet des Pi über „{node['name']}“ leiten? Das Heimnetz bleibt erreichbar.",
+            "Ja, Exit-Node", lambda: self.svc.set_exit_node(node)))
+
+    def _exit_off(self):
+        self.window().require_unlock(lambda: self.svc.set_exit_node(None))
+
+    def _ping(self, node):
+        win = self.window()
+        win.toast(f"Ping an {node['name']} …")
+        self.svc.ping(node, lambda text, n=node["name"]: win.toast(f"📶 {n}: {text}"))
+
+
 class PrinterPage(QWidget):
     """Bambu-Lab-Drucker: Fortschritt, Temperaturen, Steuerung."""
     home_requested = pyqtSignal()
@@ -5665,14 +6338,20 @@ class MainWindow(QMainWindow):
         self.editor = EditorPage(self.logos)
         self.spotify = SpotifyClient(self)
         self.spotify_page = SpotifyPage(self.spotify, self.web)
+        self.tailscale = TailscaleService(self)
         self.hub = WidgetHub(self)
         self.docker_page = DockerPage(self.hub)
         self.printer_page = PrinterPage(self.hub)
+        self.tailscale_page = TailscalePage(self.tailscale)
         for page in (self.home, self.web, self.editor, self.spotify_page, self.docker_page,
-                     self.printer_page):
+                     self.printer_page, self.tailscale_page):
             self.stack.addWidget(page)
         self.docker_page.home_requested.connect(self.go_home)
         self.printer_page.home_requested.connect(self.go_home)
+        self.tailscale_page.home_requested.connect(self.go_home)
+        self.tailscale.message.connect(self.toast)
+        self.tailscale.changed.connect(self.home.dashboard.set_tailscale)
+        self.home.dashboard.tailscale_requested.connect(self.open_tailscale)
         self.spotify_page.home_requested.connect(self.go_home)
         self.spotify.message.connect(self.toast)
         self.spotify.state_changed.connect(
@@ -5931,6 +6610,10 @@ class MainWindow(QMainWindow):
     def _page_changed(self, _index):
         """Spotify oft abfragen, wenn die Seite offen ist – sonst selten (spart Anfragen)."""
         self.hub.set_visible(self.stack.currentWidget() is self.home)
+        current = self.stack.currentWidget()
+        # Tailscale: auf der eigenen Seite oft abfragen, auf der Startseite alle 30 s, sonst gar nicht
+        self.tailscale.set_interval(4000 if current is self.tailscale_page else
+                                    30000 if current is self.home else 0)
         if not self.spotify.logged_in:
             self.spotify.poll.stop()
             return
@@ -6070,6 +6753,7 @@ class MainWindow(QMainWindow):
 
     def shutdown(self):
         self._closing = True
+        self.tailscale.shutdown()
         self.hub.shutdown()
         self.media.stop()
         self.web.drop_all()
@@ -6112,6 +6796,8 @@ class MainWindow(QMainWindow):
         elif typ == "printer":
             self.printer_page.open(btn)
             self.stack.setCurrentWidget(self.printer_page)
+        elif typ == "tailscale":
+            self.open_tailscale()
         elif typ == "app":
             self.launch_app(btn)
         elif typ == "cmd":
@@ -6120,6 +6806,10 @@ class MainWindow(QMainWindow):
                                  lambda b=btn: self.run_cmd(b), danger=True)
             else:
                 self.run_cmd(btn)
+
+    def open_tailscale(self):
+        self.tailscale_page.open()
+        self.stack.setCurrentWidget(self.tailscale_page)
 
     def launch_app(self, btn):
         try:
