@@ -84,6 +84,21 @@ Die Datei `~/.config/touchdeck/config.json` kannst du auch von Hand bearbeiten:
 
 **Eigene Bilder:** PNG- oder SVG-Dateien nach `~/.config/touchdeck/icons/` kopieren. Sie erscheinen dann im Editor unter „🖼 Eigene Bilder“.
 
+## Sicherheit
+
+TouchDeck ist so gebaut, dass es keine Angriffsfläche ins Netz öffnet und deine Daten bei dir bleiben:
+
+- **Kein offener Port:** TouchDeck lauscht auf keinem Netzwerk-Port. Niemand kann es von außen ansprechen.
+- **PIN-Schutz:** Unter „✎ Bearbeiten“ → „🔒 PIN“ legst du eine PIN fest. Dann kann niemand ohne PIN Buttons ändern, eigene Befehle einschleusen oder die App beenden. Nach 5 falschen Versuchen ist 60 Sekunden Pause. Die PIN wird nur als sicherer Hash gespeichert (PBKDF2).
+- **Einstellungen privat:** `config.json`, eigene Bilder und die Browserdaten sind nur für deinen Benutzer lesbar (Rechte 600/700).
+- **Abgeschotteter Browser:** Webseiten in TouchDeck dürfen keine lokalen Dateien öffnen (`file://`) und haben keinen Zugriff auf Kamera, Mikrofon, Standort, Bildschirm oder Zwischenablage. Downloads sind gesperrt, Plugins aus. Oben siehst du 🔒 (verschlüsselt) oder 🔓 (unverschlüsselt) und die Adresse, wenn eine Seite dich woanders hinleitet.
+- **Zertifikate:** Selbstsignierte Zertifikate werden **nur** im Heimnetz und im Tailscale-Netz akzeptiert, im Internet nie.
+- **Logins löschen:** „✎ Bearbeiten“ → „🧹 Daten“ löscht alle gespeicherten Logins, Cookies und Seitendaten.
+- **Kein root:** TouchDeck startet nicht als root, weil dann der Schutz des eingebauten Browsers abgeschaltet wäre.
+- **Logos:** Es werden nur PNG-Bilder bis 3 MB mit harmlosen Dateinamen geladen.
+
+TouchDeck schützt aber nicht den ganzen Pi. Dafür solltest du ein eigenes, starkes Passwort für deinen Benutzer setzen, das System aktuell halten (`sudo apt update && sudo apt full-upgrade`) und im Router keine Ports zum Pi freigeben. Für den Fernzugriff ist Tailscale die bessere Wahl.
+
 ## Gut zu wissen
 
 - Selbstsignierte Zertifikate (z. B. Proxmox auf Port 8006) werden **nur** für Geräte im Heimnetz und im Tailscale-Netz akzeptiert.

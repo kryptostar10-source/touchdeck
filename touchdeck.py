@@ -25,18 +25,21 @@ Testen am PC:  python3 touchdeck.py --windowed
 """
 
 import glob
+import hashlib
+import hmac
 import ipaddress
 import json
 import os
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 import time
 import uuid
 from datetime import datetime
 
-__version__ = "1.4.0"
+__version__ = "1.5.0"
 
 # Touch-Gesten (Wischen/Zoomen) in Webseiten erlauben
 _flags = os.environ.get("QTWEBENGINE_CHROMIUM_FLAGS", "")
@@ -47,7 +50,8 @@ if hasattr(os, "geteuid") and os.geteuid() == 0 and "--no-sandbox" not in _flags
 os.environ["QTWEBENGINE_CHROMIUM_FLAGS"] = _flags.strip()
 
 try:
-    from PyQt6.QtCore import Qt, QUrl, QTimer, QProcess, QObject, QRect, QSize, pyqtSignal
+    from PyQt6.QtCore import (Qt, QUrl, QTimer, QProcess, QProcessEnvironment, QObject, QRect,
+                              QSize, QStandardPaths, pyqtSignal)
     from PyQt6.QtGui import QColor, QIcon
     from PyQt6.QtWidgets import (
         QApplication, QMainWindow, QWidget, QStackedWidget, QVBoxLayout,
@@ -58,7 +62,8 @@ try:
     QT6 = True
 except ImportError:
     try:
-        from PyQt5.QtCore import Qt, QUrl, QTimer, QProcess, QObject, QRect, QSize, pyqtSignal
+        from PyQt5.QtCore import (Qt, QUrl, QTimer, QProcess, QProcessEnvironment, QObject, QRect,
+                                  QSize, QStandardPaths, pyqtSignal)
         from PyQt5.QtGui import QColor, QIcon
         from PyQt5.QtWidgets import (
             QApplication, QMainWindow, QWidget, QStackedWidget, QVBoxLayout,
@@ -129,10 +134,11 @@ def webengine():
     if _WE is None:
         if QT6:
             from PyQt6.QtWebEngineWidgets import QWebEngineView
-            from PyQt6.QtWebEngineCore import QWebEnginePage, QWebEngineProfile
+            from PyQt6.QtWebEngineCore import QWebEnginePage, QWebEngineProfile, QWebEngineSettings
         else:
-            from PyQt5.QtWebEngineWidgets import QWebEngineView, QWebEnginePage, QWebEngineProfile
-        _WE = (QWebEngineView, QWebEnginePage, QWebEngineProfile)
+            from PyQt5.QtWebEngineWidgets import (QWebEngineView, QWebEnginePage, QWebEngineProfile,
+                                                  QWebEngineSettings)
+        _WE = (QWebEngineView, QWebEnginePage, QWebEngineProfile, QWebEngineSettings)
     return _WE
 
 
@@ -149,10 +155,17 @@ CACHE_DIR = os.path.join(os.path.expanduser("~"), ".cache", "touchdeck")
 ICON_INDEX_FILE = os.path.join(CACHE_DIR, "icon-index.json")
 MEDIA_PLAYERS = "spotify,chromium,%any"
 SPOTIFY_URL = "https://open.spotify.com"
-# Spotify läuft im Chromium des Pi (der kann geschützte Musik abspielen)
-SPOTIFY_CMD = ("sh -c 'if command -v chromium-browser >/dev/null; "
-               f"then exec chromium-browser --app={SPOTIFY_URL}; "
-               f"else exec chromium --app={SPOTIFY_URL}; fi'")
+# Spotify läuft im Chromium des Pi (der kann geschützte Musik abspielen).
+# „chromium“ oder „chromium-browser“ – TouchDeck nimmt automatisch den, den es gibt.
+SPOTIFY_CMD = f"chromium --app={SPOTIFY_URL}"
+OLD_SPOTIFY_CMDS = (
+    "sh -c 'if command -v chromium-browser >/dev/null; "
+    f"then exec chromium-browser --app={SPOTIFY_URL}; "
+    f"else exec chromium --app={SPOTIFY_URL}; fi'",
+)
+SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,80}$")
+MAX_LOGO_BYTES = 3 * 1024 * 1024
+PIN_ITERATIONS = 120_000
 LOGO_BASE = os.environ.get(
     "TOUCHDECK_LOGO_BASE", "https://cdn.jsdelivr.net/gh/homarr-labs/dashboard-icons")
 MAX_CACHED_PAGES = 4  # so viele Webseiten bleiben im Hintergrund geöffnet
@@ -278,12 +291,56 @@ def default_config():
     }
 
 
+def private_dir(path):
+    """Ordner anlegen, den nur der eigene Benutzer lesen und ändern darf."""
+    os.makedirs(path, mode=0o700, exist_ok=True)
+    try:
+        os.chmod(path, 0o700)
+    except OSError:
+        pass
+
+
 def save_config(cfg):
-    os.makedirs(CONFIG_DIR, exist_ok=True)
+    # Nur der eigene Benutzer darf die Einstellungen lesen/ändern – sonst könnte
+    # jemand Befehle in Buttons einschleusen.
+    private_dir(CONFIG_DIR)
     tmp = CONFIG_FILE + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
         json.dump(cfg, f, ensure_ascii=False, indent=2)
+    os.chmod(tmp, 0o600)
     os.replace(tmp, CONFIG_FILE)
+
+
+def hash_pin(pin, salt=None):
+    salt = salt or os.urandom(16)
+    digest = hashlib.pbkdf2_hmac("sha256", pin.encode(), salt, PIN_ITERATIONS)
+    return {"salt": salt.hex(), "hash": digest.hex()}
+
+
+def check_pin(pin, stored):
+    try:
+        salt = bytes.fromhex(stored["salt"])
+        expected = bytes.fromhex(stored["hash"])
+    except (KeyError, TypeError, ValueError):
+        return False
+    digest = hashlib.pbkdf2_hmac("sha256", pin.encode(), salt, PIN_ITERATIONS)
+    return hmac.compare_digest(digest, expected)
+
+
+def clean_env():
+    """Umgebung für gestartete Programme – ohne TouchDecks Browser-Schalter."""
+    env = dict(os.environ)
+    env.pop("QTWEBENGINE_CHROMIUM_FLAGS", None)
+    return env
+
+
+def resolve_program(args):
+    """chromium ↔ chromium-browser automatisch austauschen, je nachdem was installiert ist."""
+    pairs = {"chromium": "chromium-browser", "chromium-browser": "chromium"}
+    if args and args[0] in pairs and not shutil.which(args[0]) and shutil.which(pairs[args[0]]):
+        args = [pairs[args[0]]] + args[1:]
+    return args
 
 
 def load_config():
@@ -319,6 +376,8 @@ def load_config():
         except OSError:
             pass
     for btn in cfg["buttons"]:
+        if btn.get("target") in OLD_SPOTIFY_CMDS:
+            btn["target"] = SPOTIFY_CMD
         btn.setdefault("id", new_id())
         btn.setdefault("icon", "⭐")
         btn.setdefault("image", "")
@@ -581,7 +640,7 @@ class LogoService(QObject):
         try:
             with open(LOGO_INDEX_FILE, encoding="utf-8") as f:
                 data = json.load(f)
-            self.names = list(data.get("names", []))
+            self.names = [n for n in data.get("names", []) if isinstance(n, str) and SLUG_RE.match(n)]
             self.cache_time = float(data.get("time", 0))
         except (OSError, ValueError):
             pass
@@ -611,7 +670,8 @@ class LogoService(QObject):
         except (ValueError, AttributeError):
             self.index_changed.emit("Logo-Liste ist fehlerhaft")
             return
-        self.names = sorted(n[:-4] for n in png if isinstance(n, str) and n.endswith(".png"))
+        self.names = sorted(n[:-4] for n in png
+                            if isinstance(n, str) and n.endswith(".png") and SLUG_RE.match(n[:-4]))
         self.cache_time = time.time()
         try:
             os.makedirs(CONFIG_DIR, exist_ok=True)
@@ -633,6 +693,9 @@ class LogoService(QObject):
 
     def fetch(self, slug, callback):
         """Ruft callback(pfad) auf, sobald das Logo lokal liegt (oder None bei Fehler)."""
+        if not isinstance(slug, str) or not SLUG_RE.match(slug):
+            callback(None)  # nur harmlose Namen – kein Zugriff auf andere Ordner
+            return
         path = os.path.join(ICON_DIR, logo_file(slug))
         if os.path.isfile(path):
             callback(path)
@@ -649,7 +712,7 @@ class LogoService(QObject):
         data = bytes(reply.readAll())
         reply.deleteLater()
         path = None
-        if ok and data.startswith(b"\x89PNG\r\n\x1a\n"):
+        if ok and len(data) <= MAX_LOGO_BYTES and data.startswith(b"\x89PNG\r\n\x1a\n"):
             try:
                 os.makedirs(ICON_DIR, exist_ok=True)
                 path = os.path.join(ICON_DIR, logo_file(slug))
@@ -1606,6 +1669,9 @@ class HomePage(QWidget):
     add_requested = pyqtSignal()
     exit_requested = pyqtSignal()
     fullscreen_requested = pyqtSignal()
+    edit_requested = pyqtSignal()
+    pin_requested = pyqtSignal()
+    wipe_requested = pyqtSignal()
 
     def __init__(self, cfg, parent=None):
         super().__init__(parent)
@@ -1623,13 +1689,20 @@ class HomePage(QWidget):
         self.clock = plain_label("", "font-size: 20px; color: #94a3b8;")
         top.addWidget(self.clock)
         top.addSpacing(10)
+        self.wipe_btn = touch_button("🧹 Daten", 38)
+        self.wipe_btn.clicked.connect(self.wipe_requested.emit)
+        self.pin_btn = touch_button("🔒 PIN", 38)
+        self.pin_btn.clicked.connect(self.pin_requested.emit)
         self.exit_btn = touch_button("✕ Beenden", 38, "background: #7f1d1d;")
         self.exit_btn.clicked.connect(self.exit_requested.emit)
-        self.exit_btn.hide()
-        top.addWidget(self.exit_btn)
+        for btn in (self.wipe_btn, self.pin_btn, self.exit_btn):
+            btn.hide()
+            top.addWidget(btn)
         self.edit_btn = touch_button("✎ Bearbeiten", 38)
         self.edit_btn.setCheckable(True)
-        self.edit_btn.toggled.connect(self.set_edit_mode)
+        # Ob der Bearbeiten-Modus aufgeht, entscheidet das Hauptfenster (evtl. mit PIN)
+        self.edit_btn.clicked.connect(
+            lambda: (self.edit_btn.setChecked(self.edit_mode), self.edit_requested.emit()))
         top.addWidget(self.edit_btn)
         self.full_btn = touch_button("⛶", 38, "font-size: 22px; padding: 0 10px;")
         self.full_btn.clicked.connect(self.fullscreen_requested.emit)
@@ -1683,8 +1756,10 @@ class HomePage(QWidget):
 
     def set_edit_mode(self, on):
         self.edit_mode = on
+        self.edit_btn.setChecked(on)
         self.edit_btn.setText("✓ Fertig" if on else "✎ Bearbeiten")
-        self.exit_btn.setVisible(on)
+        for btn in (self.wipe_btn, self.pin_btn, self.exit_btn):
+            btn.setVisible(on)
         self.rebuild()
 
     def go_page(self, idx):
@@ -1761,13 +1836,27 @@ def local_page_class():
     global _LocalPage
     if _LocalPage is not None:
         return _LocalPage
-    _view, base_page, _profile = webengine()
+    _view, base_page, _profile, _settings = webengine()
 
     class LocalPage(base_page):
         def __init__(self, profile, parent=None):
             super().__init__(profile, parent)
             if QT6:
                 self.certificateError.connect(self._cert_error_qt6)
+            # Kamera, Mikrofon, Standort, Bildschirm, Benachrichtigungen: immer ablehnen
+            if hasattr(self, "permissionRequested"):
+                self.permissionRequested.connect(lambda perm: perm.deny())
+            elif hasattr(self, "featurePermissionRequested"):
+                denied = _enum(base_page, "PermissionPolicy", "PermissionDeniedByUser")
+                self.featurePermissionRequested.connect(
+                    lambda url, feature: self.setFeaturePermission(url, feature, denied))
+
+        def acceptNavigationRequest(self, url, _type, is_main_frame):  # noqa: N802 (Qt-Name)
+            # Nur normale Webseiten – keine lokalen Dateien (file://) oder Skript-Links
+            scheme = url.scheme().lower()
+            allowed = ("http", "https", "about") if is_main_frame else \
+                ("http", "https", "about", "data", "blob")
+            return scheme in allowed
 
         if not QT6:
             def certificateError(self, error):  # noqa: N802 (Qt-Name)
@@ -1839,12 +1928,52 @@ class WebArea(QWidget):
 
     def _ensure_profile(self):
         if self.profile is None:
-            _view, _page, profile_cls = webengine()
+            _view, _page, profile_cls, settings_cls = webengine()
             # Eigenes Profil, damit Logins/Cookies erhalten bleiben
             self.profile = profile_cls("touchdeck", self.window())
             self.profile.setPersistentCookiesPolicy(
                 _enum(profile_cls, "PersistentCookiesPolicy", "ForcePersistentCookies"))
+            for path in (self.profile.persistentStoragePath(), self.profile.cachePath()):
+                if path:
+                    private_dir(path)
+            settings = self.profile.settings()
+            attr = lambda n: _enum(settings_cls, "WebAttribute", n)  # noqa: E731
+            safe = {
+                "LocalContentCanAccessFileUrls": False,   # Webseiten dürfen keine Dateien lesen
+                "LocalContentCanAccessRemoteUrls": False,
+                "PluginsEnabled": False,
+                "AllowRunningInsecureContent": False,
+                "AllowGeolocationOnInsecureOrigins": False,
+                "JavascriptCanAccessClipboard": False,    # Zwischenablage bleibt privat
+                "ScreenCaptureEnabled": False,
+            }
+            for name, value in safe.items():
+                try:
+                    settings.setAttribute(attr(name), value)
+                except AttributeError:
+                    pass
+            # Keine Downloads aus Webseiten heraus
+            self.profile.downloadRequested.connect(self._block_download)
         return self.profile
+
+    def _block_download(self, item):
+        item.cancel()
+        self.window().toast("Downloads sind in TouchDeck aus Sicherheitsgründen gesperrt")
+
+    def clear_data(self):
+        """Cookies, Logins und Zwischenspeicher der Webseiten löschen."""
+        self.drop_all()
+        if self.profile is not None:
+            self.profile.clearHttpCache()
+            self.profile.cookieStore().deleteAllCookies()
+            if hasattr(self.profile, "clearAllVisitedLinks"):
+                self.profile.clearAllVisitedLinks()
+        # Gespeicherte Seitendaten werden beim nächsten Start ganz entfernt
+        try:
+            private_dir(CACHE_DIR)
+            open(os.path.join(CACHE_DIR, "wipe-web-data"), "w").close()
+        except OSError:
+            pass
 
     def warmup(self):
         """Startet den Browser-Teil im Hintergrund, damit die erste Seite schnell aufgeht."""
@@ -1878,6 +2007,7 @@ class WebArea(QWidget):
             view.setProperty("td_url", url)
             view.loadProgress.connect(lambda p, b=bid: self._progress(b, p))
             view.loadFinished.connect(lambda ok, b=bid: self._finished(b, ok))
+            view.urlChanged.connect(lambda _u, b=bid: self._progress(b, 100))
             view.load(QUrl(url))
             self.stack.addWidget(view)
             self.views[bid] = view
@@ -1886,18 +2016,32 @@ class WebArea(QWidget):
             self.order.remove(bid)
         self.order.append(bid)
         self.stack.setCurrentWidget(view)
-        self.title.setText(self.names[bid])
+        self.title.setText(self._label(bid))
         while len(self.order) > MAX_CACHED_PAGES:
             self.drop(self.order[0])
 
+    def _label(self, bid):
+        """Name der Seite, mit Schloss und Adresse, wenn man woanders gelandet ist."""
+        name = self.names.get(bid, "")
+        view = self.views.get(bid)
+        if view is None:
+            return name
+        url = view.url()
+        lock = "🔒" if url.scheme() == "https" else "🔓"
+        start_host = QUrl(view.property("td_url")).host()
+        host = url.host()
+        if host and host != start_host:
+            return f"{lock} {name} · {host}"
+        return f"{lock} {name}"
+
     def _progress(self, bid, p):
         if bid == self.current:
-            name = self.names.get(bid, "")
-            self.title.setText(name if p >= 100 else f"{name}  ·  {p} %")
+            label = self._label(bid)
+            self.title.setText(label if p >= 100 else f"{label}  ·  {p} %")
 
     def _finished(self, bid, ok):
         if bid == self.current:
-            self.title.setText(self.names.get(bid, ""))
+            self.title.setText(self._label(bid))
             if not ok:
                 self.window().toast("Seite nicht erreichbar – Adresse prüfen")
 
@@ -2017,6 +2161,100 @@ class Toast(QLabel):
         self._timer.start(ms)
 
 
+class PinPad(QWidget):
+    """Zahlenfeld für die PIN, liegt über dem ganzen Fenster."""
+
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.setObjectName("pinpad")
+        self.setAttribute(WA_STYLED_BG, True)
+        self.setStyleSheet(
+            "#pinpad { background: rgba(0, 0, 0, 200); }"
+            "#pinbox { background: #1e293b; border-radius: 18px; }"
+            "#pinbox QPushButton { background: #334155; font-size: 24px; border-radius: 12px; }"
+            "#pinbox QPushButton:pressed { background: #64748b; }"
+        )
+        self._callback = None
+        self._allow_empty = False
+        self.entry = ""
+
+        box = QFrame()
+        box.setObjectName("pinbox")
+        box.setFixedWidth(300)
+        v = QVBoxLayout(box)
+        v.setContentsMargins(16, 12, 16, 12)
+        v.setSpacing(6)
+        self.title = plain_label("", "font-size: 17px; font-weight: 600;")
+        self.title.setWordWrap(True)
+        self.title.setAlignment(ALIGN_CENTER)
+        self.dots = plain_label("", "font-size: 26px; letter-spacing: 6px;")
+        self.dots.setAlignment(ALIGN_CENTER)
+        self.dots.setFixedHeight(34)
+        self.msg = plain_label("", "font-size: 14px; color: #f87171;")
+        self.msg.setAlignment(ALIGN_CENTER)
+        v.addWidget(self.title)
+        v.addWidget(self.dots)
+        v.addWidget(self.msg)
+        grid = QGridLayout()
+        grid.setSpacing(6)
+        keys = ["1", "2", "3", "4", "5", "6", "7", "8", "9", "⌫", "0", "✓"]
+        for i, key in enumerate(keys):
+            btn = QPushButton(key)
+            btn.setFocusPolicy(NO_FOCUS)
+            btn.setFixedHeight(48)
+            if key == "✓":
+                btn.setStyleSheet("background: #15803d;")
+            btn.clicked.connect(lambda _=False, k=key: self._press(k))
+            grid.addWidget(btn, i // 3, i % 3)
+        v.addLayout(grid)
+        cancel = touch_button("Abbrechen", 40)
+        cancel.setStyleSheet("background: #0f172a; font-size: 16px;")
+        cancel.clicked.connect(self.hide)
+        v.addWidget(cancel)
+
+        outer = QVBoxLayout(self)
+        outer.addStretch(1)
+        mid = QHBoxLayout()
+        mid.addStretch(1)
+        mid.addWidget(box)
+        mid.addStretch(1)
+        outer.addLayout(mid)
+        outer.addStretch(1)
+        self.hide()
+
+    def ask(self, title, callback, allow_empty=False, message=""):
+        self._callback = callback
+        self._allow_empty = allow_empty
+        self.entry = ""
+        self.title.setText(title)
+        self.msg.setText(message)
+        self._update()
+        if self.parentWidget():
+            self.setGeometry(self.parentWidget().rect())
+        self.show()
+        self.raise_()
+
+    def _update(self):
+        self.dots.setText("●" * len(self.entry) if self.entry else "––––")
+
+    def _press(self, key):
+        if key == "⌫":
+            self.entry = self.entry[:-1]
+        elif key == "✓":
+            if len(self.entry) < 4 and not (self._allow_empty and not self.entry):
+                self.msg.setText("Mindestens 4 Ziffern")
+                return
+            self.hide()
+            cb, self._callback = self._callback, None
+            if cb:
+                cb(self.entry)
+            return
+        elif len(self.entry) < 8:
+            self.entry += key
+        self.msg.setText("")
+        self._update()
+
+
 # ---------------------------------------------------------------------------
 # Hauptfenster
 # ---------------------------------------------------------------------------
@@ -2046,8 +2284,14 @@ class MainWindow(QMainWindow):
         for page in (self.home, self.web, self.editor):
             self.stack.addWidget(page)
 
+        self.unlocked_until = 0.0
+        self.pin_fails = 0
+        self.pin_blocked_until = 0.0
         self.home.tile_tapped.connect(self.on_tile)
-        self.home.tile_held.connect(self.open_editor)
+        self.home.tile_held.connect(lambda b: self.require_unlock(lambda: self.open_editor(b)))
+        self.home.edit_requested.connect(self.toggle_edit)
+        self.home.pin_requested.connect(self.set_pin)
+        self.home.wipe_requested.connect(self.wipe_web_data)
         self.home.add_requested.connect(lambda: self.open_editor(None))
         self.home.fullscreen_requested.connect(self.toggle_fullscreen)
         self.home.exit_requested.connect(
@@ -2060,6 +2304,7 @@ class MainWindow(QMainWindow):
         self.editor.move_requested.connect(self.on_move)
 
         self.overlay = Overlay(central)
+        self.pinpad = PinPad(central)
         self.toast_lbl = Toast(central)
 
         # beendete Programme aufräumen (keine Zombie-Prozesse)
@@ -2117,6 +2362,71 @@ class MainWindow(QMainWindow):
     def toast(self, text):
         self.toast_lbl.show_text(text)
 
+    # -- Schutz per PIN ------------------------------------------------------
+
+    def require_unlock(self, then):
+        """Bearbeiten nur nach PIN (wenn eine gesetzt ist)."""
+        if not self.cfg.get("pin") or time.time() < self.unlocked_until:
+            then()
+            return
+        wait = int(self.pin_blocked_until - time.time())
+        if wait > 0:
+            self.toast(f"Zu viele falsche Versuche – bitte {wait} s warten")
+            return
+
+        def check(pin):
+            if check_pin(pin, self.cfg["pin"]):
+                self.pin_fails = 0
+                self.unlocked_until = time.time() + 300
+                then()
+            else:
+                self.pin_fails += 1
+                if self.pin_fails >= 5:
+                    self.pin_fails = 0
+                    self.pin_blocked_until = time.time() + 60
+                    self.toast("Zu viele falsche Versuche – 60 Sekunden gesperrt")
+                else:
+                    self.pinpad.ask("PIN eingeben", check, message="Falsche PIN")
+        self.pinpad.ask("PIN eingeben", check)
+
+    def toggle_edit(self):
+        if self.home.edit_mode:
+            self.home.set_edit_mode(False)
+            self.unlocked_until = 0.0
+        else:
+            self.require_unlock(lambda: self.home.set_edit_mode(True))
+
+    def set_pin(self):
+        has_pin = bool(self.cfg.get("pin"))
+
+        def first(pin):
+            if not pin:
+                self.cfg.pop("pin", None)
+                self._persist()
+                self.toast("PIN entfernt – Bearbeiten ist jetzt ohne PIN möglich")
+                return
+            self.pinpad.ask("PIN wiederholen", lambda again: self._save_pin(pin, again))
+
+        title = "Neue PIN (4–8 Ziffern)"
+        if has_pin:
+            title += "\nLeer lassen und ✓ = PIN entfernen"
+        self.pinpad.ask(title, first, allow_empty=has_pin)
+
+    def _save_pin(self, pin, again):
+        if pin != again:
+            self.toast("Die PINs stimmen nicht überein – bitte nochmal")
+            return
+        self.cfg["pin"] = hash_pin(pin)
+        self._persist()
+        self.toast("PIN gespeichert – Bearbeiten ist jetzt geschützt")
+
+    def wipe_web_data(self):
+        def really():
+            self.web.clear_data()
+            self.toast("Logins und Seitendaten gelöscht")
+        self.overlay.ask("Alle gespeicherten Logins, Cookies und Seitendaten der Webseiten löschen?",
+                         "Löschen", really, danger=True)
+
     def set_fullscreen(self, on):
         app = QApplication.instance()
         if on:
@@ -2148,6 +2458,8 @@ class MainWindow(QMainWindow):
         super().resizeEvent(event)
         if self.overlay.isVisible():
             self.overlay.sync()
+        if self.pinpad.isVisible():
+            self.pinpad.setGeometry(self.centralWidget().rect())
 
     def keyPressEvent(self, event):
         key = _ival(event.key())
@@ -2156,7 +2468,9 @@ class MainWindow(QMainWindow):
         elif key == _ival(KEY_F11):
             self.toggle_fullscreen()
         elif key == _ival(KEY_ESCAPE):
-            if self.overlay.isVisible():
+            if self.pinpad.isVisible():
+                self.pinpad.hide()
+            elif self.overlay.isVisible():
                 self.overlay.hide()
             elif self.stack.currentWidget() is not self.home:
                 self.go_home()
@@ -2197,18 +2511,51 @@ class MainWindow(QMainWindow):
             return
         if not args:
             return
+        args = resolve_program(args)
+        if args[0] in ("chromium", "chromium-browser") and not shutil.which(args[0]):
+            self.toast("Chromium ist nicht installiert – im Terminal: sudo apt install chromium")
+            return
+        log_path = os.path.join(CACHE_DIR, "start.log")
+        try:
+            private_dir(CACHE_DIR)
+            log = open(log_path, "wb")
+        except OSError:
+            log = subprocess.DEVNULL
         try:
             proc = subprocess.Popen(
                 args, start_new_session=True, stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                stdout=log, stderr=log, env=clean_env())
         except FileNotFoundError:
             self.toast(f"Programm nicht gefunden: {args[0]}")
             return
         except OSError as exc:
             self.toast(f"Start fehlgeschlagen: {exc}")
             return
+        finally:
+            if log is not subprocess.DEVNULL:
+                log.close()
         self.children_procs.append(proc)
+        if self.isFullScreen():
+            self.set_fullscreen(False)  # damit das neue Fenster nicht hinter TouchDeck landet
         self.toast(f"{btn.get('name', '')} wird gestartet …")
+        QTimer.singleShot(6000, lambda p=proc, b=btn: self._check_started(p, b, log_path))
+
+    def _check_started(self, proc, btn, log_path):
+        """Wenn ein Programm sofort mit Fehler endet, die Meldung anzeigen."""
+        code = proc.poll()
+        if code is None or code == 0:
+            return
+        last = ""
+        try:
+            with open(log_path, encoding="utf-8", errors="replace") as f:
+                lines = [ln.strip() for ln in f if ln.strip()]
+            last = lines[-1] if lines else ""
+        except OSError:
+            pass
+        if len(last) > 100:
+            last = last[:97] + "…"
+        self.toast(f"✗ {btn.get('name', '')} ist nicht gestartet (Fehler {code})"
+                   + (f": {last}" if last else ""))
 
     def _reap(self):
         self.children_procs = [p for p in self.children_procs if p.poll() is None]
@@ -2216,6 +2563,9 @@ class MainWindow(QMainWindow):
     def run_cmd(self, btn):
         proc = QProcess(self)
         proc.setProcessChannelMode(MERGED_CHANNELS)
+        env = QProcessEnvironment.systemEnvironment()
+        env.remove("QTWEBENGINE_CHROMIUM_FLAGS")
+        proc.setProcessEnvironment(env)
         self.procs.add(proc)
         proc.finished.connect(lambda *a, p=proc, b=btn: self._cmd_done(p, b))
         proc.errorOccurred.connect(lambda err, p=proc, b=btn: self._cmd_error(p, b, err))
@@ -2305,15 +2655,47 @@ class MainWindow(QMainWindow):
         self.toast(f"Jetzt an Position {new + 1}")
 
 
+def _wipe_and_protect_web_data():
+    """Browserdaten nur für den eigenen Benutzer lesbar – und auf Wunsch ganz löschen."""
+    data = QStandardPaths.writableLocation(_enum(QStandardPaths, "StandardLocation", "AppDataLocation"))
+    cache = QStandardPaths.writableLocation(_enum(QStandardPaths, "StandardLocation", "CacheLocation"))
+    flag = os.path.join(CACHE_DIR, "wipe-web-data")
+    if os.path.exists(flag):
+        for base in (data, cache):
+            if base:
+                shutil.rmtree(os.path.join(base, "QtWebEngine"), ignore_errors=True)
+        try:
+            os.remove(flag)
+        except OSError:
+            pass
+    for base in (data, cache):
+        if base and os.path.isdir(base):
+            try:
+                os.chmod(base, 0o700)
+            except OSError:
+                pass
+
+
 def main():
+    if hasattr(os, "geteuid") and os.geteuid() == 0 and "--allow-root" not in sys.argv:
+        sys.stderr.write("TouchDeck bitte als normaler Benutzer starten, nicht als root/mit sudo.\n"
+                         "(Als root wäre der Schutz des eingebauten Browsers abgeschaltet.)\n")
+        sys.exit(1)
     windowed = "--windowed" in sys.argv
     QApplication.setAttribute(AA_SHARE_GL)
     app = QApplication(sys.argv)
     app.setApplicationName("TouchDeck")
+    _wipe_and_protect_web_data()
     app.setStyleSheet(APP_STYLE)
     setup_icon_theme()
 
     cfg = load_config()
+    if os.path.isfile(CONFIG_FILE):
+        try:
+            os.chmod(CONFIG_FILE, 0o600)
+            os.chmod(CONFIG_DIR, 0o700)
+        except OSError:
+            pass
     win = MainWindow(cfg)
     app.aboutToQuit.connect(win.shutdown)
 
