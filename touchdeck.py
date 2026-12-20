@@ -24,6 +24,7 @@ Eigene Bilder: ~/.config/touchdeck/icons/
 Testen am PC:  python3 touchdeck.py --windowed
 """
 
+import base64
 import glob
 import hashlib
 import hmac
@@ -38,8 +39,9 @@ import sys
 import time
 import uuid
 from datetime import datetime
+from urllib.parse import parse_qs, urlencode, urlparse
 
-__version__ = "1.5.0"
+__version__ = "1.6.0"
 
 # Touch-Gesten (Wischen/Zoomen) in Webseiten erlauben
 _flags = os.environ.get("QTWEBENGINE_CHROMIUM_FLAGS", "")
@@ -52,11 +54,12 @@ os.environ["QTWEBENGINE_CHROMIUM_FLAGS"] = _flags.strip()
 try:
     from PyQt6.QtCore import (Qt, QUrl, QTimer, QProcess, QProcessEnvironment, QObject, QRect,
                               QSize, QStandardPaths, pyqtSignal)
-    from PyQt6.QtGui import QColor, QIcon
+    from PyQt6.QtGui import QColor, QIcon, QPixmap
     from PyQt6.QtWidgets import (
         QApplication, QMainWindow, QWidget, QStackedWidget, QVBoxLayout,
         QHBoxLayout, QGridLayout, QPushButton, QLabel, QLineEdit, QFrame,
         QSizePolicy, QCheckBox, QButtonGroup, QScrollArea, QScroller, QToolButton,
+        QSlider, QProgressBar,
     )
     from PyQt6.QtNetwork import QNetworkAccessManager, QNetworkRequest, QNetworkReply
     QT6 = True
@@ -64,11 +67,12 @@ except ImportError:
     try:
         from PyQt5.QtCore import (Qt, QUrl, QTimer, QProcess, QProcessEnvironment, QObject, QRect,
                                   QSize, QStandardPaths, pyqtSignal)
-        from PyQt5.QtGui import QColor, QIcon
+        from PyQt5.QtGui import QColor, QIcon, QPixmap
         from PyQt5.QtWidgets import (
             QApplication, QMainWindow, QWidget, QStackedWidget, QVBoxLayout,
             QHBoxLayout, QGridLayout, QPushButton, QLabel, QLineEdit, QFrame,
             QSizePolicy, QCheckBox, QButtonGroup, QScrollArea, QScroller, QToolButton,
+            QSlider, QProgressBar,
         )
         from PyQt5.QtNetwork import QNetworkAccessManager, QNetworkRequest, QNetworkReply
         QT6 = False
@@ -121,6 +125,11 @@ FAILED_TO_START = _enum(QProcess, "ProcessError", "FailedToStart")
 NORMAL_EXIT = _enum(QProcess, "ExitStatus", "NormalExit")
 NET_NO_ERROR = _enum(QNetworkReply, "NetworkError", "NoError")
 REDIRECT_POLICY = _enum(QNetworkRequest, "RedirectPolicy", "NoLessSafeRedirectPolicy")
+HTTP_STATUS_ATTR = _enum(QNetworkRequest, "Attribute", "HttpStatusCodeAttribute")
+CONTENT_TYPE_HEADER = _enum(QNetworkRequest, "KnownHeaders", "ContentTypeHeader")
+HORIZONTAL = _enum(Qt, "Orientation", "Horizontal")
+KEEP_ASPECT_EXPAND = _enum(Qt, "AspectRatioMode", "KeepAspectRatioByExpanding")
+SMOOTH = _enum(Qt, "TransformationMode", "SmoothTransformation")
 
 
 # WebEngine (Chromium) ist groß und wird erst geladen, wenn es gebraucht wird.
@@ -155,6 +164,7 @@ CACHE_DIR = os.path.join(os.path.expanduser("~"), ".cache", "touchdeck")
 ICON_INDEX_FILE = os.path.join(CACHE_DIR, "icon-index.json")
 MEDIA_PLAYERS = "spotify,chromium,%any"
 SPOTIFY_URL = "https://open.spotify.com"
+SPOTIFY_TOKEN_FILE = os.path.join(CONFIG_DIR, "spotify.json")
 # Spotify läuft im Chromium des Pi (der kann geschützte Musik abspielen).
 # „chromium“ oder „chromium-browser“ – TouchDeck nimmt automatisch den, den es gibt.
 SPOTIFY_CMD = f"chromium --app={SPOTIFY_URL}"
@@ -164,6 +174,14 @@ OLD_SPOTIFY_CMDS = (
     f"else exec chromium --app={SPOTIFY_URL}; fi'",
 )
 SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,80}$")
+
+# Spotify-Seite (offizielle Web-API, braucht Premium)
+SPOTIFY_REDIRECT = "http://127.0.0.1:8888/callback"
+SPOTIFY_SCOPES = ("user-read-playback-state user-modify-playback-state user-read-currently-playing "
+                  "playlist-read-private playlist-read-collaborative")
+SPOTIFY_API = os.environ.get("TOUCHDECK_SPOTIFY_API", "https://api.spotify.com/v1")
+SPOTIFY_ACCOUNTS = os.environ.get("TOUCHDECK_SPOTIFY_ACCOUNTS", "https://accounts.spotify.com")
+CLIENT_ID_RE = re.compile(r"^[0-9a-f]{32}$")
 MAX_LOGO_BYTES = 3 * 1024 * 1024
 PIN_ITERATIONS = 120_000
 LOGO_BASE = os.environ.get(
@@ -195,11 +213,14 @@ KEYWORD_IMAGES = [
     ("temperatur", "builtin:thermometer"), ("vcgencmd", "builtin:thermometer"),
     ("musik", "builtin:music"), ("music", "builtin:music"), ("vlc", "builtin:television"),
 ]
-TYPE_IMAGES = {"web": "builtin:web", "app": "builtin:application", "cmd": "builtin:cog"}
+TYPE_IMAGES = {"web": "builtin:web", "app": "builtin:application", "cmd": "builtin:cog",
+               "spotify": "logo-spotify.png"}
 
-TYPES = [("web", "🌐 Webseite"), ("app", "🚀 Programm"), ("cmd", "⚡ Befehl")]
+TYPES = [("web", "🌐 Webseite"), ("app", "🚀 Programm"), ("cmd", "⚡ Befehl"),
+         ("spotify", "🎵 Spotify")]
 
 PLACEHOLDERS = {
+    "spotify": "– nicht nötig, öffnet die Spotify-Seite –",
     "web": "Adresse, z. B. http://192.168.2.147:9003",
     "app": "Programm, z. B. lxterminal",
     "cmd": "Befehl, z. B. docker restart portainer",
@@ -207,7 +228,8 @@ PLACEHOLDERS = {
 
 # Fertige Apps und Web-Dienste: (Name, Logo, Ziel, Farbe[, Typ])
 WEB_PRESETS = [
-    ("Spotify", "spotify", SPOTIFY_CMD, "#1db954", "app"),
+    ("Spotify", "spotify", "spotify", "#1db954", "spotify"),
+    ("Spotify Webplayer", "spotify", SPOTIFY_CMD, "#1db954", "app"),
     ("Portainer", "portainer", "http://IP-ADRESSE:9000", "#2563eb"),
     ("Proxmox", "proxmox", "https://IP-ADRESSE:8006", "#ea580c"),
     ("Home Assistant", "home-assistant", "http://IP-ADRESSE:8123", "#0891b2"),
@@ -274,7 +296,7 @@ def default_config():
         "spotify_added": True,
         "auto_images_done": True,
         "buttons": [
-            b("Spotify", "🎵", logo_file("spotify"), "#1db954", "app", SPOTIFY_CMD),
+            b("Spotify", "🎵", logo_file("spotify"), "#1db954", "spotify", "spotify"),
             b("Portainer", "🐳", logo_file("portainer"), "#2563eb", "web",
               "http://192.168.2.147:9003"),
             b("Proxmox", "🖥️", logo_file("proxmox"), "#ea580c", "web",
@@ -369,14 +391,17 @@ def load_config():
         # Ab Version 1.3 gibt es einen Spotify-Button
         cfg["buttons"].insert(0, {
             "id": new_id(), "name": "Spotify", "icon": "🎵", "image": logo_file("spotify"),
-            "color": "#1db954", "type": "app", "target": SPOTIFY_CMD, "confirm": False})
+            "color": "#1db954", "type": "spotify", "target": "spotify", "confirm": False})
         cfg["spotify_added"] = True
         try:
             save_config(cfg)
         except OSError:
             pass
     for btn in cfg["buttons"]:
-        if btn.get("target") in OLD_SPOTIFY_CMDS:
+        if btn.get("target") in OLD_SPOTIFY_CMDS + (SPOTIFY_CMD,) and btn.get("name") == "Spotify":
+            # Ab Version 1.6 öffnet der Spotify-Button die eingebaute Spotify-Seite
+            btn["type"], btn["target"] = "spotify", "spotify"
+        elif btn.get("target") in OLD_SPOTIFY_CMDS:
             btn["target"] = SPOTIFY_CMD
         btn.setdefault("id", new_id())
         btn.setdefault("icon", "⭐")
@@ -1401,7 +1426,7 @@ class EditorPage(QWidget):
                                      path and g.set_image(k, logo_file(s)))
         elif key == "pi":
             if self.desktop_apps is None:
-                apps = [{"name": "Spotify", "target": SPOTIFY_CMD, "image": logo_file("spotify")}]
+                apps = [{"name": "Spotify Webplayer", "target": SPOTIFY_CMD, "image": logo_file("spotify")}]
                 apps += [a for a in scan_desktop_apps() if a["name"].lower() != "spotify"]
                 names = self.logos.names
                 for a in apps:
@@ -1429,6 +1454,12 @@ class EditorPage(QWidget):
         self.tpl_panel.hide()
         self.name_edit.setText(name)
         self.set_type(typ)
+        if typ == "spotify":
+            self.set_color(color)
+            self._set_image("")
+            self.logos.fetch(slug, lambda path, s=slug: path and self._set_image(logo_file(s)))
+            self.kb.target = self.name_edit
+            return
         self.set_color(color)
         self.icon = "🌐" if typ == "web" else "🚀"
         self._set_image("")
@@ -1448,7 +1479,7 @@ class EditorPage(QWidget):
         self.set_type("app")
         self.target_edit.setText(app["target"])
         self.icon = "🚀"
-        self.set_color("#1db954" if app["name"] == "Spotify" else self.color)
+        self.set_color("#1db954" if app["name"].startswith("Spotify") else self.color)
         self._set_image(app["image"])
         self.kb.target = self.name_edit
 
@@ -1499,6 +1530,9 @@ class EditorPage(QWidget):
         self.type_btns[typ].setChecked(True)
         self.confirm_cb.setVisible(typ == "cmd")
         self.target_edit.setPlaceholderText(PLACEHOLDERS[typ])
+        self.target_edit.setEnabled(typ != "spotify")
+        if typ == "spotify":
+            self.target_edit.setText("")
 
     # -- Aktionen ----------------------------------------------------------
 
@@ -1515,6 +1549,8 @@ class EditorPage(QWidget):
     def _save(self):
         name = self.name_edit.text().strip()
         target = self.target_edit.text().strip()
+        if self.typ == "spotify":
+            target = "spotify"
         if not name or not target:
             self.window().toast("Bitte Name und Ziel ausfüllen")
             return
@@ -1620,6 +1656,8 @@ class MediaWatcher(QObject):
 
 
 class MediaBar(QFrame):
+    action = pyqtSignal(str)
+
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setObjectName("mediabar")
@@ -1633,7 +1671,7 @@ class MediaBar(QFrame):
         for text, action in (("⏮", "previous"), ("⏯", "play-pause"), ("⏭", "next")):
             btn = touch_button(text, 40, "font-size: 20px; background: #334155; padding: 0;")
             btn.setFixedWidth(56)
-            btn.clicked.connect(lambda _=False, a=action: MediaWatcher.command(a))
+            btn.clicked.connect(lambda _=False, a=action: self.action.emit(a))
             h.addWidget(btn)
             if action == "play-pause":
                 self.play_btn = btn
@@ -2161,6 +2199,789 @@ class Toast(QLabel):
         self._timer.start(ms)
 
 
+# ---------------------------------------------------------------------------
+# Spotify (offizielle Web-API, Anmeldung per PKCE – kein Passwort in TouchDeck)
+# ---------------------------------------------------------------------------
+
+def _b64url(data):
+    return base64.urlsafe_b64encode(data).decode().rstrip("=")
+
+
+class SpotifyClient(QObject):
+    state_changed = pyqtSignal(object)    # Wiedergabe-Zustand (dict) oder None
+    devices_changed = pyqtSignal(list)
+    playlists_changed = pyqtSignal(list)
+    login_changed = pyqtSignal(bool)
+    message = pyqtSignal(str)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.nam = QNetworkAccessManager(self)
+        if hasattr(self.nam, "setRedirectPolicy"):
+            self.nam.setRedirectPolicy(REDIRECT_POLICY)
+        self.client_id = ""
+        self.refresh_token = ""
+        self.access_token = ""
+        self.expires_at = 0.0
+        self._verifier = None
+        self._oauth_state = None
+        self._refreshing = False
+        self._waiting = []
+        self.last_state = None
+        self.poll = QTimer(self)
+        self.poll.timeout.connect(self.refresh_state)
+        self._load()
+
+    # -- Anmeldung -------------------------------------------------------------
+
+    @property
+    def logged_in(self):
+        return bool(self.client_id and self.refresh_token)
+
+    def _load(self):
+        try:
+            with open(SPOTIFY_TOKEN_FILE, encoding="utf-8") as f:
+                data = json.load(f)
+        except (OSError, ValueError):
+            return
+        self.client_id = str(data.get("client_id", ""))
+        self.refresh_token = str(data.get("refresh_token", ""))
+
+    def _save(self):
+        # Nur für den eigenen Benutzer lesbar – der Schlüssel erlaubt Zugriff aufs Konto
+        private_dir(CONFIG_DIR)
+        tmp = SPOTIFY_TOKEN_FILE + ".tmp"
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump({"client_id": self.client_id, "refresh_token": self.refresh_token}, f)
+        os.replace(tmp, SPOTIFY_TOKEN_FILE)
+
+    def logout(self):
+        self.refresh_token = ""
+        self.access_token = ""
+        self.last_state = None
+        try:
+            self._save()
+        except OSError:
+            pass
+        self.poll.stop()
+        self.login_changed.emit(False)
+        self.state_changed.emit(None)
+
+    def auth_url(self, client_id):
+        self.client_id = client_id
+        self._verifier = _b64url(os.urandom(64))
+        challenge = _b64url(hashlib.sha256(self._verifier.encode()).digest())
+        self._oauth_state = _b64url(os.urandom(16))
+        return SPOTIFY_ACCOUNTS + "/authorize?" + urlencode({
+            "response_type": "code",
+            "client_id": client_id,
+            "scope": SPOTIFY_SCOPES,
+            "redirect_uri": SPOTIFY_REDIRECT,
+            "code_challenge_method": "S256",
+            "code_challenge": challenge,
+            "state": self._oauth_state,
+        })
+
+    def finish_login(self, url_text):
+        params = parse_qs(urlparse(url_text).query)
+        if not self._oauth_state or params.get("state", [""])[0] != self._oauth_state:
+            self.message.emit("Spotify-Anmeldung abgebrochen (ungültige Antwort)")
+            return
+        if "error" in params:
+            self.message.emit("Spotify-Anmeldung abgelehnt")
+            return
+        code = params.get("code", [""])[0]
+        self._oauth_state = None
+        self._token_request({"grant_type": "authorization_code", "code": code,
+                             "redirect_uri": SPOTIFY_REDIRECT, "client_id": self.client_id,
+                             "code_verifier": self._verifier}, first=True)
+
+    def _token_request(self, form, first=False):
+        req = QNetworkRequest(QUrl(SPOTIFY_ACCOUNTS + "/api/token"))
+        req.setHeader(CONTENT_TYPE_HEADER, "application/x-www-form-urlencoded")
+        reply = self.nam.post(req, urlencode(form).encode())
+        reply.finished.connect(lambda r=reply: self._token_done(r, first))
+
+    def _token_done(self, reply, first):
+        data = bytes(reply.readAll())
+        reply.deleteLater()
+        self._refreshing = False
+        try:
+            js = json.loads(data.decode("utf-8") or "{}")
+        except ValueError:
+            js = {}
+        if not isinstance(js, dict) or "access_token" not in js:
+            self._waiting = []
+            err = js.get("error", "") if isinstance(js, dict) else ""
+            if first:
+                self.message.emit("Spotify-Anmeldung fehlgeschlagen – Client ID und Redirect-URI prüfen")
+            elif err == "invalid_grant":
+                self.message.emit("Spotify-Anmeldung abgelaufen – bitte neu verbinden")
+                self.logout()
+            else:
+                self.message.emit("Spotify ist gerade nicht erreichbar")
+            return
+        self.access_token = js["access_token"]
+        self.expires_at = time.time() + int(js.get("expires_in", 3600)) - 60
+        if js.get("refresh_token"):
+            self.refresh_token = js["refresh_token"]
+        try:
+            self._save()
+        except OSError:
+            pass
+        if first:
+            self.login_changed.emit(True)
+        waiting, self._waiting = self._waiting, []
+        for fn in waiting:
+            fn()
+
+    def _with_token(self, fn):
+        if not self.logged_in:
+            return
+        if self.access_token and time.time() < self.expires_at:
+            fn()
+            return
+        self._waiting.append(fn)
+        if not self._refreshing:
+            self._refreshing = True
+            self._token_request({"grant_type": "refresh_token", "refresh_token": self.refresh_token,
+                                 "client_id": self.client_id})
+
+    # -- Anfragen ----------------------------------------------------------------
+
+    def api(self, method, path, params=None, body=None, callback=None, retry=True):
+        def go():
+            url = SPOTIFY_API + path + ("?" + urlencode(params) if params else "")
+            req = QNetworkRequest(QUrl(url))
+            req.setRawHeader(b"Authorization", f"Bearer {self.access_token}".encode())
+            data = b""
+            if body is not None or method in ("PUT", "POST"):
+                req.setHeader(CONTENT_TYPE_HEADER, "application/json")
+                data = json.dumps(body).encode() if body is not None else b""
+            if method == "GET":
+                reply = self.nam.get(req)
+            else:
+                reply = self.nam.sendCustomRequest(req, method.encode(), data)
+            reply.finished.connect(
+                lambda r=reply: self._api_done(r, method, path, params, body, callback, retry))
+        self._with_token(go)
+
+    def _api_done(self, reply, method, path, params, body, callback, retry):
+        status = reply.attribute(HTTP_STATUS_ATTR)
+        status = int(status) if status is not None else 0
+        data = bytes(reply.readAll())
+        reply.deleteLater()
+        if status == 401 and retry:
+            self.access_token = ""
+            self.api(method, path, params, body, callback, retry=False)
+            return
+        js = None
+        if data:
+            try:
+                js = json.loads(data.decode("utf-8"))
+            except ValueError:
+                js = None
+        if status == 0 or status >= 400:
+            if method != "GET":
+                detail = ""
+                if isinstance(js, dict) and isinstance(js.get("error"), dict):
+                    detail = str(js["error"].get("message", ""))
+                if status == 404:
+                    self.message.emit("Kein aktives Spotify-Gerät – oben ein Gerät auswählen")
+                elif status == 429:
+                    self.message.emit("Spotify: zu viele Anfragen – kurz warten")
+                elif status == 0:
+                    self.message.emit("Spotify ist gerade nicht erreichbar")
+                else:
+                    self.message.emit(f"Spotify-Fehler {status}" + (f": {detail}" if detail else ""))
+            elif callback:
+                callback(None)
+            return
+        if callback:
+            callback(js)
+
+    # -- Wiedergabe --------------------------------------------------------------
+
+    def refresh_state(self):
+        self.api("GET", "/me/player", {"additional_types": "track,episode"}, callback=self._state_done)
+
+    def _state_done(self, js):
+        self.last_state = js if isinstance(js, dict) else None
+        self.state_changed.emit(self.last_state)
+
+    def _soon(self, _js=None):
+        QTimer.singleShot(350, self.refresh_state)
+
+    def play_pause(self):
+        st = self.last_state or {}
+        if st.get("is_playing"):
+            self.api("PUT", "/me/player/pause", callback=self._soon)
+        else:
+            self.api("PUT", "/me/player/play", callback=self._soon)
+
+    def next(self):
+        self.api("POST", "/me/player/next", callback=self._soon)
+
+    def previous(self):
+        self.api("POST", "/me/player/previous", callback=self._soon)
+
+    def set_volume(self, percent):
+        self.api("PUT", "/me/player/volume", {"volume_percent": int(percent)}, callback=self._soon)
+
+    def set_shuffle(self, on):
+        self.api("PUT", "/me/player/shuffle", {"state": "true" if on else "false"}, callback=self._soon)
+
+    def set_repeat(self, mode):
+        self.api("PUT", "/me/player/repeat", {"state": mode}, callback=self._soon)
+
+    def seek(self, ms):
+        self.api("PUT", "/me/player/seek", {"position_ms": int(ms)}, callback=self._soon)
+
+    def load_devices(self):
+        self.api("GET", "/me/player/devices",
+                 callback=lambda js: self.devices_changed.emit((js or {}).get("devices", [])))
+
+    def transfer(self, device_id):
+        self.api("PUT", "/me/player", body={"device_ids": [device_id], "play": True}, callback=self._soon)
+
+    def load_playlists(self):
+        self.api("GET", "/me/playlists", {"limit": 50},
+                 callback=lambda js: self.playlists_changed.emit((js or {}).get("items", [])))
+
+    def play_context(self, uri):
+        params = None
+        st = self.last_state or {}
+        if not st.get("device"):
+            params = None  # Spotify nimmt dann das zuletzt aktive Gerät
+        self.api("PUT", "/me/player/play", params, body={"context_uri": uri}, callback=self._soon)
+
+
+class ImageLoader(QObject):
+    """Lädt Cover-Bilder aus dem Netz und merkt sie sich."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.nam = QNetworkAccessManager(self)
+        self.cache = {}
+        self.pending = {}
+
+    def get(self, url, callback):
+        if not url or not (url.startswith("https://") or url.startswith("http://127.0.0.1:")):
+            callback(None)  # nur verschlüsselte Bildadressen
+            return
+        if url in self.cache:
+            callback(self.cache[url])
+            return
+        if url in self.pending:
+            self.pending[url].append(callback)
+            return
+        self.pending[url] = [callback]
+        reply = self.nam.get(QNetworkRequest(QUrl(url)))
+        reply.finished.connect(lambda r=reply, u=url: self._done(r, u))
+
+    def _done(self, reply, url):
+        data = bytes(reply.readAll())
+        ok = reply.error() == NET_NO_ERROR and len(data) <= MAX_LOGO_BYTES
+        reply.deleteLater()
+        pm = QPixmap()
+        if not ok or not pm.loadFromData(data):
+            pm = None
+        if pm is not None:
+            if len(self.cache) > 80:
+                self.cache.clear()
+            self.cache[url] = pm
+        for cb in self.pending.pop(url, []):
+            try:
+                cb(pm)
+            except RuntimeError:
+                pass
+
+
+def _best_image(images, size=300):
+    """Aus Spotifys Bilderliste eines passender Größe nehmen."""
+    images = [i for i in (images or []) if isinstance(i, dict) and i.get("url")]
+    if not images:
+        return ""
+    images.sort(key=lambda i: abs((i.get("width") or size) - size))
+    return images[0]["url"]
+
+
+def _fmt_ms(ms):
+    s = max(0, int(ms or 0) // 1000)
+    return f"{s // 60}:{s % 60:02d}"
+
+
+_SpotifyLoginPage = None
+
+
+def spotify_login_page_class():
+    """Anmeldeseite, die den Rücksprung zu 127.0.0.1 abfängt (kein Server nötig)."""
+    global _SpotifyLoginPage
+    if _SpotifyLoginPage is None:
+        base = local_page_class()
+
+        class SpotifyLoginPage(base):
+            redirected = pyqtSignal(str)
+
+            def acceptNavigationRequest(self, url, nav_type, is_main_frame):  # noqa: N802
+                text = url.toString()
+                if text.startswith(SPOTIFY_REDIRECT):
+                    self.redirected.emit(text)
+                    return False
+                return super().acceptNavigationRequest(url, nav_type, is_main_frame)
+
+        _SpotifyLoginPage = SpotifyLoginPage
+    return _SpotifyLoginPage
+
+
+class SpotifyPage(QWidget):
+    home_requested = pyqtSignal()
+
+    def __init__(self, client, web_area, parent=None):
+        super().__init__(parent)
+        self.client = client
+        self.web_area = web_area
+        self.images = ImageLoader(self)
+        self.login_view = None
+        self.cover_url = ""
+        self.cover_pm = None
+        self.progress_ms = 0
+        self.duration_ms = 0
+        self.playing = False
+        self.state_time = time.time()
+        self.repeat_mode = "off"
+        self._volume_busy = False
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(0)
+        self.stack = QStackedWidget()
+        root.addWidget(self.stack)
+        self._build_setup()
+        self._build_login()
+        self._build_player()
+
+        self.client.state_changed.connect(self.show_state)
+        self.client.devices_changed.connect(self._show_devices)
+        self.client.playlists_changed.connect(self._show_playlists)
+        self.client.login_changed.connect(self._login_changed)
+
+        self._tick = QTimer(self)
+        self._tick.timeout.connect(self._advance)
+        self._tick.start(500)
+
+    # -- Einrichtung -----------------------------------------------------------
+
+    def _bar(self, title, back_text="⌂ Start"):
+        bar = QWidget()
+        bar.setObjectName("spbar")
+        bar.setAttribute(WA_STYLED_BG, True)
+        bar.setStyleSheet("#spbar { background: #111827; }")
+        h = QHBoxLayout(bar)
+        h.setContentsMargins(6, 4, 6, 4)
+        h.setSpacing(6)
+        back = touch_button(back_text, 40, "font-weight: 600; background: #2563eb;")
+        h.addWidget(back)
+        lbl = plain_label(title, "font-size: 17px; font-weight: 600;")
+        h.addWidget(lbl, 1)
+        return bar, h, back, lbl
+
+    def _build_setup(self):
+        page = QWidget()
+        v = QVBoxLayout(page)
+        v.setContentsMargins(0, 0, 0, 0)
+        v.setSpacing(4)
+        bar, _h, back, _lbl = self._bar("🎵 Spotify verbinden")
+        back.clicked.connect(self.home_requested.emit)
+        v.addWidget(bar)
+        info = plain_label(
+            "Einmalig einrichten (braucht Spotify Premium):\n"
+            "1. Am PC developer.spotify.com/dashboard öffnen, mit deinem Spotify-Konto anmelden, "
+            "„Create app“ wählen.\n"
+            f"2. Name „TouchDeck“, Redirect URI genau so eintragen: {SPOTIFY_REDIRECT}\n"
+            "    Bei den APIs „Web API“ ankreuzen und speichern.\n"
+            "3. Die „Client ID“ der App unten eintragen und „Verbinden“ tippen.",
+            "font-size: 14px; color: #cbd5e1; padding: 4px 10px;")
+        info.setWordWrap(True)
+        v.addWidget(info)
+        row = QHBoxLayout()
+        row.setContentsMargins(8, 0, 8, 0)
+        self.client_edit = QLineEdit()
+        self.client_edit.setPlaceholderText("Client ID (32 Zeichen)")
+        self.client_edit.setFixedHeight(40)
+        self.client_edit.setText(self.client.client_id)
+        connect = touch_button("Verbinden", 40, "background: #1db954; color: black; font-weight: 700;")
+        connect.clicked.connect(self._start_login)
+        row.addWidget(self.client_edit, 1)
+        row.addWidget(connect)
+        v.addLayout(row)
+        self.kb = Keyboard()
+        self.kb.target = self.client_edit
+        self.kb.enter.connect(self._start_login)
+        kb_wrap = QWidget()
+        kl = QVBoxLayout(kb_wrap)
+        kl.setContentsMargins(8, 0, 8, 4)
+        kl.addWidget(self.kb)
+        v.addWidget(kb_wrap, 1)
+        self.setup_page = page
+        self.stack.addWidget(page)
+
+    def _build_login(self):
+        page = QWidget()
+        self.login_layout = QVBoxLayout(page)
+        self.login_layout.setContentsMargins(0, 0, 0, 0)
+        self.login_layout.setSpacing(0)
+        bar, _h, back, _lbl = self._bar("Bei Spotify anmelden (am besten mit E-Mail und Passwort)",
+                                        "✕ Abbrechen")
+        back.clicked.connect(self._cancel_login)
+        self.login_layout.addWidget(bar)
+        self.login_page = page
+        self.stack.addWidget(page)
+
+    def _start_login(self):
+        cid = self.client_edit.text().strip().lower()
+        if not CLIENT_ID_RE.match(cid):
+            self.window().toast("Die Client ID hat 32 Zeichen (0–9, a–f) – bitte prüfen")
+            return
+        try:
+            view_cls = webengine()[0]
+        except ImportError:
+            self.window().toast("Browser-Teil fehlt: sudo apt install python3-pyqt6.qtwebengine")
+            return
+        self._drop_login_view()
+        view = view_cls()
+        page = spotify_login_page_class()(self.web_area._ensure_profile(), view)
+        page.redirected.connect(self._redirected)
+        view.setPage(page)
+        view.setZoomFactor(self.web_area.zoom)
+        view.load(QUrl(self.client.auth_url(cid)))
+        self.login_layout.addWidget(view, 1)
+        self.login_view = view
+        self.stack.setCurrentWidget(self.login_page)
+
+    def _redirected(self, url_text):
+        self.client.finish_login(url_text)
+        QTimer.singleShot(0, self._drop_login_view)
+        self.stack.setCurrentWidget(self.player_page)
+        self.window().toast("Spotify wird verbunden …")
+
+    def _cancel_login(self):
+        self._drop_login_view()
+        self.stack.setCurrentWidget(self.setup_page)
+
+    def _drop_login_view(self):
+        if self.login_view is not None:
+            self.login_layout.removeWidget(self.login_view)
+            self.login_view.deleteLater()
+            self.login_view = None
+
+    def _login_changed(self, ok):
+        if ok:
+            self.window().toast("Spotify ist verbunden 🎉")
+            self.open()
+        else:
+            self.stack.setCurrentWidget(self.setup_page)
+
+    # -- Player ------------------------------------------------------------------
+
+    def _build_player(self):
+        page = QWidget()
+        v = QVBoxLayout(page)
+        v.setContentsMargins(0, 0, 0, 0)
+        v.setSpacing(6)
+        bar, h, back, self.top_title = self._bar("🎵 Spotify")
+        back.clicked.connect(self.home_requested.emit)
+        self.device_btn = touch_button("🔈 Gerät", 40)
+        self.device_btn.clicked.connect(self._open_devices)
+        logout = touch_button("⏏", 40)
+        logout.setFixedWidth(48)
+        logout.clicked.connect(self._ask_logout)
+        h.addWidget(self.device_btn)
+        h.addWidget(logout)
+        v.addWidget(bar)
+
+        body = QHBoxLayout()
+        body.setContentsMargins(12, 4, 12, 0)
+        body.setSpacing(16)
+        self.cover = QLabel()
+        self.cover.setAlignment(ALIGN_CENTER)
+        self.cover.setStyleSheet("background: #1e293b; border-radius: 14px; font-size: 64px;")
+        self.cover.setText("🎵")
+        body.addWidget(self.cover)
+
+        info = QVBoxLayout()
+        info.setSpacing(4)
+        self.title_lbl = plain_label("Gerade läuft nichts", "font-size: 22px; font-weight: 700; color: white;")
+        self.title_lbl.setWordWrap(True)
+        self.artist_lbl = plain_label("Wähle unten eine Playlist oder oben ein Gerät",
+                                      "font-size: 16px; color: #cbd5e1;")
+        self.artist_lbl.setWordWrap(True)
+        self.album_lbl = plain_label("", "font-size: 14px; color: #94a3b8;")
+        info.addWidget(self.title_lbl)
+        info.addWidget(self.artist_lbl)
+        info.addWidget(self.album_lbl)
+        info.addStretch(1)
+
+        prog = QHBoxLayout()
+        self.pos_lbl = plain_label("0:00", "font-size: 13px; color: #94a3b8;")
+        self.len_lbl = plain_label("0:00", "font-size: 13px; color: #94a3b8;")
+        self.bar = QProgressBar()
+        self.bar.setTextVisible(False)
+        self.bar.setFixedHeight(8)
+        self.bar.setRange(0, 1000)
+        self.bar.setStyleSheet(
+            "QProgressBar { background: #334155; border: none; border-radius: 4px; }"
+            "QProgressBar::chunk { background: #1db954; border-radius: 4px; }")
+        prog.addWidget(self.pos_lbl)
+        prog.addWidget(self.bar, 1)
+        prog.addWidget(self.len_lbl)
+        info.addLayout(prog)
+
+        ctrl = QHBoxLayout()
+        ctrl.setSpacing(8)
+        big = "font-size: 26px; padding: 0; background: #1e293b; border-radius: 28px;"
+        self.shuffle_btn = touch_button("🔀", 48, "font-size: 20px; padding: 0;")
+        self.shuffle_btn.setCheckable(True)
+        self.shuffle_btn.setFixedWidth(52)
+        self.shuffle_btn.clicked.connect(lambda on: self.client.set_shuffle(on))
+        prev_btn = touch_button("⏮", 56, big)
+        self.play_btn = touch_button("▶", 56, "font-size: 28px; padding: 0; background: #1db954;"
+                                     " color: black; border-radius: 28px;")
+        next_btn = touch_button("⏭", 56, big)
+        for b in (prev_btn, self.play_btn, next_btn):
+            b.setFixedWidth(56)
+        prev_btn.clicked.connect(self.client.previous)
+        self.play_btn.clicked.connect(self.client.play_pause)
+        next_btn.clicked.connect(self.client.next)
+        self.repeat_btn = touch_button("🔁", 48, "font-size: 20px; padding: 0;")
+        self.repeat_btn.setFixedWidth(52)
+        self.repeat_btn.clicked.connect(self._cycle_repeat)
+        ctrl.addStretch(1)
+        for b in (self.shuffle_btn, prev_btn, self.play_btn, next_btn, self.repeat_btn):
+            ctrl.addWidget(b)
+        ctrl.addStretch(1)
+        info.addLayout(ctrl)
+
+        vol = QHBoxLayout()
+        vol.addWidget(plain_label("🔉", "font-size: 18px;"))
+        self.volume = QSlider(HORIZONTAL)
+        self.volume.setRange(0, 100)
+        self.volume.setFixedHeight(32)
+        self.volume.setStyleSheet(
+            "QSlider::groove:horizontal { height: 8px; background: #334155; border-radius: 4px; }"
+            "QSlider::sub-page:horizontal { background: #1db954; border-radius: 4px; }"
+            "QSlider::handle:horizontal { background: white; width: 24px; margin: -9px 0;"
+            " border-radius: 12px; }")
+        self.volume.sliderPressed.connect(lambda: setattr(self, "_volume_busy", True))
+        self.volume.sliderReleased.connect(self._volume_released)
+        vol.addWidget(self.volume, 1)
+        vol.addWidget(plain_label("🔊", "font-size: 18px;"))
+        info.addLayout(vol)
+        body.addLayout(info, 1)
+        v.addLayout(body, 1)
+
+        self.playlist_grid = ChoiceGrid(92, 92, 60)
+        self.playlist_grid.setFixedHeight(98)
+        self.playlist_grid.chosen.connect(self._play_playlist)
+        pl_wrap = QWidget()
+        pw = QVBoxLayout(pl_wrap)
+        pw.setContentsMargins(10, 0, 10, 6)
+        pw.addWidget(self.playlist_grid)
+        v.addWidget(pl_wrap)
+        self.playlists = {}
+
+        # Geräteauswahl (liegt über der Seite)
+        self.dev_panel = QFrame(page)
+        self.dev_panel.setObjectName("devpanel")
+        self.dev_panel.setStyleSheet("#devpanel { background: #0f172a; border: 2px solid #334155;"
+                                     " border-radius: 14px; }")
+        self.dev_layout = QVBoxLayout(self.dev_panel)
+        self.dev_layout.setContentsMargins(10, 10, 10, 10)
+        self.dev_panel.hide()
+
+        self.player_page = page
+        self.stack.addWidget(page)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        side = max(120, min(int(self.height() - 48 - 110), int(self.width() * 0.4)))
+        self.cover.setFixedSize(side, side)
+        self._draw_cover()
+
+    def _draw_cover(self):
+        if self.cover_pm is None:
+            self.cover.setPixmap(QPixmap())
+            self.cover.setText("🎵")
+            return
+        side = self.cover.width()
+        self.cover.setPixmap(self.cover_pm.scaled(side, side, KEEP_ASPECT_EXPAND, SMOOTH))
+
+    def open(self):
+        if not self.client.logged_in:
+            self.client_edit.setText(self.client.client_id)
+            self.stack.setCurrentWidget(self.setup_page)
+            return
+        self.stack.setCurrentWidget(self.player_page)
+        self.client.refresh_state()
+        self.client.load_playlists()
+
+    def show_state(self, st):
+        if not st or not st.get("item"):
+            self.title_lbl.setText("Gerade läuft nichts")
+            self.artist_lbl.setText("Wähle unten eine Playlist oder oben ein Gerät")
+            self.album_lbl.setText("")
+            self.playing = False
+            self.duration_ms = self.progress_ms = 0
+            self.play_btn.setText("▶")
+            self._set_cover("")
+            dev = (st or {}).get("device") or {}
+            self.device_btn.setText(f"🔈 {dev.get('name', 'Gerät')}"[:28])
+            self._update_progress()
+            return
+        item = st["item"]
+        self.title_lbl.setText(item.get("name", ""))
+        artists = item.get("artists") or []
+        show = item.get("show") or {}
+        self.artist_lbl.setText(", ".join(a.get("name", "") for a in artists) or show.get("name", ""))
+        album = item.get("album") or {}
+        self.album_lbl.setText(album.get("name", ""))
+        self._set_cover(_best_image(album.get("images") or item.get("images"), 300))
+        self.playing = bool(st.get("is_playing"))
+        self.play_btn.setText("⏸" if self.playing else "▶")
+        self.progress_ms = int(st.get("progress_ms") or 0)
+        self.duration_ms = int(item.get("duration_ms") or 0)
+        self.state_time = time.time()
+        self.shuffle_btn.setChecked(bool(st.get("shuffle_state")))
+        self.repeat_mode = st.get("repeat_state") or "off"
+        self.repeat_btn.setText({"off": "🔁", "context": "🔁", "track": "🔂"}.get(self.repeat_mode, "🔁"))
+        self.repeat_btn.setChecked(self.repeat_mode != "off")
+        self.repeat_btn.setCheckable(True)
+        self.repeat_btn.setChecked(self.repeat_mode != "off")
+        dev = st.get("device") or {}
+        self.device_btn.setText(f"🔊 {dev.get('name', 'Gerät')}"[:28])
+        if not self._volume_busy and dev.get("volume_percent") is not None:
+            self.volume.setValue(int(dev["volume_percent"]))
+        self._update_progress()
+
+    def _set_cover(self, url):
+        if url == self.cover_url:
+            return
+        self.cover_url = url
+        if not url:
+            self.cover_pm = None
+            self._draw_cover()
+            return
+        self.images.get(url, lambda pm, u=url: self._cover_loaded(u, pm))
+
+    def _cover_loaded(self, url, pm):
+        if url == self.cover_url:
+            self.cover_pm = pm
+            self._draw_cover()
+
+    def _advance(self):
+        if self.playing and self.isVisible():
+            self._update_progress()
+
+    def _update_progress(self):
+        pos = self.progress_ms
+        if self.playing:
+            pos += int((time.time() - self.state_time) * 1000)
+        pos = min(pos, self.duration_ms) if self.duration_ms else 0
+        self.pos_lbl.setText(_fmt_ms(pos))
+        self.len_lbl.setText(_fmt_ms(self.duration_ms))
+        self.bar.setValue(int(1000 * pos / self.duration_ms) if self.duration_ms else 0)
+
+    def _cycle_repeat(self):
+        nxt = {"off": "context", "context": "track", "track": "off"}.get(self.repeat_mode, "off")
+        self.repeat_mode = nxt
+        self.client.set_repeat(nxt)
+
+    def _volume_released(self):
+        self._volume_busy = False
+        self.client.set_volume(self.volume.value())
+
+    def _show_playlists(self, items):
+        self.playlists = {}
+        grid_items = []
+        for pl in items or []:
+            if not isinstance(pl, dict) or not pl.get("uri"):
+                continue
+            key = pl["uri"]
+            self.playlists[key] = pl
+            grid_items.append({"key": key, "label": pl.get("name", "")})
+        if not grid_items:
+            self.playlist_grid.set_message("Keine Playlists gefunden.")
+            return
+        self.playlist_grid.set_items(grid_items)
+        for key, pl in self.playlists.items():
+            url = _best_image(pl.get("images"), 120)
+            if url:
+                self.images.get(url, lambda pm, k=key: self._playlist_cover(k, pm))
+
+    def _playlist_cover(self, key, pm):
+        btn = self.playlist_grid.buttons.get(key)
+        if btn is not None and pm is not None:
+            size = self.playlist_grid.icon_size
+            btn.setIcon(QIcon(pm.scaled(size, size, KEEP_ASPECT_EXPAND, SMOOTH)))
+
+    def _play_playlist(self, uri):
+        self.client.play_context(uri)
+        self.window().toast(f"▶ {self.playlists.get(uri, {}).get('name', 'Playlist')}")
+
+    def _open_devices(self):
+        self.client.load_devices()
+        while self.dev_layout.count():
+            item = self.dev_layout.takeAt(0)
+            if item.widget():
+                item.widget().deleteLater()
+        self.dev_layout.addWidget(plain_label("Wird geladen …", "color: #94a3b8;"))
+        w = min(420, self.width() - 40)
+        self.dev_panel.setGeometry(self.width() - w - 10, 52, w, 60)
+        self.dev_panel.show()
+        self.dev_panel.raise_()
+
+    def _show_devices(self, devices):
+        while self.dev_layout.count():
+            item = self.dev_layout.takeAt(0)
+            if item.widget():
+                item.widget().deleteLater()
+        title = plain_label("Wiedergeben auf …", "font-size: 17px; font-weight: 600;")
+        close = touch_button("✕", 36)
+        close.setFixedWidth(48)
+        close.clicked.connect(self.dev_panel.hide)
+        head_w = QWidget()
+        hl = QHBoxLayout(head_w)
+        hl.setContentsMargins(0, 0, 0, 0)
+        hl.addWidget(title, 1)
+        hl.addWidget(close)
+        self.dev_layout.addWidget(head_w)
+        icons = {"computer": "💻", "smartphone": "📱", "speaker": "🔊", "tv": "📺", "tablet": "📱"}
+        if not devices:
+            hint = plain_label("Kein Gerät gefunden. Öffne Spotify auf dem Handy oder starte "
+                               "Raspotify (sudo systemctl start raspotify).", "color: #94a3b8;")
+            hint.setWordWrap(True)
+            self.dev_layout.addWidget(hint)
+        for dev in devices:
+            if not isinstance(dev, dict) or not dev.get("id"):
+                continue
+            icon = icons.get(str(dev.get("type", "")).lower(), "🔈")
+            mark = "  ✓" if dev.get("is_active") else ""
+            btn = touch_button(f"{icon}  {dev.get('name', '?')}{mark}", 46,
+                               "text-align: left; padding-left: 14px;"
+                               + (" background: #166534;" if dev.get("is_active") else ""))
+            btn.clicked.connect(lambda _=False, d=dev["id"]: (self.client.transfer(d),
+                                                               self.dev_panel.hide()))
+            self.dev_layout.addWidget(btn)
+        w = min(420, self.width() - 40)
+        h = min(self.height() - 70, 70 + 52 * max(1, len(devices)))
+        self.dev_panel.setGeometry(self.width() - w - 10, 52, w, h)
+
+    def _ask_logout(self):
+        self.window().overlay.ask("Spotify in TouchDeck abmelden?", "Abmelden",
+                                  self.client.logout, danger=True)
+
+
 class PinPad(QWidget):
     """Zahlenfeld für die PIN, liegt über dem ganzen Fenster."""
 
@@ -2281,8 +3102,14 @@ class MainWindow(QMainWindow):
         self.home = HomePage(cfg)
         self.web = WebArea(cfg.get("web_zoom", 0.8))
         self.editor = EditorPage(self.logos)
-        for page in (self.home, self.web, self.editor):
+        self.spotify = SpotifyClient(self)
+        self.spotify_page = SpotifyPage(self.spotify, self.web)
+        for page in (self.home, self.web, self.editor, self.spotify_page):
             self.stack.addWidget(page)
+        self.spotify_page.home_requested.connect(self.go_home)
+        self.spotify.message.connect(self.toast)
+        self.spotify.state_changed.connect(lambda _st: self._update_media_bar())
+        self.stack.currentChanged.connect(self._page_changed)
 
         self.unlocked_until = 0.0
         self.pin_fails = 0
@@ -2318,8 +3145,14 @@ class MainWindow(QMainWindow):
             QTimer.singleShot(200, self.logos.ensure_index)
 
         # Musik-Leiste
+        self.mpris_state = ("", "", "")
         self.media = MediaWatcher(self)
         self.media.changed.connect(self._media_changed)
+        self.home.media.action.connect(self._media_action)
+        if self.spotify.logged_in:
+            QTimer.singleShot(1000, self.spotify.refresh_state)
+            self._page_changed(0)
+        self.spotify.login_changed.connect(lambda _ok: self._page_changed(0))
         if cfg.get("media_bar", True):
             QTimer.singleShot(300, self.media.start)
 
@@ -2352,10 +3185,49 @@ class MainWindow(QMainWindow):
             self.home.schedule_rebuild()
 
     def _media_changed(self, status, artist, title):
+        self.mpris_state = (status, artist, title)
+        self._update_media_bar()
+
+    def _media_source(self):
+        """Spotify (über die Web-API) hat Vorrang, wenn dort gerade etwas läuft."""
+        st = self.spotify.last_state or {}
+        mp = getattr(self, "mpris_state", ("", "", ""))
+        if st.get("item") and (st.get("is_playing") or mp[0] != "Playing"):
+            return "spotify"
+        if mp[1] or mp[2]:
+            return "mpris"
+        return None
+
+    def _update_media_bar(self):
         was_visible = self.home.media.isVisible()
-        self.home.media.update_media(status, artist, title)
+        source = self._media_source()
+        if source == "spotify":
+            st = self.spotify.last_state
+            item = st["item"]
+            artist = ", ".join(a.get("name", "") for a in item.get("artists") or [])
+            self.home.media.update_media("Playing" if st.get("is_playing") else "Paused",
+                                         artist, item.get("name", ""))
+        elif source == "mpris":
+            self.home.media.update_media(*self.mpris_state)
+        else:
+            self.home.media.update_media("", "", "")
         if self.home.media.isVisible() != was_visible:
             self.home.schedule_rebuild()
+
+    def _media_action(self, action):
+        if self._media_source() == "spotify":
+            {"previous": self.spotify.previous, "next": self.spotify.next,
+             "play-pause": self.spotify.play_pause}[action]()
+        else:
+            MediaWatcher.command(action)
+
+    def _page_changed(self, _index):
+        """Spotify oft abfragen, wenn die Seite offen ist – sonst selten (spart Anfragen)."""
+        if not self.spotify.logged_in:
+            self.spotify.poll.stop()
+            return
+        page = self.stack.currentWidget()
+        self.spotify.poll.start(1500 if page is self.spotify_page else 8000)
 
     # -- Allgemein ---------------------------------------------------------
 
@@ -2494,6 +3366,9 @@ class MainWindow(QMainWindow):
             self.web.open(btn)
             if self.web.current:
                 self.stack.setCurrentWidget(self.web)
+        elif typ == "spotify":
+            self.spotify_page.open()
+            self.stack.setCurrentWidget(self.spotify_page)
         elif typ == "app":
             self.launch_app(btn)
         elif typ == "cmd":

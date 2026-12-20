@@ -9,7 +9,8 @@ Große Kacheln mit echten Logos öffnen Weboberflächen direkt in der App, start
 
 - **🌐 Webseiten in der App:** Portainer, Proxmox, Home Assistant, NAS und so weiter öffnen sich im Vollbild in TouchDeck. Oben gibt es Start, Zurück, Vor und Neu laden. Logins bleiben gespeichert, bis zu 4 Seiten bleiben im Hintergrund offen.
 - **🚀 Programme:** startet Programme auf dem Pi, zum Beispiel Terminal, Dateimanager oder VLC.
-- **🎵 Spotify & Musik-Leiste:** Der Spotify-Button öffnet den Spotify-Webplayer als eigenes Fenster im Chromium des Pi. Solange Musik läuft (Spotify, YouTube, VLC …), zeigt TouchDeck unten Interpret und Titel mit ⏮ ⏯ ⏭ an.
+- **🎵 Spotify-Seite:** Albumcover, Titel, Fortschritt, ⏮ ⏯ ⏭, Zufall, Wiederholen, Lautstärke, deine Playlists mit Bildern und die Wahl des Wiedergabegeräts (z. B. Raspotify, Handy, PC). Läuft über die offizielle Spotify-Schnittstelle und braucht Premium (siehe unten).
+- **🎶 Musik-Leiste:** Solange Musik läuft (Spotify, YouTube, VLC …), zeigt die Startseite unten Interpret und Titel mit ⏮ ⏯ ⏭ an.
 - **⚡ Befehle:** führt Befehle aus, zum Beispiel `docker restart portainer`, und zeigt das Ergebnis kurz an. Auf Wunsch kommt vorher eine Sicherheitsabfrage.
 - **📋 Vorlagen:**
   - **Web-Apps:** über 30 Homelab-Dienste mit Logo und Standard-Port. Du tippst nur noch die IP-Adresse ein.
@@ -22,6 +23,8 @@ Große Kacheln mit echten Logos öffnen Weboberflächen direkt in der App, start
 | Vorlagen | Logo-Suche |
 |---|---|
 | ![Vorlagen](docs/vorlagen.png) | ![Logo-Suche](docs/logo-suche.png) |
+
+![Spotify-Seite](docs/spotify.png)
 
 | Button bearbeiten | Sicherheitsabfrage |
 |---|---|
@@ -53,6 +56,17 @@ cd touchdeck
 git pull
 bash install.sh
 ```
+
+## Spotify einrichten (einmalig, braucht Premium)
+
+1. Am PC [developer.spotify.com/dashboard](https://developer.spotify.com/dashboard) öffnen und mit deinem Spotify-Konto anmelden.
+2. **Create app** wählen. Als Name „TouchDeck“ eintragen, bei **Redirect URI** genau `http://127.0.0.1:8888/callback` eintragen und bei den APIs **Web API** ankreuzen. Dann speichern.
+3. Die **Client ID** der App kopieren.
+4. In TouchDeck den Spotify-Button antippen, die Client ID eintragen und auf **Verbinden** tippen. Danach bei Spotify anmelden, am besten mit E-Mail und Passwort.
+
+TouchDeck sieht dein Spotify-Passwort nicht. Die Anmeldung läuft direkt bei Spotify (OAuth mit PKCE). Gespeichert wird nur ein Zugangsschlüssel, den nur dein Benutzer lesen kann (`~/.config/touchdeck/spotify.json`). Mit **⏏** auf der Spotify-Seite meldest du dich wieder ab.
+
+**Tipp:** Mit [Raspotify](https://github.com/dtcooper/raspotify) wird der Pi selbst zum Spotify-Lautsprecher. Du wählst ihn dann auf der Spotify-Seite oben bei 🔊 als Gerät aus.
 
 ## Bedienung
 
