@@ -33,10 +33,17 @@ Voraussetzung: Raspberry Pi OS mit Desktop (Bookworm oder neuer), getestet für 
 git clone https://github.com/kryptostar10-source/touchdeck.git
 cd touchdeck
 bash install.sh
-sudo reboot
 ```
 
-Das Skript installiert PyQt mit WebEngine und die Emoji-Schrift. Es richtet den Autostart und einen Menüeintrag ein und fügt deinen Benutzer zur Gruppe `docker` hinzu, damit die Docker-Buttons ohne `sudo` funktionieren.
+Danach findest du TouchDeck als normale App **im Menü unter Zubehör** und **auf dem Desktop**. Es startet als Fenster. Mit **⛶** oben rechts oder mit F11 wechselst du ins Vollbild.
+
+Das Skript installiert PyQt mit WebEngine und die Emoji-Schrift. Es fügt deinen Benutzer zur Gruppe `docker` hinzu, damit die Docker-Buttons ohne `sudo` funktionieren.
+
+**TouchDeck beim Hochfahren automatisch starten** (zum Beispiel für einen reinen Touch-Bildschirm):
+```bash
+bash install.sh --autostart
+```
+Ein normales `bash install.sh` schaltet den Autostart wieder aus.
 
 **Update auf eine neue Version:**
 ```bash
@@ -57,7 +64,8 @@ bash install.sh
 | Reihenfolge ändern | im Editor ◀ ▶ |
 | Zurück aus einer Webseite | „⌂ Start“ (Seite bleibt offen) oder „✕“ (Seite schließen) |
 | Zurück aus einem Programm | das Programm schließen |
-| App beenden | „✎ Bearbeiten“ → „✕ Beenden“ (am PC auch Strg+Q) |
+| Vollbild an/aus | „⛶“ oben rechts, F11 oder Esc |
+| App beenden | Fenster schließen, oder „✎ Bearbeiten“ → „✕ Beenden“ (auch Strg+Q) |
 
 ## Einstellungen
 
@@ -65,8 +73,8 @@ Die Datei `~/.config/touchdeck/config.json` kannst du auch von Hand bearbeiten:
 
 | Einstellung | Bedeutung |
 |---|---|
-| `fullscreen` | Vollbild (`true`/`false`) |
-| `hide_cursor` | Mauszeiger ausblenden (`true`/`false`) |
+| `start_fullscreen` | gleich im Vollbild starten (`true`/`false`) |
+| `hide_cursor` | Mauszeiger im Vollbild ausblenden (`true`/`false`) |
 | `web_zoom` | Zoom für Webseiten, z. B. `0.8` |
 | `columns`, `rows` | Raster festlegen, `0` = automatisch |
 

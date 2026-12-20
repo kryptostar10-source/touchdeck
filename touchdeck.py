@@ -17,6 +17,8 @@ Bedienung:
   • „✎ Bearbeiten“ oben rechts → Bearbeiten-Modus (Buttons hinzufügen, ändern,
                                  verschieben, löschen, App beenden)
 
+Fenster/Vollbild: Knopf „⛶“ oben rechts (oder F11)
+
 Konfiguration: ~/.config/touchdeck/config.json
 Eigene Bilder: ~/.config/touchdeck/icons/
 Testen am PC:  python3 touchdeck.py --windowed
@@ -34,7 +36,7 @@ import time
 import uuid
 from datetime import datetime
 
-__version__ = "1.1.0"
+__version__ = "1.2.0"
 
 # Touch-Gesten (Wischen/Zoomen) in Webseiten erlauben
 _flags = os.environ.get("QTWEBENGINE_CHROMIUM_FLAGS", "")
@@ -100,6 +102,7 @@ WA_STYLED_BG = _enum(Qt, "WidgetAttribute", "WA_StyledBackground")
 BLANK_CURSOR = _enum(Qt, "CursorShape", "BlankCursor")
 KEY_ESCAPE = _enum(Qt, "Key", "Key_Escape")
 KEY_Q = _enum(Qt, "Key", "Key_Q")
+KEY_F11 = _enum(Qt, "Key", "Key_F11")
 CTRL_MOD = _enum(Qt, "KeyboardModifier", "ControlModifier")
 AA_SHARE_GL = _enum(Qt, "ApplicationAttribute", "AA_ShareOpenGLContexts")
 PLAIN_TEXT = _enum(Qt, "TextFormat", "PlainText")
@@ -207,8 +210,8 @@ def default_config():
                 "type": typ, "target": target, "confirm": confirm}
 
     return {
-        "fullscreen": True,
-        "hide_cursor": True,
+        "start_fullscreen": False,  # True = beim Start gleich im Vollbild
+        "hide_cursor": True,        # Mauszeiger im Vollbild ausblenden
         "web_zoom": 0.8,
         "columns": 0,  # 0 = automatisch
         "rows": 0,     # 0 = automatisch
@@ -254,6 +257,7 @@ def load_config():
         save_config(defaults)
         return defaults
 
+    cfg.pop("fullscreen", None)  # alte Einstellung (Version 1.0/1.1)
     for key, value in defaults.items():
         if key != "buttons":
             cfg.setdefault(key, value)
@@ -1311,6 +1315,7 @@ class HomePage(QWidget):
     tile_held = pyqtSignal(dict)
     add_requested = pyqtSignal()
     exit_requested = pyqtSignal()
+    fullscreen_requested = pyqtSignal()
 
     def __init__(self, cfg, parent=None):
         super().__init__(parent)
@@ -1336,6 +1341,9 @@ class HomePage(QWidget):
         self.edit_btn.setCheckable(True)
         self.edit_btn.toggled.connect(self.set_edit_mode)
         top.addWidget(self.edit_btn)
+        self.full_btn = touch_button("⛶", 38, "font-size: 22px; padding: 0 10px;")
+        self.full_btn.clicked.connect(self.fullscreen_requested.emit)
+        top.addWidget(self.full_btn)
         root.addLayout(top)
 
         self.pages = QStackedWidget()
@@ -1691,6 +1699,9 @@ class MainWindow(QMainWindow):
         self.procs = set()
         self.children_procs = []
         self.setWindowTitle("TouchDeck")
+        icon_file = os.path.join(os.path.dirname(os.path.abspath(__file__)), "touchdeck.png")
+        if os.path.isfile(icon_file):
+            self.setWindowIcon(QIcon(icon_file))
         self.logos = LogoService(self)
 
         central = QWidget()
@@ -1709,6 +1720,7 @@ class MainWindow(QMainWindow):
         self.home.tile_tapped.connect(self.on_tile)
         self.home.tile_held.connect(self.open_editor)
         self.home.add_requested.connect(lambda: self.open_editor(None))
+        self.home.fullscreen_requested.connect(self.toggle_fullscreen)
         self.home.exit_requested.connect(
             lambda: self.overlay.ask("TouchDeck beenden?", "Beenden",
                                      QApplication.instance().quit, danger=True))
@@ -1733,6 +1745,21 @@ class MainWindow(QMainWindow):
     def toast(self, text):
         self.toast_lbl.show_text(text)
 
+    def set_fullscreen(self, on):
+        app = QApplication.instance()
+        if on:
+            self.showFullScreen()
+            if self.cfg.get("hide_cursor") and app.overrideCursor() is None:
+                app.setOverrideCursor(BLANK_CURSOR)
+        else:
+            while app.overrideCursor() is not None:
+                app.restoreOverrideCursor()
+            self.showNormal()
+            self.showMaximized()
+
+    def toggle_fullscreen(self):
+        self.set_fullscreen(not self.isFullScreen())
+
     def go_home(self):
         self.stack.setCurrentWidget(self.home)
 
@@ -1754,11 +1781,15 @@ class MainWindow(QMainWindow):
         key = _ival(event.key())
         if key == _ival(KEY_Q) and (event.modifiers() & CTRL_MOD):
             QApplication.instance().quit()
+        elif key == _ival(KEY_F11):
+            self.toggle_fullscreen()
         elif key == _ival(KEY_ESCAPE):
             if self.overlay.isVisible():
                 self.overlay.hide()
             elif self.stack.currentWidget() is not self.home:
                 self.go_home()
+            elif self.isFullScreen():
+                self.set_fullscreen(False)
         else:
             super().keyPressEvent(event)
 
@@ -1912,13 +1943,14 @@ def main():
     win = MainWindow(cfg)
     app.aboutToQuit.connect(win.shutdown)
 
-    if cfg.get("hide_cursor") and not windowed:
-        app.setOverrideCursor(BLANK_CURSOR)
-    if cfg.get("fullscreen", True) and not windowed:
-        win.showFullScreen()
-    else:
+    if windowed:
         win.resize(800, 480)
         win.show()
+    elif cfg.get("start_fullscreen") or "--fullscreen" in sys.argv:
+        win.set_fullscreen(True)
+    else:
+        win.resize(800, 480)
+        win.showMaximized()
 
     rc = app.exec()
     del win

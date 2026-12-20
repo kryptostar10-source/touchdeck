@@ -1,46 +1,60 @@
 #!/bin/bash
-# TouchDeck installieren (Raspberry Pi OS, Bookworm oder neuer)
+# TouchDeck installieren (Raspberry Pi OS mit Desktop, Bookworm oder neuer)
+#   bash install.sh             → als App im Menü und auf dem Desktop
+#   bash install.sh --autostart → zusätzlich beim Hochfahren automatisch starten
 set -e
 
-SRC_DIR="$(cd "$(dirname "$0")" && pwd)"
-APP_DIR="$HOME/touchdeck"
+APP_DIR="$(cd "$(dirname "$0")" && pwd)"   # die App läuft direkt aus diesem Ordner
 
 echo "==> Pakete installieren …"
 sudo apt update
 if apt-cache show python3-pyqt6.qtwebengine >/dev/null 2>&1; then
     sudo apt install -y python3-pyqt6 python3-pyqt6.qtwebengine fonts-noto-color-emoji
-    sudo apt install -y qt6-svg-plugins || true   # für SVG-Symbole, optional
+    sudo apt install -y qt6-svg-plugins || true            # für SVG-Symbole, optional
     sudo apt install -y libxcb-cursor0 qt6-wayland || true  # Anzeige unter X11/Wayland
 else
     sudo apt install -y python3-pyqt5 python3-pyqt5.qtwebengine fonts-noto-color-emoji
-    sudo apt install -y libqt5svg5 || true        # für SVG-Symbole, optional
+    sudo apt install -y libqt5svg5 qtwayland5 || true
 fi
 
-echo "==> App nach $APP_DIR kopieren …"
-mkdir -p "$APP_DIR"
-cp "$SRC_DIR/touchdeck.py" "$APP_DIR/touchdeck.py"
 chmod +x "$APP_DIR/touchdeck.py"
 
-echo "==> Autostart und Menüeintrag anlegen …"
-mkdir -p "$HOME/.config/autostart" "$HOME/.local/share/applications"
 DESKTOP="[Desktop Entry]
 Type=Application
 Name=TouchDeck
 Comment=Touch-Starter für Webseiten, Programme und Befehle
 Exec=/usr/bin/python3 $APP_DIR/touchdeck.py
-Icon=input-tablet
+Icon=$APP_DIR/touchdeck.png
 Terminal=false
-Categories=Utility;"
-echo "$DESKTOP" > "$HOME/.config/autostart/touchdeck.desktop"
+Categories=Utility;
+StartupWMClass=touchdeck"
+
+echo "==> Menüeintrag anlegen (Menü → Zubehör → TouchDeck) …"
+mkdir -p "$HOME/.local/share/applications"
 echo "$DESKTOP" > "$HOME/.local/share/applications/touchdeck.desktop"
+
+echo "==> Verknüpfung auf dem Desktop anlegen …"
+DESK_DIR="$(xdg-user-dir DESKTOP 2>/dev/null || echo "$HOME/Desktop")"
+if [ -d "$DESK_DIR" ]; then
+    echo "$DESKTOP" > "$DESK_DIR/touchdeck.desktop"
+    chmod +x "$DESK_DIR/touchdeck.desktop"
+    gio set "$DESK_DIR/touchdeck.desktop" metadata::trusted true 2>/dev/null || true
+fi
+
+if [ "$1" = "--autostart" ]; then
+    echo "==> Autostart einschalten …"
+    mkdir -p "$HOME/.config/autostart"
+    echo "$DESKTOP" > "$HOME/.config/autostart/touchdeck.desktop"
+else
+    rm -f "$HOME/.config/autostart/touchdeck.desktop"   # alten Autostart entfernen
+fi
 
 # Damit die Docker-Buttons ohne sudo funktionieren
 if command -v docker >/dev/null 2>&1 && ! id -nG "$USER" | grep -qw docker; then
-    echo "==> Benutzer $USER zur Gruppe docker hinzufügen …"
+    echo "==> Benutzer $USER zur Gruppe docker hinzufügen (wirkt nach dem nächsten Neustart) …"
     sudo usermod -aG docker "$USER"
 fi
 
 echo
-echo "Fertig! TouchDeck startet ab jetzt automatisch nach dem Hochfahren."
-echo "Jetzt einmal neu starten:  sudo reboot"
-echo "Oder direkt testen:        python3 $APP_DIR/touchdeck.py"
+echo "Fertig! TouchDeck findest du im Menü unter Zubehör und auf dem Desktop."
+echo "Direkt starten: python3 $APP_DIR/touchdeck.py"
