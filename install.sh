@@ -10,6 +10,7 @@ sudo apt update
 if apt-cache show python3-pyqt6.qtwebengine >/dev/null 2>&1; then
     sudo apt install -y python3-pyqt6 python3-pyqt6.qtwebengine fonts-noto-color-emoji
     sudo apt install -y qt6-svg-plugins || true   # für SVG-Symbole, optional
+    sudo apt install -y libxcb-cursor0 qt6-wayland || true  # Anzeige unter X11/Wayland
 else
     sudo apt install -y python3-pyqt5 python3-pyqt5.qtwebengine fonts-noto-color-emoji
     sudo apt install -y libqt5svg5 || true        # für SVG-Symbole, optional
