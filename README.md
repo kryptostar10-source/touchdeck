@@ -83,8 +83,8 @@ bash install.sh
    ```
    Die Frage nach `adb` kannst du mit Nein beantworten, die nach dem Start beim Anmelden mit Ja.
 2. Am Pi im Browser `http://127.0.0.1:8765` öffnen (PhoneBox-Einstellungen).
-3. **Settings › General › Wi-Fi & Tailscale**: Wi-Fi einschalten, **Browser panel** einschalten, **Save** (und ggf. **Restart to apply**).
-4. **Add a browser** klicken. Es erscheint ein Code wie `ABCD-EFGH`.
+3. Oben ins Suchfeld (**Filter settings** / **Einstellungen filtern**) `Browser` tippen. Es erscheint die Karte **WLAN & Tailscale** (englisch: *Wi-Fi & Tailscale*, links in der Gruppe **System**). Dort den Schalter **Verbindung ohne USB-Kabel erlauben** und weiter unten **Browser-Panel** einschalten, **Speichern** klicken und oben **Neustart zum Anwenden**.
+4. In derselben Karte **Browser hinzufügen** klicken. Es erscheint ein Code wie `ABCD-EFGH`.
 5. In TouchDeck den **PhoneBox**-Button antippen, mit **⌨** die Tastatur öffnen, Code und Gerätename eintippen, **Pair**.
 
 Danach zeigt der Button immer direkt dein PhoneBox. Das Layout, die Widgets und die Seiten stellst du in den PhoneBox-Einstellungen (Schritt 2) ein. Das geht auch bequem vom PC aus, z. B. über Tailscale.
