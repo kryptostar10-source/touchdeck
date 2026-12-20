@@ -41,7 +41,7 @@ import uuid
 from datetime import datetime
 from urllib.parse import parse_qs, urlencode, urlparse
 
-__version__ = "3.0.0"
+__version__ = "3.0.1"
 
 # Touch-Gesten (Wischen/Zoomen) in Webseiten erlauben
 _flags = os.environ.get("QTWEBENGINE_CHROMIUM_FLAGS", "")
@@ -2268,7 +2268,9 @@ class MediaCard(QFrame):
         self.volume.setStyleSheet(
             "QSlider::groove:horizontal { height: 4px; background: rgba(255,255,255,50); border-radius: 2px; }"
             "QSlider::sub-page:horizontal { background: white; border-radius: 2px; }"
-            "QSlider::handle:horizontal { background: white; width: 20px; margin: -8px 0; border-radius: 10px; }")
+            "QSlider::handle:horizontal { background: white; width: 20px; margin: -8px 0; border-radius: 10px; }"
+            "QSlider::sub-page:horizontal:disabled { background: rgba(255,255,255,70); }"
+            "QSlider::handle:horizontal:disabled { background: rgba(255,255,255,90); }")
         self.volume.sliderPressed.connect(lambda: setattr(self, "_volume_busy", True))
         self.volume.sliderReleased.connect(self._volume_released)
         self.volume.valueChanged.connect(lambda val: self.vol_lbl.setText(str(val)))
@@ -2312,6 +2314,13 @@ class MediaCard(QFrame):
             self.volume.setValue(int(percent))
             self.volume.blockSignals(False)
             self.vol_lbl.setText(str(int(percent)))
+
+    def set_volume_allowed(self, allowed):
+        """Aus, wenn sich das Gerät nicht regeln lässt (z. B. Spotify auf dem Handy)."""
+        if allowed != self.volume.isEnabled():
+            self.volume.setEnabled(allowed)
+            if not allowed:
+                self.vol_lbl.setText("–")
 
     def set_media(self, info):
         """info: dict mit title, artist, album, cover, playing, duration, progress, stamp, source."""
@@ -3720,7 +3729,10 @@ class SpotifyClient(QObject):
                 detail = ""
                 if isinstance(js, dict) and isinstance(js.get("error"), dict):
                     detail = str(js["error"].get("message", ""))
-                if status == 404:
+                reason = js["error"].get("reason", "") if isinstance(js, dict) and isinstance(js.get("error"), dict) else ""
+                if reason == "VOLUME_CONTROL_DISALLOW":
+                    self.message.emit("Spotify erlaubt bei diesem Gerät (z. B. Handy) keine Lautstärke von außen")
+                elif status == 404:
                     self.message.emit("Kein aktives Spotify-Gerät – auf der Spotify-Seite ein Gerät wählen")
                 elif status == 429:
                     self.message.emit("Spotify: zu viele Anfragen – kurz warten")
@@ -4118,7 +4130,9 @@ class SpotifyPage(QWidget):
             "QSlider::groove:horizontal { height: 8px; background: #334155; border-radius: 4px; }"
             "QSlider::sub-page:horizontal { background: #1db954; border-radius: 4px; }"
             "QSlider::handle:horizontal { background: white; width: 24px; margin: -9px 0;"
-            " border-radius: 12px; }")
+            " border-radius: 12px; }"
+            "QSlider::sub-page:horizontal:disabled { background: #475569; }"
+            "QSlider::handle:horizontal:disabled { background: #64748b; }")
         self.volume.sliderPressed.connect(lambda: setattr(self, "_volume_busy", True))
         self.volume.sliderReleased.connect(self._volume_released)
         vol.addWidget(self.volume, 1)
@@ -4219,6 +4233,8 @@ class SpotifyPage(QWidget):
         self.repeat_btn.setChecked(self.repeat_mode != "off")
         dev = st.get("device") or {}
         self.device_btn.setText(f"🔊 {dev.get('name', 'Gerät')}"[:28])
+        # Handys erlauben bei Spotify meist keine Lautstärke von außen
+        self.volume.setEnabled(dev.get("supports_volume", True) is not False)
         if not self._volume_busy and dev.get("volume_percent") is not None:
             self.volume.setValue(int(dev["volume_percent"]))
         self._update_progress()
@@ -5808,9 +5824,16 @@ class MainWindow(QMainWindow):
 
     def _update_media_bar(self):
         info = self._media_info()
-        self.home.dashboard.media.set_media(info)
-        if info and info.get("source") == "spotify" and info.get("volume") is not None:
-            self.home.dashboard.media.set_volume(info["volume"])
+        card = self.home.dashboard.media
+        card.set_media(info)
+        if info and info.get("source") == "spotify":
+            dev = (self.spotify.last_state or {}).get("device") or {}
+            allowed = dev.get("supports_volume", True) is not False
+            card.set_volume_allowed(allowed)
+            if allowed and info.get("volume") is not None:
+                card.set_volume(info["volume"])
+        else:
+            card.set_volume_allowed(self.volume.tool is not None)
         source = self._media_source()
         if source == "spotify":
             st = self.spotify.last_state
