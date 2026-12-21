@@ -143,6 +143,12 @@ Das Claude-Widget zeigt, wie viel von deinem Claude-Limit verbraucht ist und was
 
 **Sicherheit:** TouchDeck nimmt die Werte auf Port 8791 nur aus dem Heimnetz und über Tailscale an und nur mit dem Schlüssel aus `~/.config/touchdeck/claude.token`. Geschickt werden nur Verbrauch, Zustand, Modell und Ordnername – keine Inhalte deiner Chats. „Wie lange noch“ kann Claude Code nicht schätzen; das Widget zeigt, wie lange Claude schon arbeitet und wann es fertig wurde.
 
+## Startanimation
+
+Beim Öffnen springen die vier Kacheln des App-Bilds herein, auf der grünen gibt es einen Fingertipp, dann erscheint der Schriftzug – nach knapp 2 Sekunden blendet alles zur Startseite aus. Ein Tipp überspringt sie. Abschalten: in `~/.config/touchdeck/config.json` `"splash": false` eintragen oder TouchDeck mit `--no-splash` starten.
+
+Das App-Bild (`touchdeck.png`) wird mit `docs/app-bild.py` gezeichnet.
+
 ## Ruhemodus
 
 Tipp oben auf **🌙** (oder leg dir über **📋 Vorlagen → 🧩 Widgets → Ruhemodus** eine eigene Kachel hin): Der Bildschirm wird schwarz, die Beleuchtung geht aus und TouchDeck hält alle Abfragen an (Widgets, Spotify, Musik, Tailscale). **Einmal auf den Bildschirm tippen** weckt alles wieder auf – dieser erste Tipp löst nichts aus.

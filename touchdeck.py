@@ -26,6 +26,7 @@ Testen am PC:  python3 touchdeck.py --windowed
 
 import base64
 import glob
+import math
 import hashlib
 import hmac
 import ipaddress
@@ -42,7 +43,7 @@ import uuid
 from datetime import datetime, timedelta, timezone
 from urllib.parse import parse_qs, urlencode, urlparse
 
-__version__ = "3.9.1"
+__version__ = "4.0.0"
 
 # Touch-Gesten (Wischen/Zoomen) in Webseiten erlauben
 _flags = os.environ.get("QTWEBENGINE_CHROMIUM_FLAGS", "")
@@ -8277,6 +8278,173 @@ class PinPad(QWidget):
 # Hauptfenster
 # ---------------------------------------------------------------------------
 
+class SplashOverlay(QWidget):
+    """Startanimation: die vier Kacheln des App-Bilds springen herein, ein Fingertipp auf der
+    grünen Kachel, dann der Schriftzug – danach blendet alles weich zur Startseite aus.
+    Gezeichnet mit QPainter (leicht für den Pi), ein Tipp überspringt sie."""
+    finished = pyqtSignal()
+    DURATION = 1.9
+
+    TILES = (("#2dd4bf", "#0891b2"), ("#a78bfa", "#6366f1"), ("#fbbf24", "#f97316"), ("#a3e635", "#16a34a"))
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.t0 = 0.0
+        self._bg = None
+        self.timer = QTimer(self)
+        self.timer.timeout.connect(self._step)
+        self.hide()
+
+    def start(self):
+        self.setGeometry(self.parentWidget().rect())
+        self.t0 = time.monotonic()
+        self.show()
+        self.raise_()
+        self.timer.start(16)
+
+    def _step(self):
+        if time.monotonic() - self.t0 >= self.DURATION:
+            self.stop()
+        else:
+            self.update()
+
+    def stop(self):
+        self.timer.stop()
+        self.hide()
+        self._bg = None
+        self.finished.emit()
+        self.deleteLater()
+
+    def mousePressEvent(self, event):
+        event.accept()
+        self.t0 = min(self.t0, time.monotonic() - self.DURATION + 0.25)   # sofort ausblenden
+
+    def mouseReleaseEvent(self, event):
+        event.accept()
+
+    @staticmethod
+    def _spring(k):
+        """0 → 1 mit leichtem Überschwingen (wie eine Feder)."""
+        if k <= 0:
+            return 0.0
+        if k >= 1:
+            return 1.0
+        return 1 - math.cos(k * math.pi * 2.2) * math.exp(-5.5 * k)
+
+    def _background(self):
+        w, h = self.width(), self.height()
+        if self._bg is not None and self._bg.size() == self.size():
+            return self._bg
+        pm = QPixmap(max(1, w), max(1, h))
+        p = QPainter(pm)
+        g = QLinearGradient(0, 0, w, h)
+        g.setColorAt(0, QColor("#141a33"))
+        g.setColorAt(1, QColor("#0a0d1c"))
+        p.fillRect(pm.rect(), QBrush(g))
+        for cx, cy, col, rad in ((0.2, 0.9, "#14b8a6", 0.7), (0.85, 0.1, "#8b5cf6", 0.65)):
+            rg = QRadialGradient(w * cx, h * cy, max(w, h) * rad)
+            c = QColor(col)
+            c.setAlpha(80)
+            rg.setColorAt(0, c)
+            c.setAlpha(0)
+            rg.setColorAt(1, c)
+            p.fillRect(pm.rect(), QBrush(rg))
+        p.end()
+        self._bg = pm
+        return pm
+
+    def paintEvent(self, _event):
+        t = time.monotonic() - self.t0
+        w, h = self.width(), self.height()
+        fade_out = max(0.0, min(1.0, (t - 1.45) / 0.45))          # 1.45 s → 1.9 s ausblenden
+        p = QPainter(self)
+        p.setRenderHint(ANTIALIAS)
+        p.setOpacity(1 - fade_out ** 2)          # Hintergrund sofort deckend: nichts scheint durch
+        p.drawPixmap(0, 0, self._background())
+        p.setOpacity(1 - fade_out ** 2)
+
+        size = min(w, h) * 0.42 * (1 + 0.08 * fade_out)            # beim Ausblenden leicht größer
+        cx, cy = w / 2, h * 0.44
+        gap = size * 0.08
+        tw = (size - gap) / 2
+        tr = tw * 0.24
+        x0, y0 = cx - size / 2, cy - size / 2
+        for i, (c1, c2) in enumerate(self.TILES):
+            k = self._spring((t - 0.12 - i * 0.09) / 0.55)
+            if k <= 0:
+                continue
+            tx = x0 + (i % 2) * (tw + gap) + tw / 2
+            ty = y0 + (i // 2) * (tw + gap) + tw / 2
+            s = tw * (0.55 + 0.45 * k)
+            p.save()
+            p.setOpacity(p.opacity() * min(1.0, k * 1.6))
+            shadow = QPainterPath()
+            shadow.addRoundedRect(tx - s / 2, ty - s / 2 + size * 0.02, s, s, tr, tr)
+            p.fillPath(shadow, QColor(0, 0, 0, 90))
+            path = QPainterPath()
+            path.addRoundedRect(tx - s / 2, ty - s / 2, s, s, tr, tr)
+            g = QLinearGradient(tx - s / 2, ty - s / 2, tx + s / 2, ty + s / 2)
+            g.setColorAt(0, QColor(c1))
+            g.setColorAt(1, QColor(c2))
+            p.fillPath(path, QBrush(g))
+            gloss = QLinearGradient(0, ty - s / 2, 0, ty)
+            gloss.setColorAt(0, QColor(255, 255, 255, 95))
+            gloss.setColorAt(1, QColor(255, 255, 255, 0))
+            p.setClipPath(path)
+            p.fillRect(QRect(int(tx - s / 2), int(ty - s / 2), int(s) + 1, int(s / 2) + 1), QBrush(gloss))
+            p.restore()
+
+        # Fingertipp auf der grünen Kachel: Punkt drückt, Ringe laufen nach außen
+        tap = (t - 0.72) / 0.6
+        if tap > 0:
+            fx = x0 + tw + gap + tw * 0.55
+            fy = y0 + tw + gap + tw * 0.55
+            dot = self._spring(min(1.0, tap * 1.8))
+            p.setPen(QPen(QColor(255, 255, 255, 0)))
+            p.setBrush(QColor(255, 255, 255, 240))
+            p.drawEllipse(QPointF(fx, fy), tw * 0.12 * dot, tw * 0.12 * dot)
+            for j, (rr, a) in enumerate(((0.25, 150), (0.36, 85))):
+                k = min(1.0, max(0.0, tap * 1.4 - j * 0.15))
+                if k <= 0:
+                    continue
+                pen = QPen(QColor(255, 255, 255, int(a * (0.4 + 0.6 * k))))
+                pen.setWidthF(size * 0.012)
+                p.setPen(pen)
+                p.setBrush(QBrush())
+                p.drawEllipse(QPointF(fx, fy), tw * rr * k, tw * rr * k)
+            # ein Ring läuft weiter über die Kachel hinaus und verblasst
+            far = min(1.0, max(0.0, tap - 0.1))
+            if 0 < far < 1:
+                pen = QPen(QColor(255, 255, 255, int(120 * (1 - far))))
+                pen.setWidthF(size * 0.008)
+                p.setPen(pen)
+                p.drawEllipse(QPointF(fx, fy), tw * (0.4 + 1.4 * far), tw * (0.4 + 1.4 * far))
+
+        # Schriftzug
+        txt = min(1.0, max(0.0, (t - 0.85) / 0.4))
+        if txt > 0:
+            ease = 1 - (1 - txt) ** 3
+            f = QFont(self.font())
+            f.setPixelSize(int(min(w, h) * 0.085))
+            f.setBold(True)
+            try:
+                f.setLetterSpacing(_enum(QFont, "SpacingType", "PercentageSpacing"), 104)
+            except (AttributeError, TypeError):
+                pass
+            p.setFont(f)
+            p.setOpacity((1 - fade_out ** 2) * ease)
+            ty = int(cy + size / 2 + min(w, h) * 0.05 + (1 - ease) * 18)
+            th = int(min(w, h) * 0.11)
+            p.setPen(QColor("white"))
+            p.drawText(QRect(0, ty, w, th), ALIGN_CENTER, "TouchDeck")
+            f2 = QFont(self.font())
+            f2.setPixelSize(int(min(w, h) * 0.032))
+            p.setFont(f2)
+            p.setPen(QColor(255, 255, 255, 130))
+            p.drawText(QRect(0, ty + th, w, int(th * 0.45)), ALIGN_CENTER, f"Version {__version__}")
+        p.end()
+
+
 class DisplayPower(QObject):
     """Bildschirm aus- und wieder einschalten. Der Reihe nach: Hintergrundbeleuchtung (offizielles
     Display, DSI), wlopm (Wayland), xset (X11). Klappt nichts, bleibt nur das schwarze Bild."""
@@ -8434,6 +8602,9 @@ class MainWindow(QMainWindow):
         self.prompt = TextPrompt(central)
         self.toast_lbl = Toast(central)
         self.sleep_cover = SleepOverlay(central)          # liegt über allem
+        if self.cfg.get("splash", True) and "--no-splash" not in sys.argv:
+            self.splash = SplashOverlay(central)
+            QTimer.singleShot(0, self.splash.start)
         self.display = DisplayPower(self)
         self.sleeping = False
         self.sleep_cover.wake_requested.connect(self.wake)
@@ -8841,6 +9012,9 @@ class MainWindow(QMainWindow):
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
+        splash = getattr(self, "splash", None)
+        if alive(splash) and splash.isVisible():
+            splash.setGeometry(self.centralWidget().rect())
         if self.sleep_cover.isVisible():
             self.sleep_cover.setGeometry(self.centralWidget().rect())
         if self.overlay.isVisible():
