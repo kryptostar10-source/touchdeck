@@ -147,6 +147,8 @@ Das Claude-Widget zeigt, wie viel von deinem Claude-Limit verbraucht ist und was
 
 Beim Öffnen springen die vier Kacheln des App-Bilds herein, auf der grünen gibt es einen Fingertipp, dann erscheint der Schriftzug – nach knapp 2 Sekunden blendet alles zur Startseite aus. Ein Tipp überspringt sie. Abschalten: in `~/.config/touchdeck/config.json` `"splash": false` eintragen oder TouchDeck mit `--no-splash` starten.
 
+Damit sie auch auf dem Pi ruckelfrei läuft (seit 4.2): Solange TouchDeck noch aufbaut (Kacheln, Wetter, Musik), steht ein ruhiges Bild. Die Animation startet erst, wenn alles fertig ist, und zeichnet nur vorbereitete Bilder. Der Browser-Teil wird erst geladen, wenn die Startseite steht und du gerade nichts antippst.
+
 Das App-Bild (`touchdeck.png`) wird mit `docs/app-bild.py` gezeichnet.
 
 ## Ruhemodus
@@ -203,6 +205,12 @@ TouchDeck sieht dein Spotify-Passwort nicht. Die Anmeldung läuft direkt bei Spo
 
 **Tipp:** Mit [Raspotify](https://github.com/dtcooper/raspotify) wird der Pi selbst zum Spotify-Lautsprecher. Du wählst ihn dann auf der Spotify-Seite oben bei 🔊 als Gerät aus.
 
+## Flüssige Übergänge
+
+Wischen zwischen den Seiten, Seiten öffnen und schließen, die Playlist-Ablage und der Wechsel zu den Songs einer Playlist laufen seit Version 4.2 wie auf dem Handy: Während der Bewegung werden nur fertige Bilder der Seiten verschoben, die echten Seiten erscheinen erst am Ende wieder. Das schont den Pi und ruckelt nicht. Die Nachbarseiten werden im Leerlauf schon vorbereitet. Ein Tipp während einer Animation bringt sie sofort ans Ziel. Bei Webseiten wird der Browser-Inhalt nur beim Verlassen abfotografiert; beim Öffnen zeigt die Animation das zuletzt gesehene Bild der Seite (bei einer neu geöffneten eine leere Fläche, bis sie geladen ist).
+
+Abschalten (dann wie früher): `"smooth_transitions": false` in `~/.config/touchdeck/config.json`.
+
 ## Bedienung
 
 | Aktion | So geht's |
@@ -229,7 +237,9 @@ Die Datei `~/.config/touchdeck/config.json` kannst du auch von Hand bearbeiten:
 | `start_fullscreen` | gleich im Vollbild starten (`true`/`false`) |
 | `hide_cursor` | Mauszeiger im Vollbild ausblenden (`true`/`false`) |
 | `web_zoom` | Zoom für Webseiten, z. B. `0.8` |
-| `preload_web` | Browser-Teil im Hintergrund vorladen (`true`/`false`) |
+| `preload_web` | Browser-Teil im Hintergrund vorladen, sobald nichts zu tun ist (`true`/`false`) |
+| `smooth_transitions` | flüssige Übergänge mit Bildern (`true`/`false`, Standard `true`) |
+| `splash` | Startanimation zeigen (`true`/`false`) |
 | `media_bar` | Musik-Leiste anzeigen (`true`/`false`) |
 | `dashboard` | Startseite: `{"enabled": true, "city": "Rostock"}` – mit `false` gibt es nur die App-Seiten |
 | `columns`, `rows` | Raster festlegen, `0` = automatisch |

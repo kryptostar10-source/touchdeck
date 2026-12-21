@@ -37,13 +37,14 @@ import shlex
 import shutil
 import subprocess
 import sys
+import threading
 import time
 import traceback
 import uuid
 from datetime import datetime, timedelta, timezone
 from urllib.parse import parse_qs, urlencode, urlparse
 
-__version__ = "4.1.0"
+__version__ = "4.2.0"
 
 # Touch-Gesten (Wischen/Zoomen) in Webseiten erlauben
 _flags = os.environ.get("QTWEBENGINE_CHROMIUM_FLAGS", "")
@@ -56,9 +57,9 @@ os.environ["QTWEBENGINE_CHROMIUM_FLAGS"] = _flags.strip()
 try:
     from PyQt6.QtCore import (Qt, QUrl, QTimer, QProcess, QProcessEnvironment, QObject, QRect,
                               QSize, QStandardPaths, QEvent, QCoreApplication, QPoint,
-                              QPropertyAnimation, QEasingCurve, pyqtSignal, QPointF)
+                              QPropertyAnimation, QVariantAnimation, QEasingCurve, pyqtSignal, QPointF, QRectF)
     from PyQt6.QtGui import (QColor, QIcon, QPixmap, QKeyEvent, QMouseEvent, QPainter, QPainterPath, QPen, QBrush,
-                             QLinearGradient, QRadialGradient, QFont, QFontMetrics)
+                             QLinearGradient, QRadialGradient, QFont, QFontMetrics, QRegion)
     from PyQt6.QtWidgets import (
         QApplication, QMainWindow, QWidget, QStackedWidget, QVBoxLayout,
         QHBoxLayout, QGridLayout, QPushButton, QLabel, QLineEdit, QFrame,
@@ -76,9 +77,9 @@ except ImportError:
     try:
         from PyQt5.QtCore import (Qt, QUrl, QTimer, QProcess, QProcessEnvironment, QObject, QRect,
                                   QSize, QStandardPaths, QEvent, QCoreApplication, QPoint,
-                                  QPropertyAnimation, QEasingCurve, pyqtSignal, QPointF)
+                                  QPropertyAnimation, QVariantAnimation, QEasingCurve, pyqtSignal, QPointF, QRectF)
         from PyQt5.QtGui import (QColor, QIcon, QPixmap, QKeyEvent, QMouseEvent, QPainter, QPainterPath, QPen, QBrush,
-                                 QLinearGradient, QRadialGradient, QFont, QFontMetrics)
+                                 QLinearGradient, QRadialGradient, QFont, QFontMetrics, QRegion)
         from PyQt5.QtWidgets import (
             QApplication, QMainWindow, QWidget, QStackedWidget, QVBoxLayout,
             QHBoxLayout, QGridLayout, QPushButton, QLabel, QLineEdit, QFrame,
@@ -148,6 +149,15 @@ EV_KEY_PRESS = _enum(QEvent, "Type", "KeyPress")
 EV_KEY_RELEASE = _enum(QEvent, "Type", "KeyRelease")
 LEFT_BUTTON = _enum(Qt, "MouseButton", "LeftButton")
 ANTIALIAS = _enum(QPainter, "RenderHint", "Antialiasing")
+SMOOTH_PIXMAP = _enum(QPainter, "RenderHint", "SmoothPixmapTransform")
+WA_OPAQUE_PAINT = _enum(Qt, "WidgetAttribute", "WA_OpaquePaintEvent")
+PRECISE_TIMER = _enum(Qt, "TimerType", "PreciseTimer")
+DRAW_CHILDREN = _enum(QWidget, "RenderFlag", "DrawChildren")
+TRANSPARENT = _enum(Qt, "GlobalColor", "transparent")
+WINDOW_BG = "#0f172a"          # Hintergrund des Hauptfensters (siehe APP_STYLE)
+LAST_INPUT = [0.0]             # Zeitpunkt der letzten Berührung (für Arbeit im Leerlauf)
+UI_READY = [False]             # erst nach der Startanimation wird im Leerlauf vorbereitet
+SMOOTH_UI = [True]             # flüssige Übergänge mit Bildern ("smooth_transitions" in der Konfiguration)
 
 
 def _global_pos(event):
@@ -185,6 +195,227 @@ def reserve_width(label, sample):
     """Feste Mindestbreite für Text, der sich ständig ändert (Uhrzeit, Sekunden)."""
     label.ensurePolished()
     label.setMinimumWidth(QFontMetrics(label.font()).horizontalAdvance(sample) + 2)
+
+
+# ---------------------------------------------------------------------------
+# Flüssige Übergänge
+# Statt bei jedem Bild der Animation ganze Seiten neu aufzubauen und zu zeichnen (auf dem Pi
+# 15–30 ms pro Bild), werden die beteiligten Seiten einmal als Bild festgehalten. Während des
+# Übergangs werden nur diese Bilder verschoben – das kostet fast nichts.
+# ---------------------------------------------------------------------------
+
+def _logical_size(pm):
+    dpr = pm.devicePixelRatio() or 1.0
+    return QSize(int(round(pm.width() / dpr)), int(round(pm.height() / dpr)))
+
+
+WEB_SHOTS = {}                     # id(Browser) → zuletzt gesehenes Bild (für Seitenübergänge)
+
+
+def web_stand_in(view, live=False):
+    """Ersatz für eine Browser-Fläche in Übergangsbildern. Ihr Inhalt liegt auf der Grafikkarte
+    und wäre beim Abbilden oft leer oder veraltet. Ist der Browser gerade zu sehen (live), wird er
+    einmal abfotografiert; sonst kommt das zuletzt gesehene Bild oder die Hintergrundfarbe der Seite."""
+    key = id(view)
+    if live and view.isVisible():
+        try:
+            pm = view.grab()
+        except Exception:  # noqa: BLE001
+            log_error("Browser-Bild")
+            pm = None
+        if snapshot_ok(pm):
+            if key not in WEB_SHOTS:
+                view.destroyed.connect(lambda _obj=None, k=key: WEB_SHOTS.pop(k, None))
+            WEB_SHOTS[key] = pm
+            return pm
+    pm = WEB_SHOTS.get(key)
+    if pm is not None and _logical_size(pm) == view.size():
+        return pm
+    try:
+        color = QColor(view.page().backgroundColor())
+        if color.isValid() and color.alpha() > 0:
+            return color
+    except Exception:  # noqa: BLE001
+        pass
+    return QColor("white")
+
+
+def render_widget(widget, fill=None, size=None, live=False):
+    """Bild eines Widgets mit allen Kindern. fill = Farbe darunter (None = durchsichtig).
+    Anders als grab() malt das nicht den grauen Standard-Hintergrund unter durchsichtige Seiten.
+    Browser-Flächen werden nicht mit abgebildet, sondern durch web_stand_in() ersetzt; Knöpfe mit
+    der Eigenschaft "td_float" (schweben über dem Browser) kommen danach obendrauf."""
+    size = size or widget.size()
+    try:
+        dpr = float(widget.devicePixelRatioF())
+    except AttributeError:
+        dpr = 1.0
+    pm = QPixmap(max(1, int(size.width() * dpr)), max(1, int(size.height() * dpr)))
+    pm.setDevicePixelRatio(dpr)
+    pm.fill(QColor(fill) if fill else TRANSPARENT)
+    layout = widget.layout()
+    if layout is not None:
+        layout.activate()                 # noch nie gezeigte Seiten erst richtig anordnen
+    holes = []
+    if _WE is not None:                   # Browser-Teil geladen: gibt es sichtbare Browser?
+        for view in widget.findChildren(_WE[0]):
+            if view.isVisibleTo(widget) and not view.size().isEmpty():
+                rect = QRect(view.mapTo(widget, QPoint(0, 0)), view.size())
+                holes.append((rect, web_stand_in(view, live)))
+    p = QPainter(pm)
+    if not holes:
+        widget.render(p, QPoint(), QRegion(), DRAW_CHILDREN)
+    else:
+        region = QRegion(QRect(QPoint(0, 0), size))
+        for rect, _stand_in in holes:
+            region = region.subtracted(QRegion(rect))
+        widget.render(p, QPoint(), region, DRAW_CHILDREN)
+        for rect, stand_in in holes:
+            if isinstance(stand_in, QPixmap):
+                p.drawPixmap(rect, stand_in)
+            else:
+                p.fillRect(rect, stand_in)
+        for child in widget.findChildren(QWidget):
+            if child.property("td_float") and child.isVisibleTo(widget):
+                child.render(p, child.mapTo(widget, QPoint(0, 0)), QRegion(), DRAW_CHILDREN)
+    p.end()
+    return pm
+
+
+def window_area(widget, rect):
+    """Was im Fenster gerade unter rect (in Koordinaten von widget) zu sehen ist."""
+    win = widget.window()
+    top_left = widget.mapTo(win, rect.topLeft())
+    area = QRect(top_left, rect.size())
+    try:
+        dpr = float(win.devicePixelRatioF())
+    except AttributeError:
+        dpr = 1.0
+    pm = QPixmap(max(1, int(rect.width() * dpr)), max(1, int(rect.height() * dpr)))
+    pm.setDevicePixelRatio(dpr)
+    pm.fill(QColor(WINDOW_BG))
+    p = QPainter(pm)
+    win.render(p, QPoint(), QRegion(area))      # die linke obere Ecke von area landet bei (0, 0)
+    p.end()
+    return pm
+
+
+def snapshot_ok(pm, rect=None):
+    """False, wenn das Bild offensichtlich leer ist (z. B. Browser-Fläche, die sich nicht abbilden lässt)."""
+    if pm is None or pm.isNull():
+        return False
+    img = pm.toImage()
+    r = rect or QRect(0, 0, img.width(), img.height())
+    colors = set()
+    for i in range(1, 6):
+        for j in range(1, 6):
+            x = r.x() + r.width() * i // 6
+            y = r.y() + r.height() * j // 6
+            if 0 <= x < img.width() and 0 <= y < img.height():
+                c = img.pixelColor(x, y)
+                colors.add((c.red(), c.green(), c.blue(), c.alpha()))
+    return not (len(colors) == 1 and next(iter(colors)) in ((0, 0, 0, 255), (0, 0, 0, 0)))
+
+
+class SnapshotLayer(QWidget):
+    """Liegt während eines Übergangs über den echten Seiten und zeichnet nur die festgehaltenen
+    Bilder. Deckend: die Seiten darunter werden in der Zeit gar nicht neu gezeichnet."""
+    finished = pyqtSignal()
+    RUNNING = _enum(QVariantAnimation, "State", "Running")
+
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.setAttribute(WA_OPAQUE_PAINT, True)
+        self.draw = None              # draw(painter, t) – t läuft von 0 bis 1 (mit Bremskurve)
+        self.t = 0.0
+        self._done = None
+        self.anim = QVariantAnimation(self)
+        self.anim.valueChanged.connect(self._value)
+        self.anim.finished.connect(self._finish)
+        self.hide()
+
+    def active(self):
+        return self.isVisible()
+
+    def hold(self, rect, draw, t=0.0):
+        """Ohne Animation zeigen (z. B. solange der Finger wischt); Fortschritt über set_t()."""
+        self.anim.stop()
+        self._done = None
+        self.draw = draw
+        self.t = float(t)
+        self.setAttribute(WA_MOUSE_TRANSPARENT, True)     # der Finger bleibt bei der echten Seite
+        self.setGeometry(rect)
+        self.show()
+        self.raise_()
+        self.update()
+
+    def set_t(self, t):
+        self.t = float(t)
+        self.update()
+
+    def play(self, rect, draw, duration=280, curve="OutCubic", start=0.0, end=1.0, done=None):
+        self.anim.stop()
+        self.draw = draw
+        self._done = done
+        self.t = float(start)
+        # während der Animation nichts durchlassen: sonst träfe ein Tipp die alte Seite darunter
+        self.setAttribute(WA_MOUSE_TRANSPARENT, False)
+        self.setGeometry(rect)
+        self.anim.setStartValue(float(start))
+        self.anim.setEndValue(float(end))
+        self.anim.setDuration(max(1, int(duration)))
+        self.anim.setEasingCurve(_enum(QEasingCurve, "Type", curve))
+        self.show()
+        self.raise_()
+        self.update()
+        self.anim.start()
+
+    def _value(self, value):
+        self.t = float(value)
+        self.update()
+
+    def finish_now(self):
+        """Laufenden Übergang sofort beenden (Endzustand herstellen)."""
+        if self.anim.state() == self.RUNNING:
+            self.anim.stop()
+            self._finish()
+        elif self.isVisible():
+            self._finish()
+
+    def _finish(self):
+        done, self._done = self._done, None
+        self.hide()
+        self.draw = None
+        if done is not None:
+            done()
+        self.finished.emit()
+
+    def mousePressEvent(self, event):
+        event.accept()                 # Tipp während der Animation: verwerfen
+
+    def paintEvent(self, _event):
+        p = QPainter(self)
+        if self.draw is None:
+            p.fillRect(self.rect(), QColor(WINDOW_BG))
+        else:
+            try:
+                self.draw(p, self.t)
+            except Exception:  # noqa: BLE001 – ein Zeichenfehler darf die App nicht beenden
+                log_error("Übergang")
+        p.end()
+
+
+def _edge_shadow(height):
+    """Weicher Schatten an der Kante einer hereinfahrenden Seite."""
+    pm = QPixmap(18, max(1, height))
+    pm.fill(TRANSPARENT)
+    p = QPainter(pm)
+    g = QLinearGradient(0, 0, 18, 0)
+    g.setColorAt(0, QColor(0, 0, 0, 0))
+    g.setColorAt(1, QColor(0, 0, 0, 90))
+    p.fillRect(pm.rect(), QBrush(g))
+    p.end()
+    return pm
 NO_FRAME = _enum(QFrame, "Shape", "NoFrame")
 SCROLL_GESTURE = _enum(QScroller, "ScrollerGestureType", "LeftMouseButtonGesture")
 MERGED_CHANNELS = _enum(QProcess, "ProcessChannelMode", "MergedChannels")
@@ -205,6 +436,54 @@ SMOOTH = _enum(Qt, "TransformationMode", "SmoothTransformation")
 # WebEngine (Chromium) ist groß und wird erst geladen, wenn es gebraucht wird.
 # So erscheint die Startseite sofort.
 _WE = None
+
+
+def prefetch_webengine_files():
+    """Liest die großen Browser-Bibliotheken (Chromium, ~150 MB) im Hintergrund von der SD-Karte in
+    den Zwischenspeicher des Systems. Das spätere Laden hält die Oberfläche dann viel kürzer an.
+    Reines Vorlesen von Dateien – es wird nichts geladen oder ausgeführt."""
+    def work():
+        try:
+            paths = set()
+            try:
+                import importlib.util
+                pkg = "PyQt6" if QT6 else "PyQt5"
+                for mod in ("QtWebEngineCore", "QtWebEngineWidgets"):
+                    spec = importlib.util.find_spec(f"{pkg}.{mod}")
+                    if spec is not None and spec.origin:
+                        paths.add(spec.origin)
+                base = os.path.dirname(importlib.util.find_spec(pkg).origin or "")
+            except (ImportError, ValueError, AttributeError):
+                base = ""
+            qt = "Qt6" if QT6 else "Qt5"
+            dirs = [os.path.join(base, qt, "lib"), "/usr/lib/aarch64-linux-gnu", "/usr/lib/arm-linux-gnueabihf",
+                    "/usr/lib/x86_64-linux-gnu", "/usr/lib"]
+            pats = [os.path.join(d, f"lib{qt}WebEngine*.so*") for d in dirs]
+            for d in (os.path.join(base, qt, "resources"), f"/usr/share/{qt.lower()}/resources"):
+                pats += [os.path.join(d, "qtwebengine*.pak"), os.path.join(d, "icudtl.dat")]
+            for pat in pats:
+                paths.update(glob.glob(pat))
+            done = set()
+            for path in sorted(paths):
+                real = os.path.realpath(path)
+                if real in done or not os.path.isfile(real):
+                    continue
+                done.add(real)
+                try:
+                    fd = os.open(real, os.O_RDONLY)
+                    try:
+                        if hasattr(os, "posix_fadvise"):
+                            os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_WILLNEED)
+                        else:
+                            while os.read(fd, 1 << 20):
+                                pass
+                    finally:
+                        os.close(fd)
+                except OSError:
+                    pass
+        except Exception:  # noqa: BLE001 – nur ein Bonus
+            pass
+    threading.Thread(target=work, name="td-vorlesen", daemon=True).start()
 
 
 def webengine():
@@ -3011,11 +3290,13 @@ class PlaylistShelf(QFrame):
         self._cols = 0
         self.images = ImageLoader(self)
         self.pixmaps = {}
-        self.anim = QPropertyAnimation(self, b"geometry", self)
+        self.anim = QPropertyAnimation(self, b"geometry", self)       # Weg ohne Bilder
         self.anim.setDuration(240)
         self.anim.setEasingCurve(_enum(QEasingCurve, "Type", "OutCubic"))
         self._closing = False
         self.anim.finished.connect(self._anim_done)
+        self.layer = None            # Übergang beim Auf-/Zuklappen (liegt im selben Eltern-Widget)
+        self.view_layer = None       # Übergang zwischen Playlists und Songliste
         self.set_tint(QColor("#14b8a6"))
 
         v = QVBoxLayout(self)
@@ -3096,8 +3377,45 @@ class PlaylistShelf(QFrame):
     # -- Songliste -------------------------------------------------------------
 
     def show_grid(self):
-        self.views.setCurrentIndex(0)
+        self._switch_view(0)
         self.open_uri = ""
+
+    def _switch_view(self, index):
+        """Playlists ↔ Songliste: die Songliste fährt von rechts herein, zurück nach rechts hinaus."""
+        views = self.views
+        if views.currentIndex() == index:
+            return
+        if self.view_layer is not None:
+            self.view_layer.finish_now()
+        if not SMOOTH_UI[0] or not self.isVisible() or views.width() <= 0:
+            views.setCurrentIndex(index)
+            return
+        try:
+            old = window_area(views, views.rect())
+            views.setCurrentIndex(index)
+            page = views.currentWidget()
+            page.setGeometry(views.rect())
+            if page.layout() is not None:
+                page.layout().activate()
+            new = window_area(views, views.rect())
+        except Exception:  # noqa: BLE001
+            log_error("Playlists")
+            views.setCurrentIndex(index)
+            return
+        if self.view_layer is None:
+            self.view_layer = SnapshotLayer(views)
+        w = views.width()
+        back = index == 0
+
+        def draw(p, t):
+            if back:
+                p.drawPixmap(int(-w * 0.3 * (1 - t)), 0, new)
+                p.drawPixmap(int(w * t), 0, old)
+            else:
+                p.drawPixmap(int(-w * 0.3 * t), 0, old)
+                p.drawPixmap(int(w * (1 - t)), 0, new)
+
+        self.view_layer.play(views.rect(), draw, duration=260, curve="OutCubic")
 
     def _clear_tracks(self):
         for row in self.rows:
@@ -3107,6 +3425,7 @@ class PlaylistShelf(QFrame):
         while self.track_list.count():
             item = self.track_list.takeAt(0)
             if item.widget():
+                item.widget().hide()
                 item.widget().deleteLater()
 
     def _track_note(self, text):
@@ -3120,17 +3439,18 @@ class PlaylistShelf(QFrame):
         item = next((it for it in self.items if it["uri"] == uri), {})
         self.open_uri = uri
         self.tv_title.setText(QFontMetrics(self.tv_title.font()).elidedText(item.get("name", "Playlist"), ELIDE_RIGHT, 260))
-        self.views.setCurrentIndex(1)
         self.track_scroll.verticalScrollBar().setValue(0)
         if item.get("liked"):
             self._track_note("Spotify gibt die Lieblingssongs nicht einzeln heraus.\n"
                              "Mit „▶ Alle“ oder „🔀“ spielst du sie ab.")
+            self._switch_view(1)
             return
         if self.track_loader is None:
             self.chosen.emit(uri)
             return
         self._track_note("Songs werden geladen …")
         self.track_loader(uri, lambda tracks, u=uri: self._show_tracks(u, tracks))
+        self._switch_view(1)          # erst jetzt: Songs aus dem Zwischenspeicher sind schon im Bild
 
     def _show_tracks(self, uri, tracks):
         if uri != self.open_uri:
@@ -3200,9 +3520,13 @@ class PlaylistShelf(QFrame):
         for key, card in self.cards.items():
             card.set_current(key == self.current)
 
+    def _inner_width(self):
+        # Breite des Rasters aus der eigenen Breite (Ränder 12 + 8): die Scrollfläche bekommt ihre neue
+        # Breite erst beim nächsten Anordnen – sonst blieben nach dem Aufklappen zu wenige Spalten
+        return max(0, self.width() - 20)
+
     def _cols_for_width(self):
-        width = self.scroll.viewport().width() or self.width() - 20
-        return max(2, (width + 4) // (self.cell_w + 4))
+        return max(2, (self._inner_width() + 4) // (self.cell_w + 4))
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
@@ -3217,6 +3541,7 @@ class PlaylistShelf(QFrame):
         while self.grid.count():
             item = self.grid.takeAt(0)
             if item.widget():
+                item.widget().hide()            # sofort weg (gelöscht wird erst später)
                 item.widget().deleteLater()
         cols = self._cols = self._cols_for_width()
         if not self.items:
@@ -3224,7 +3549,7 @@ class PlaylistShelf(QFrame):
                               " padding: 10px;")
             self.grid.addWidget(lbl, 0, 0, 1, cols)
             return
-        width = self.scroll.viewport().width() or self.width() - 20
+        width = self._inner_width()
         cw = max(80, min(self.cell_w + 30, (width - 4 * (cols - 1)) // cols))
         for i, it in enumerate(self.items):
             card = PlaylistCard(it, cw, cw + 32)
@@ -3239,7 +3564,75 @@ class PlaylistShelf(QFrame):
 
     # -- Ein- und Ausklappen -------------------------------------------------
 
+    def _layer(self):
+        parent = self.parentWidget()
+        if self.layer is None or self.layer.parentWidget() is not parent:
+            self.layer = SnapshotLayer(parent)
+        return self.layer
+
+    def finish_anim(self):
+        """Laufendes Auf-/Zuklappen sofort zu Ende bringen."""
+        self.anim.stop()
+        if self.layer is not None:
+            self.layer.finish_now()
+        if self._closing:
+            self.hide()
+            self._closing = False
+
     def slide_open(self, rect):
+        if not SMOOTH_UI[0]:
+            self._slide_open_plain(rect)
+            return
+        self.finish_anim()
+        if self.isVisible():
+            self.setGeometry(rect)
+            self.raise_()
+            return
+        self.show_grid()
+        self.setGeometry(rect)
+        try:
+            bg = window_area(self.parentWidget(), rect)       # was gerade darunter zu sehen ist
+            sheet = render_widget(self)
+        except Exception:  # noqa: BLE001
+            log_error("Playlists")
+            self.show()
+            self.raise_()
+            return
+        self.show()                    # liegt schon da, wird aber erst am Ende sichtbar
+        self.raise_()
+        h = rect.height()
+
+        def draw(p, t):                # die Ablage fährt von unten herein
+            p.drawPixmap(0, 0, bg)
+            p.drawPixmap(0, int(h * (1 - t)), sheet)
+
+        self._layer().play(rect, draw, duration=300, curve="OutCubic")
+
+    def slide_close(self):
+        if not self.isVisible():
+            return
+        if not SMOOTH_UI[0]:
+            self._slide_close_plain()
+            return
+        self.finish_anim()
+        rect = self.geometry()
+        try:
+            sheet = render_widget(self)
+            self.hide()
+            bg = window_area(self.parentWidget(), rect)
+        except Exception:  # noqa: BLE001
+            log_error("Playlists")
+            self.hide()
+            return
+        h = rect.height()
+
+        def draw(p, t):                # nach unten hinaus
+            p.drawPixmap(0, 0, bg)
+            p.drawPixmap(0, int(h * t), sheet)
+
+        self._layer().play(rect, draw, duration=240, curve="OutCubic")
+
+    def _slide_open_plain(self, rect):
         if not self.isVisible():
             self.show_grid()
         self._closing = False
@@ -3252,9 +3645,7 @@ class PlaylistShelf(QFrame):
         self.anim.setEndValue(rect)
         self.anim.start()
 
-    def slide_close(self):
-        if not self.isVisible():
-            return
+    def _slide_close_plain(self):
         self._closing = True
         self.anim.stop()
         g = self.geometry()
@@ -3843,24 +4234,44 @@ class DashboardPage(QWidget):
 
 
 class SwipePager(QWidget):
-    """Seiten nebeneinander – mit dem Finger nach links oder rechts wischen (im Kreis)."""
+    """Seiten nebeneinander – mit dem Finger nach links oder rechts wischen (im Kreis).
+    Flüssig auch auf dem Pi: Beim Wischen und Umblättern bewegen sich nur Bilder der Seiten,
+    erst am Ende steht wieder die echte Seite da (abschaltbar mit "smooth_transitions": false)."""
     index_changed = pyqtSignal(int)
-    moved = pyqtSignal()          # die Seiten haben sich verschoben (Wischen/Animation)
+    heading = pyqtSignal(int)      # Umblättern beginnt – Zielseite (z. B. für die Punkte)
+    moved = pyqtSignal()           # die echten Seiten haben sich verschoben
+    snap_started = pyqtSignal()    # ab jetzt zeigen Bilder die Seiten
+    snap_ended = pyqtSignal()
 
     PRESS = _enum(QEvent, "Type", "MouseButtonPress")
     MOVE = _enum(QEvent, "Type", "MouseMove")
     RELEASE = _enum(QEvent, "Type", "MouseButtonRelease")
+    SNAP_AGE_LIVE = 4.0            # Seiten mit Uhr und Live-Werten: Bild nur kurz wiederverwenden
+    SNAP_AGE = 20.0
 
-    def __init__(self, parent=None):
+    def __init__(self, parent=None, smooth=True):
         super().__init__(parent)
+        self.smooth = bool(smooth)
         self.strip = QWidget(self)
         self.pages = []
         self.index = 0
-        self.anim = QPropertyAnimation(self.strip, b"pos", self)
+        self.anim = QPropertyAnimation(self.strip, b"pos", self)       # Weg ohne Bilder
         self.anim.setDuration(260)
         self.anim.setEasingCurve(_enum(QEasingCurve, "Type", "OutCubic"))
         self.anim.finished.connect(self._relayout)
         self.anim.valueChanged.connect(lambda _v: self.moved.emit())
+        self.layer = SnapshotLayer(self)
+        self.bg = QColor(WINDOW_BG)
+        self.decorate = None       # decorate(painter, [(seite, x), …]) – z. B. die Kopfzeile
+        self.live_pages = set()
+        self._snaps = {}           # id(seite) → (Bild, Zeitpunkt, Größe)
+        self._vis = {}             # -1/0/+1 → Seitennummer im Bild
+        self._pms = {}
+        self._off = 0.0            # Versatz beim Wischen in Pixeln (+ = Inhalt nach rechts)
+        self._settle = None        # (von, bis) während der Animation
+        self._prewarm = QTimer(self)
+        self._prewarm.setSingleShot(True)
+        self._prewarm.timeout.connect(self._prewarm_step)
         self._press = None
         self._drag = False
         self._target = None
@@ -3868,6 +4279,8 @@ class SwipePager(QWidget):
         QTimer.singleShot(0, lambda: QApplication.instance().installEventFilter(self))   # erst nach dem Aufbau
 
     def set_pages(self, pages):
+        self.layer.finish_now()
+        self._snaps = {}
         keep = set(id(p) for p in pages)
         for p in self.pages:
             if id(p) not in keep:
@@ -3884,6 +4297,8 @@ class SwipePager(QWidget):
         self.index = max(0, min(self.index, len(self.pages) - 1))
         self.anim.stop()
         self._relayout()
+        self.layer.raise_()
+        self.prewarm(900)
 
     # Seite i liegt im Streifen bei Platz i + 1. Links und rechts ist je ein freier Platz,
     # damit beim Wischen über den Rand (im Kreis) die nächste Seite schon zu sehen ist.
@@ -3901,11 +4316,13 @@ class SwipePager(QWidget):
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
+        self.layer.finish_now()
         self.anim.stop()
+        self._snaps = {}
         self._relayout()
 
     def _running(self):
-        return self.anim.state() == _enum(QPropertyAnimation, "State", "Running")
+        return self.anim.state() == _enum(QPropertyAnimation, "State", "Running") or self.layer.active()
 
     def _place_wrap(self, dx):
         """Beim Wischen über den Rand die Seite vom anderen Ende danebenlegen."""
@@ -3918,6 +4335,106 @@ class SwipePager(QWidget):
         elif dx < 0 and self.index == n - 1:
             self.pages[0].move((n + 1) * w, 0)
 
+    # -- Bilder der Seiten ------------------------------------------------------
+
+    def _snap(self, i, max_age=None):
+        page = self.pages[i]
+        now = time.monotonic()
+        if max_age is None:
+            max_age = self.SNAP_AGE_LIVE if page in self.live_pages else self.SNAP_AGE
+        hit = self._snaps.get(id(page))
+        if hit and now - hit[1] < max_age and hit[2] == self.size():
+            return hit[0]
+        if page.size() != self.size():
+            page.resize(self.size())
+        pm = render_widget(page, self.bg)
+        self._snaps[id(page)] = (pm, now, QSize(self.size()))
+        return pm
+
+    def _begin(self, cur):
+        """Ab jetzt zeigen Bilder die Seiten; die echten bleiben stehen, bis alles vorbei ist.
+        Die aktuelle Seite wird frisch abgebildet, wenn ihr Bild nicht ganz neu ist."""
+        self._prewarm.stop()
+        self._vis = {0: cur}
+        live = self.pages[cur] in self.live_pages
+        self._pms = {0: self._snap(cur, max_age=1.0 if live else 10.0)}
+        self._settle = None
+        self.snap_started.emit()
+
+    def _ensure_side(self, side):
+        if side in self._pms or len(self.pages) < 2:
+            return
+        idx = (self._vis[0] + side) % len(self.pages)
+        self._vis[side] = idx
+        self._pms[side] = self._snap(idx)
+
+    def _draw(self, p, t):
+        w = self.width()
+        if self._settle is None:
+            off = self._off
+        else:
+            off = self._settle[0] + (self._settle[1] - self._settle[0]) * t
+        p.fillRect(self.rect(), self.bg)
+        placed = []
+        for side, idx in sorted(self._vis.items()):
+            pm = self._pms.get(side)
+            if pm is None or idx >= len(self.pages):
+                continue
+            x = int(round(off + side * w))
+            if x >= w or x + w <= 0:
+                continue
+            p.drawPixmap(x, 0, pm)
+            placed.append((self.pages[idx], x))
+        if self.decorate is not None:
+            self.decorate(p, placed)
+
+    def _settle_to(self, index, end_off):
+        w = max(1, self.width())
+        start = self._off
+        dist = abs(end_off - start)
+        self._settle = (start, float(end_off))
+        if index != self.index:
+            self.heading.emit(index)
+        self.layer.play(self.rect(), self._draw, duration=int(140 + 200 * min(1.0, dist / w)),
+                        curve="OutCubic", done=lambda i=index: self._settled(i))
+
+    def _settled(self, index):
+        changed = index != self.index
+        self.index = index
+        self._settle = None
+        self._off = 0.0
+        self._vis, self._pms = {}, {}
+        self._relayout()                 # echte Seiten an den Platz – passiert unter dem letzten Bild
+        self.snap_ended.emit()
+        if changed:
+            self.index_changed.emit(index)
+        self._prewarm.start(450)
+
+    def prewarm(self, delay=600):
+        """Nachbarseiten bald im Leerlauf abbilden (nach dem Start oder neuen Seiten)."""
+        if self.smooth:
+            self._prewarm.start(delay)
+
+    def _prewarm_step(self):
+        """Im Leerlauf die Nachbarseiten schon einmal abbilden – dann beginnt das Wischen sofort.
+        Das erste Abbilden einer Seite ist teuer (Schriften, Bilder, Stile) – danach geht es schnell."""
+        if not self.smooth or not UI_READY[0] or len(self.pages) < 2 or not self.isVisible() or self.layer.active():
+            return
+        if QApplication.mouseButtons() & LEFT_BUTTON:
+            self._prewarm.start(600)
+            return
+        for side in (1, -1):
+            idx = (self.index + side) % len(self.pages)
+            page = self.pages[idx]
+            hit = self._snaps.get(id(page))
+            age = self.SNAP_AGE_LIVE if page in self.live_pages else self.SNAP_AGE
+            if not hit or time.monotonic() - hit[1] >= age * 0.8 or hit[2] != self.size():
+                self._snap(idx)
+                self._prewarm.start(80)          # eine Seite pro Schritt – nie lange am Stück
+                return
+
+    # -- Umblättern ---------------------------------------------------------------
+
     def go(self, index, direction=0, animate=True):
         n = len(self.pages)
         if not n:
@@ -3925,12 +4442,21 @@ class SwipePager(QWidget):
         wrap = index < 0 or index >= n
         index %= n
         w = self.width()
-        if self._running():
+        self.layer.finish_now()
+        if self.anim.state() == _enum(QPropertyAnimation, "State", "Running"):
             self.anim.stop()
             self._relayout()        # vorherige Bewegung sofort zu Ende bringen
-        self._restore_pages()
         old = self.index
         changed = index != old
+        if self.smooth and animate and changed and n > 1 and w > 0 and self.isVisible():
+            side = direction or (1 if index > old else -1)
+            self._begin(old)
+            self._vis[side] = index
+            self._pms[side] = self._snap(index)
+            self._off = 0.0
+            self._settle_to(index, -side * w)
+            return
+        self._restore_pages()
         self.index = index
         slot = index
         if wrap and changed and direction and n > 1:
@@ -3938,7 +4464,7 @@ class SwipePager(QWidget):
             slot = old + (1 if direction > 0 else -1)
             self.pages[index].move((slot + 1) * w, 0)
         end = QPoint(-(slot + 1) * w, 0)
-        if animate and self.strip.pos() != end:
+        if animate and not self.smooth and self.strip.pos() != end:
             self.anim.setStartValue(self.strip.pos())
             self.anim.setEndValue(end)
             self.anim.start()
@@ -3961,6 +4487,8 @@ class SwipePager(QWidget):
         if not isinstance(ev, QMouseEvent):
             return False                    # Zeichnen, Timer usw.: sofort weiter (läuft für jedes Ereignis)
         t = ev.type()
+        if t == self.PRESS:
+            LAST_INPUT[0] = time.monotonic()
         if t not in (self.PRESS, self.MOVE, self.RELEASE) or len(self.pages) < 2:
             return False
         if not isinstance(obj, QWidget) or not self.isVisible():
@@ -3972,6 +4500,9 @@ class SwipePager(QWidget):
             self._press = None
             if ev.button() != LEFT_BUTTON:
                 return False
+            if self.layer.active():
+                self.layer.finish_now()     # Finger während der Animation: sofort am Ziel
+            self._prewarm.stop()
             w = obj
             while w is not None and w is not self:
                 if isinstance(w, (QSlider, QLineEdit)):
@@ -3994,8 +4525,20 @@ class SwipePager(QWidget):
                     self.anim.stop()
                     self._relayout()
                     self._cancel_press()
+                    if self.smooth:
+                        self._begin(self.index)
+                        self._off = float(dx)
+                        self._ensure_side(-1 if dx > 0 else 1)
+                        self.layer.hold(self.rect(), self._draw)
                 else:
                     return False
+            if self.smooth:
+                w = self.width()
+                self._off = float(max(-w, min(w, dx)))
+                if self._off:
+                    self._ensure_side(-1 if self._off > 0 else 1)
+                self.layer.update()
+                return True
             self._place_wrap(dx)
             self.strip.move(int(-(self.index + 1) * self.width() + dx), 0)
             self.moved.emit()
@@ -4008,13 +4551,91 @@ class SwipePager(QWidget):
             return False
         speed = dx / max(0.01, time.time() - self._t0)
         w = self.width()
+        n = len(self.pages)
         if dx < -w * 0.18 or speed < -700:
-            self.go(self.index + 1, +1)
+            step = 1
         elif dx > w * 0.18 or speed > 700:
-            self.go(self.index - 1, -1)
+            step = -1
         else:
-            self.go(self.index, 0)
+            step = 0
+        if self.smooth and self.layer.active():
+            if step:
+                self._ensure_side(step)
+            self._settle_to((self.index + step) % n, -step * w)
+        else:
+            self.go(self.index + step, step)
         return False   # der Knopf bekommt das Loslassen, ist aber nicht mehr gedrückt → kein Klick
+
+
+class SlideStack(QStackedWidget):
+    """Seitenwechsel wie bei Handy-Apps: eine neue Seite fährt von rechts herein, zurück zur
+    Startseite fährt sie nach rechts hinaus. Bewegt werden nur Bilder der beiden Seiten."""
+
+    def __init__(self, parent=None, smooth=True):
+        super().__init__(parent)
+        self.smooth = bool(smooth)
+        self.home = None
+        self.layer = SnapshotLayer(self)
+        self._shadow = None
+        self._slow = set()             # Seiten, deren Abbild zu lange dauert: ohne Animation
+        self._strikes = {}
+
+    def _edge(self):
+        if self._shadow is None or self._shadow.height() != self.height():
+            self._shadow = _edge_shadow(self.height())
+        return self._shadow
+
+    def setCurrentWidget(self, widget):  # noqa: N802 (Qt-Name)
+        old = self.currentWidget()
+        self.layer.finish_now()
+        if (old is widget or widget is None or old is None or not self.smooth or not self.isVisible()
+                or self.width() <= 0 or id(old) in self._slow or id(widget) in self._slow):
+            super().setCurrentWidget(widget)
+            return
+        t0 = time.monotonic()
+        try:
+            old_pm = render_widget(old, WINDOW_BG, live=True)
+        except Exception:  # noqa: BLE001
+            log_error("Seitenwechsel")
+            old_pm = None
+        t1 = time.monotonic()
+        super().setCurrentWidget(widget)
+        if old_pm is None:
+            return
+        try:
+            if widget.size() != self.size():
+                widget.setGeometry(self.rect())          # Seite war noch nie zu sehen
+            new_pm = render_widget(widget, WINDOW_BG)
+        except Exception:  # noqa: BLE001
+            log_error("Seitenwechsel")
+            return
+        slow = [page for page, took in ((old, t1 - t0), (widget, time.monotonic() - t1)) if took > 0.2]
+        for page in slow:            # zweimal zu langsam abgebildet: künftig sofort umschalten
+            self._strikes[id(page)] = self._strikes.get(id(page), 0) + 1
+            if self._strikes[id(page)] >= 2:
+                self._slow.add(id(page))
+        if slow or not (snapshot_ok(old_pm) and snapshot_ok(new_pm)):
+            return
+        back = widget is self.home
+        w, h = self.width(), self.height()
+        shadow = self._edge()
+
+        def draw(p, t):
+            if back:     # alte Seite fährt nach rechts hinaus, darunter die Startseite
+                under, over = new_pm, old_pm
+                x_under, x_over = int(-w * 0.28 * (1 - t)), int(w * t)
+                dim = 1 - t
+            else:        # neue Seite fährt von rechts herein, die alte weicht etwas nach links
+                under, over = old_pm, new_pm
+                x_under, x_over = int(-w * 0.28 * t), int(w * (1 - t))
+                dim = t
+            p.drawPixmap(x_under, 0, under)
+            if x_over > 0:
+                p.fillRect(QRect(0, 0, x_over, h), QColor(0, 0, 0, int(105 * dim)))
+                p.drawPixmap(x_over - shadow.width(), 0, shadow)
+            p.drawPixmap(x_over, 0, over)
+
+        self.layer.play(self.rect(), draw, duration=260 if back else 300, curve="OutCubic")
 
 
 class PageDots(QWidget):
@@ -4347,11 +4968,18 @@ class HomePage(QWidget):
         self.setAttribute(WA_STYLED_BG, True)
         self.setStyleSheet("#homepage { background: #05080c; }")
 
-        self.pager = SwipePager(self)
+        self.pager = SwipePager(self, smooth=cfg.get("smooth_transitions", True))
+        self.pager.bg = QColor("#05080c")
         self.pager.index_changed.connect(self._index_changed)
         self.pager.moved.connect(self._place_overlays)
+        self.pager.heading.connect(lambda i: self.dots.set_state(len(self.pager.pages), i))
+        self.pager.snap_started.connect(self._snap_started)
+        self.pager.snap_ended.connect(self._place_overlays)
+        self.pager.decorate = self._decorate
+        self._deco = None
         self.dashboard = DashboardPage(cfg)
         self.dashboard.persistent = True
+        self.pager.live_pages = {self.dashboard}
 
         # Kopfzeile (nur auf den App-Seiten)
         self.header = QWidget(self)
@@ -4449,10 +5077,36 @@ class HomePage(QWidget):
         self.header.setGeometry(x, 0, w, self.HEADER_H)
         self.dots.setGeometry(0, h - self.DOTS_H, w, self.DOTS_H)
         self.media.setGeometry(10 + x, h - self.DOTS_H - self.MEDIA_H - 2, w - 20, self.MEDIA_H)
-        self.header.setVisible(off is not None)
-        self.media.setVisible(off is not None and self.media.has_media)
+        if self.pager.layer.active():
+            self.header.hide()              # während des Übergangs zeichnet der Übergang sie mit
+            self.media.hide()
+        else:
+            self.header.setVisible(off is not None)
+            self.media.setVisible(off is not None and self.media.has_media)
         for wdg in (self.header, self.media, self.dots):
             wdg.raise_()
+
+    def _snap_started(self):
+        """Kopfzeile und Musik-Leiste fahren beim Wischen mit den App-Seiten mit – als Bild."""
+        self.header.setGeometry(0, 0, self.width(), self.HEADER_H)
+        self.media.setGeometry(10, self.height() - self.DOTS_H - self.MEDIA_H - 2, self.width() - 20, self.MEDIA_H)
+        self._deco = (render_widget(self.header),
+                      render_widget(self.media) if self.media.has_media else None)
+        self.header.hide()
+        self.media.hide()
+
+    def _decorate(self, p, placed):
+        if not self._deco:
+            return
+        dash = self.dashboard if self.has_dashboard else None
+        apps = [x for page, x in placed if page is not dash]
+        if not apps:
+            return                          # nur die Startseite zu sehen: keine Kopfzeile
+        x = apps[0] if any(page is dash for page, _x in placed) else 0
+        hdr, med = self._deco
+        p.drawPixmap(x, 0, hdr)
+        if med is not None:
+            p.drawPixmap(x + 10, self.height() - self.DOTS_H - self.MEDIA_H - 2, med)
 
     def _index_changed(self, index):
         self.dots.set_state(len(self.pager.pages), index)
@@ -4727,6 +5381,8 @@ class WebArea(QWidget):
         self.float_kb.setParent(self)
         self.float_kb.setFixedSize(44, 44)
         self.float_kb.clicked.connect(self.toggle_keyboard)
+        for floating in (self.float_home, self.float_kb):
+            floating.setProperty("td_float", True)      # in Übergangsbildern über dem Browser zeichnen
         self.float_home.hide()
         self.float_kb.hide()
         self.kiosk = False
@@ -5806,7 +6462,7 @@ class SpotifyPage(QWidget):
         side = max(120, min(int(self.height() - 52 - 62), int(self.width() * 0.42)))
         self.cover.setFixedSize(side, side)
         if self.shelf.isVisible() and not self.shelf._closing:
-            self.shelf.anim.stop()
+            self.shelf.finish_anim()
             self.shelf.setGeometry(self._shelf_rect())
 
     def _draw_cover(self):
@@ -8344,43 +9000,106 @@ class PinPad(QWidget):
 class SplashOverlay(QWidget):
     """Startanimation: die vier Kacheln des App-Bilds springen herein, ein Fingertipp auf der
     grünen Kachel, dann der Schriftzug – danach blendet alles weich zur Startseite aus.
-    Gezeichnet mit QPainter (leicht für den Pi), ein Tipp überspringt sie."""
+    Flüssig auch auf dem Pi:
+    * Sie läuft erst los, wenn die App fertig aufgebaut ist (vorher steht ein ruhiges Bild).
+    * Kacheln und Schrift werden einmal vorgezeichnet und dann nur noch verschoben.
+    * Sie ist deckend: die Startseite darunter wird erst zum Ausblenden einmal abgebildet,
+      statt bei jedem Bild mitgezeichnet zu werden.
+    Ein Tipp überspringt sie."""
     finished = pyqtSignal()
     DURATION = 1.9
+    FADE_AT = 1.45
 
     TILES = (("#2dd4bf", "#0891b2"), ("#a78bfa", "#6366f1"), ("#fbbf24", "#f97316"), ("#a3e635", "#16a34a"))
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.t0 = 0.0
+        self.setAttribute(WA_OPAQUE_PAINT, True)
+        self.t0 = None                # None = ruhiges Startbild, Animation wartet
+        self.under_source = None      # liefert ein Bild der Startseite (fürs Ausblenden)
+        self._under = None
+        self._fresh = False           # Bild der Startseite kurz vor dem Ausblenden erneuert?
+        self._skip = False
         self._bg = None
+        self._prep = None             # vorgezeichnete Kacheln und Schrift
         self.timer = QTimer(self)
+        self.timer.setTimerType(PRECISE_TIMER)
         self.timer.timeout.connect(self._step)
         self.hide()
 
     def start(self):
+        """Sofort zeigen – als ruhiges Bild, bis play() die Animation startet."""
         self.setGeometry(self.parentWidget().rect())
-        self.t0 = time.monotonic()
         self.show()
         self.raise_()
+        QTimer.singleShot(8000, self._failsafe)
+
+    def _failsafe(self):
+        """Sicherheitsnetz: nie dauerhaft vor der App stehen bleiben."""
+        if not alive(self) or not self.isVisible():
+            return
+        if self.t0 is None:
+            self.play()
+        elif not self.timer.isActive():
+            self.stop()
+
+    def play(self):
+        if self.t0 is not None or not self.isVisible():
+            return
+        self._prepare()
+        self._grab_under()            # das erste Abbilden der Startseite ist teuer – jetzt, solange alles still steht
+        self.t0 = time.monotonic()
+        if self._skip:
+            self.t0 -= self.FADE_AT   # angetippt: gleich weich ausblenden
         self.timer.start(16)
+        self.update()
+
+    def _elapsed(self):
+        return 0.0 if self.t0 is None else time.monotonic() - self.t0
 
     def _step(self):
-        if time.monotonic() - self.t0 >= self.DURATION:
+        t = self._elapsed()
+        if t >= self.DURATION:
             self.stop()
-        else:
-            self.update()
+            return
+        if t >= self.FADE_AT - 0.05 and not self._fresh:
+            # Kurz vor dem Ausblenden steht alles still: Startseite frisch abbilden (wegen der Uhr).
+            # Dauert das länger, wartet die Animation solange – statt danach zu springen.
+            started = time.monotonic()
+            self._fresh = True
+            self._grab_under()
+            self.t0 += time.monotonic() - started
+        self.update()
+
+    def _grab_under(self):
+        """Startseite abbilden – darüber wird ausgeblendet."""
+        pm = None
+        try:
+            if self.under_source is not None:
+                pm = self.under_source()
+        except Exception:  # noqa: BLE001
+            log_error("Startanimation")
+            pm = None
+        if pm is not None and not pm.isNull():
+            self._under = pm
+            self.setAttribute(WA_OPAQUE_PAINT, True)
+        elif not self._under:
+            self._under = False
+            self.setAttribute(WA_OPAQUE_PAINT, False)     # dann wie früher: die Seite scheint durch
 
     def stop(self):
         self.timer.stop()
         self.hide()
-        self._bg = None
+        self._bg = self._prep = self._under = None
         self.finished.emit()
         self.deleteLater()
 
     def mousePressEvent(self, event):
         event.accept()
-        self.t0 = min(self.t0, time.monotonic() - self.DURATION + 0.25)   # sofort ausblenden
+        if self.t0 is None:
+            self._skip = True                                   # noch im Startbild: gleich kurz ausblenden
+        else:
+            self.t0 = min(self.t0, time.monotonic() - self.FADE_AT)   # sofort weich ausblenden
 
     def mouseReleaseEvent(self, event):
         event.accept()
@@ -8416,46 +9135,103 @@ class SplashOverlay(QWidget):
         self._bg = pm
         return pm
 
-    def paintEvent(self, _event):
-        t = time.monotonic() - self.t0
+    def _prepare(self):
+        """Kacheln (mit Schatten und Glanz) und Schriftzug einmal fertig zeichnen."""
         w, h = self.width(), self.height()
-        fade_out = max(0.0, min(1.0, (t - 1.45) / 0.45))          # 1.45 s → 1.9 s ausblenden
-        p = QPainter(self)
-        p.setRenderHint(ANTIALIAS)
-        p.setOpacity(1 - fade_out ** 2)          # Hintergrund sofort deckend: nichts scheint durch
-        p.drawPixmap(0, 0, self._background())
-        p.setOpacity(1 - fade_out ** 2)
-
-        size = min(w, h) * 0.42 * (1 + 0.08 * fade_out)            # beim Ausblenden leicht größer
-        cx, cy = w / 2, h * 0.44
+        if self._prep is not None and self._prep["size"] == (w, h):
+            return self._prep
+        size = min(w, h) * 0.42
         gap = size * 0.08
         tw = (size - gap) / 2
         tr = tw * 0.24
+        pad = int(math.ceil(size * 0.04)) + 2
+        side = int(math.ceil(tw)) + 2 * pad
+        tiles = []
+        for c1, c2 in self.TILES:
+            pm = QPixmap(side, side)
+            pm.fill(TRANSPARENT)
+            p = QPainter(pm)
+            p.setRenderHint(ANTIALIAS)
+            x0 = y0 = pad
+            shadow = QPainterPath()
+            shadow.addRoundedRect(x0, y0 + size * 0.02, tw, tw, tr, tr)
+            p.fillPath(shadow, QColor(0, 0, 0, 90))
+            path = QPainterPath()
+            path.addRoundedRect(x0, y0, tw, tw, tr, tr)
+            g = QLinearGradient(x0, y0, x0 + tw, y0 + tw)
+            g.setColorAt(0, QColor(c1))
+            g.setColorAt(1, QColor(c2))
+            p.fillPath(path, QBrush(g))
+            gloss = QLinearGradient(0, y0, 0, y0 + tw / 2)
+            gloss.setColorAt(0, QColor(255, 255, 255, 95))
+            gloss.setColorAt(1, QColor(255, 255, 255, 0))
+            p.setClipPath(path)
+            p.fillRect(QRect(int(x0), int(y0), int(tw) + 1, int(tw / 2) + 1), QBrush(gloss))
+            p.end()
+            tiles.append(pm)
+        # Schriftzug mit Versionszeile
+        th = int(min(w, h) * 0.11)
+        text = QPixmap(max(1, w), max(1, int(th * 1.45)))
+        text.fill(TRANSPARENT)
+        p = QPainter(text)
+        p.setRenderHint(ANTIALIAS)
+        f = QFont(self.font())
+        f.setPixelSize(int(min(w, h) * 0.085))
+        f.setBold(True)
+        try:
+            f.setLetterSpacing(_enum(QFont, "SpacingType", "PercentageSpacing"), 104)
+        except (AttributeError, TypeError):
+            pass
+        p.setFont(f)
+        p.setPen(QColor("white"))
+        p.drawText(QRect(0, 0, w, th), ALIGN_CENTER, "TouchDeck")
+        f2 = QFont(self.font())
+        f2.setPixelSize(int(min(w, h) * 0.032))
+        p.setFont(f2)
+        p.setPen(QColor(255, 255, 255, 130))
+        p.drawText(QRect(0, th, w, int(th * 0.45)), ALIGN_CENTER, f"Version {__version__}")
+        p.end()
+        self._prep = {"size": (w, h), "tiles": tiles, "pad": pad, "tw": tw, "text": text}
+        return self._prep
+
+    def paintEvent(self, _event):
+        w, h = self.width(), self.height()
+        p = QPainter(self)
+        if self.t0 is None:                       # ruhiges Startbild
+            p.drawPixmap(0, 0, self._background())
+            p.end()
+            return
+        t = self._elapsed()
+        fade_out = max(0.0, min(1.0, (t - self.FADE_AT) / (self.DURATION - self.FADE_AT)))
+        under = self._under
+        if under and under.size() != self.size():
+            under = None
+        if fade_out > 0 and under:
+            p.drawPixmap(0, 0, under)
+        alpha = 1 - fade_out ** 2
+        p.setOpacity(alpha)
+        p.drawPixmap(0, 0, self._background())
+        prep = self._prepare()
+        p.setRenderHint(ANTIALIAS)
+        p.setRenderHint(SMOOTH_PIXMAP)
+
+        size = min(w, h) * 0.42 * (1 + 0.08 * fade_out)            # beim Ausblenden leicht größer
+        grow = size / (min(w, h) * 0.42)
+        cx, cy = w / 2, h * 0.44
+        gap = size * 0.08
+        tw = (size - gap) / 2
         x0, y0 = cx - size / 2, cy - size / 2
-        for i, (c1, c2) in enumerate(self.TILES):
+        for i, pm in enumerate(prep["tiles"]):
             k = self._spring((t - 0.12 - i * 0.09) / 0.55)
             if k <= 0:
                 continue
             tx = x0 + (i % 2) * (tw + gap) + tw / 2
             ty = y0 + (i // 2) * (tw + gap) + tw / 2
-            s = tw * (0.55 + 0.45 * k)
-            p.save()
-            p.setOpacity(p.opacity() * min(1.0, k * 1.6))
-            shadow = QPainterPath()
-            shadow.addRoundedRect(tx - s / 2, ty - s / 2 + size * 0.02, s, s, tr, tr)
-            p.fillPath(shadow, QColor(0, 0, 0, 90))
-            path = QPainterPath()
-            path.addRoundedRect(tx - s / 2, ty - s / 2, s, s, tr, tr)
-            g = QLinearGradient(tx - s / 2, ty - s / 2, tx + s / 2, ty + s / 2)
-            g.setColorAt(0, QColor(c1))
-            g.setColorAt(1, QColor(c2))
-            p.fillPath(path, QBrush(g))
-            gloss = QLinearGradient(0, ty - s / 2, 0, ty)
-            gloss.setColorAt(0, QColor(255, 255, 255, 95))
-            gloss.setColorAt(1, QColor(255, 255, 255, 0))
-            p.setClipPath(path)
-            p.fillRect(QRect(int(tx - s / 2), int(ty - s / 2), int(s) + 1, int(s / 2) + 1), QBrush(gloss))
-            p.restore()
+            scale = (0.55 + 0.45 * k) * grow                       # bezogen auf das vorgezeichnete Bild
+            full = pm.width() * scale
+            p.setOpacity(alpha * min(1.0, k * 1.6))
+            p.drawPixmap(QRectF(tx - full / 2, ty - full / 2, full, full), pm, QRectF(pm.rect()))
+        p.setOpacity(alpha)
 
         # Fingertipp auf der grünen Kachel: Punkt drückt, Ringe laufen nach außen
         tap = (t - 0.72) / 0.6
@@ -8475,7 +9251,6 @@ class SplashOverlay(QWidget):
                 p.setPen(pen)
                 p.setBrush(QBrush())
                 p.drawEllipse(QPointF(fx, fy), tw * rr * k, tw * rr * k)
-            # ein Ring läuft weiter über die Kachel hinaus und verblasst
             far = min(1.0, max(0.0, tap - 0.1))
             if 0 < far < 1:
                 pen = QPen(QColor(255, 255, 255, int(120 * (1 - far))))
@@ -8483,28 +9258,13 @@ class SplashOverlay(QWidget):
                 p.setPen(pen)
                 p.drawEllipse(QPointF(fx, fy), tw * (0.4 + 1.4 * far), tw * (0.4 + 1.4 * far))
 
-        # Schriftzug
+        # Schriftzug (fertiges Bild, gleitet von unten hinein)
         txt = min(1.0, max(0.0, (t - 0.85) / 0.4))
         if txt > 0:
             ease = 1 - (1 - txt) ** 3
-            f = QFont(self.font())
-            f.setPixelSize(int(min(w, h) * 0.085))
-            f.setBold(True)
-            try:
-                f.setLetterSpacing(_enum(QFont, "SpacingType", "PercentageSpacing"), 104)
-            except (AttributeError, TypeError):
-                pass
-            p.setFont(f)
-            p.setOpacity((1 - fade_out ** 2) * ease)
+            p.setOpacity(alpha * ease)
             ty = int(cy + size / 2 + min(w, h) * 0.05 + (1 - ease) * 18)
-            th = int(min(w, h) * 0.11)
-            p.setPen(QColor("white"))
-            p.drawText(QRect(0, ty, w, th), ALIGN_CENTER, "TouchDeck")
-            f2 = QFont(self.font())
-            f2.setPixelSize(int(min(w, h) * 0.032))
-            p.setFont(f2)
-            p.setPen(QColor(255, 255, 255, 130))
-            p.drawText(QRect(0, ty + th, w, int(th * 0.45)), ALIGN_CENTER, f"Version {__version__}")
+            p.drawPixmap(0, ty, prep["text"])
         p.end()
 
 
@@ -8599,7 +9359,12 @@ class MainWindow(QMainWindow):
     def __init__(self, cfg):
         super().__init__()
         self.cfg = cfg
+        SMOOTH_UI[0] = bool(cfg.get("smooth_transitions", True))
         self._closing = False
+        self._resized_at = time.monotonic()
+        self._startup_done = False
+        self._startup_wait = 0
+        self._warm_tries = 0
         self.procs = set()
         self.children_procs = []
         self.setWindowTitle("TouchDeck")
@@ -8612,10 +9377,11 @@ class MainWindow(QMainWindow):
         self.setCentralWidget(central)
         lay = QVBoxLayout(central)
         lay.setContentsMargins(0, 0, 0, 0)
-        self.stack = QStackedWidget()
+        self.stack = SlideStack(smooth=cfg.get("smooth_transitions", True))
         lay.addWidget(self.stack)
 
         self.home = HomePage(cfg)
+        self.stack.home = self.home
         self.web = WebArea(cfg.get("web_zoom", 0.8))
         self.editor = EditorPage(self.logos)
         self.spotify = SpotifyClient(self)
@@ -8665,8 +9431,11 @@ class MainWindow(QMainWindow):
         self.prompt = TextPrompt(central)
         self.toast_lbl = Toast(central)
         self.sleep_cover = SleepOverlay(central)          # liegt über allem
+        self.splash = None
         if self.cfg.get("splash", True) and "--no-splash" not in sys.argv:
             self.splash = SplashOverlay(central)
+            self.splash.under_source = lambda: render_widget(self.stack, WINDOW_BG)
+            self.splash.finished.connect(self._after_splash)
             QTimer.singleShot(0, self.splash.start)
         self.display = DisplayPower(self)
         self.sleeping = False
@@ -8679,10 +9448,8 @@ class MainWindow(QMainWindow):
         self._reaper.timeout.connect(self._reap)
         self._reaper.start(5000)
 
-        QTimer.singleShot(3000, self._fetch_missing_logos)    # Netz erst nach dem Start
         if not cfg.get("auto_images_done"):
             self.logos.index_changed.connect(self._auto_images)
-            QTimer.singleShot(200, self.logos.ensure_index)
 
         # Musik-Leiste
         self.mpris_state = ("", "", "")
@@ -8716,23 +9483,66 @@ class MainWindow(QMainWindow):
         self._media_timer = QTimer(self)
         self._media_timer.timeout.connect(self._poll_media)
         self._media_timer.start(1000)
-        QTimer.singleShot(400, self._refresh_dashboard_weather)
         self.home.media.action.connect(self._media_action)
         if self.spotify.logged_in:
-            QTimer.singleShot(1000, self.spotify.refresh_state)
             self._page_changed(0)
         self.spotify.login_changed.connect(lambda _ok: self._page_changed(0))
         self.spotify.playing_changed.connect(self._spotify_interval)
-        if cfg.get("media_bar", True):
-            QTimer.singleShot(300, self.media.start)
 
-        # Live-Widgets starten
-        QTimer.singleShot(100, self.hub.sync)
-        QTimer.singleShot(150, lambda: self._page_changed(0))
+        # Live-Widgets, Wetter, Musik usw. starten – mit Startanimation erst, wenn das ruhige
+        # Startbild zu sehen ist; die Animation läuft danach ungestört (siehe _startup)
+        QTimer.singleShot(60 if self.splash is not None else 0, self._startup)
 
-        # Browser-Teil kurz nach dem Start im Hintergrund vorladen
-        if cfg.get("preload_web", True):
-            QTimer.singleShot(700, self.web.warmup)
+    def _startup(self):
+        """Alles anstoßen, was beim Start Zeit kostet – und erst danach die Startanimation laufen
+        lassen. Früher lief beides gleichzeitig und die Animation blieb auf dem Pi hängen."""
+        if self._startup_done:
+            return
+        splash = self.splash if alive(self.splash) else None
+        if splash is not None and time.monotonic() - self._resized_at < 0.15 and self._startup_wait < 12:
+            self._startup_wait += 1                      # Fenstergröße steht noch nicht fest (Vollbild)
+            QTimer.singleShot(60, self._startup)
+            return
+        self._startup_done = True
+        if self.home._rebuild_timer.isActive():          # Kacheln jetzt anordnen, nicht mitten in der Animation
+            self.home._rebuild_timer.stop()
+            self.home.rebuild()
+        self.hub.sync()
+        self._page_changed(0)
+        if self.cfg.get("media_bar", True):
+            self.media.start()
+        self._refresh_dashboard_weather()
+        if self.spotify.logged_in:
+            self.spotify.refresh_state()
+        if splash is not None:
+            QTimer.singleShot(0, splash.play)
+        else:
+            self._after_splash()
+
+    def _after_splash(self):
+        """Was warten kann, kommt erst, wenn die Startseite steht."""
+        UI_READY[0] = True
+        self.home.pager.prewarm(700)                     # Nachbarseiten fürs erste Wischen vorbereiten
+        QTimer.singleShot(2500, self._fetch_missing_logos)
+        if not self.cfg.get("auto_images_done"):
+            QTimer.singleShot(1500, self.logos.ensure_index)
+        if self.cfg.get("preload_web", True):
+            prefetch_webengine_files()                   # Bibliotheken im Hintergrund von der SD-Karte lesen
+            QTimer.singleShot(4000, self._idle_warmup)
+
+    def _idle_warmup(self):
+        """Browser-Teil vorladen, wenn gerade niemand tippt. Das Laden hält die Oberfläche auf dem Pi
+        kurz an – das soll nicht mitten im Wischen oder in einer Animation passieren."""
+        if self._closing or self.web._warm is not None or self.web.profile is not None:
+            return
+        busy = (time.monotonic() - LAST_INPUT[0] < 2.5
+                or bool(QApplication.mouseButtons() & LEFT_BUTTON)
+                or self.stack.layer.active() or self.home.pager.layer.active())
+        if busy and self._warm_tries < 20:
+            self._warm_tries += 1
+            QTimer.singleShot(1500, self._idle_warmup)
+            return
+        self.web.warmup()
 
     def _auto_images(self, error):
         """Einmalig: allen Buttons ohne Bild ein passendes Logo oder Symbol geben."""
@@ -9075,6 +9885,7 @@ class MainWindow(QMainWindow):
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
+        self._resized_at = time.monotonic()
         splash = getattr(self, "splash", None)
         if alive(splash) and splash.isVisible():
             splash.setGeometry(self.centralWidget().rect())
@@ -9380,6 +10191,13 @@ def _wipe_and_protect_web_data():
 
 ERROR_LOG = os.path.join(CACHE_DIR, "fehler.log")
 CRASH_LOG = os.path.join(CACHE_DIR, "absturz.log")
+
+
+def log_error(_where=""):
+    """Gerade abgefangenen Fehler ins Fehlerprotokoll schreiben – die App läuft weiter."""
+    etype, value, tb = sys.exc_info()
+    if etype is not None:
+        sys.excepthook(etype, value, tb)
 
 
 def install_error_log():
