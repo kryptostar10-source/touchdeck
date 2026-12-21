@@ -38,10 +38,10 @@ import subprocess
 import sys
 import time
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from urllib.parse import parse_qs, urlencode, urlparse
 
-__version__ = "3.2.0"
+__version__ = "3.3.0"
 
 # Touch-Gesten (Wischen/Zoomen) in Webseiten erlauben
 _flags = os.environ.get("QTWEBENGINE_CHROMIUM_FLAGS", "")
@@ -1226,6 +1226,205 @@ class EarnTile(Tile):
         p.end()
 
 
+class PrinterTile(Tile):
+    """Bambu-Drucker im Stil eines runden Status-Displays: schwarzer Grund, großer Fortschrittsring,
+    Restzeit, Schicht, Düse/Bett und AMS-Farben. Quadratisch = alles im Ring, breit = Ring links + Infos."""
+
+    STATE_COLORS = {"RUNNING": QColor(34, 197, 94), "PREPARE": QColor(56, 189, 248), "PAUSE": QColor(245, 158, 11),
+                    "FAILED": QColor(239, 68, 68), "FINISH": QColor(34, 197, 94)}
+
+    def __init__(self, icon, name, color, image="", edit_mode=False, parent=None):
+        super().__init__(icon, name, color, image, edit_mode, parent)
+        for lbl in (self.icon_lbl, self.name_lbl, self.sub_lbl):
+            lbl.hide()
+        self.info = None
+        self.title = name
+        self.status = ""
+
+    def _restyle(self):
+        self.setStyleSheet("QPushButton { background: transparent; border: none; }")
+        self.update()
+
+    def set_live(self, main, sub="", alert=None, icon_text=None):
+        self.live = True
+        self.status = sub or main
+        if alert is not None:
+            self.alert = alert
+        self.update()
+
+    def set_printer(self, info):
+        self.info = info
+        self.update()
+
+    def resizeEvent(self, event):
+        QPushButton.resizeEvent(self, event)
+
+    def _font(self, px, bold=True):
+        f = QFont(self.font())
+        f.setPixelSize(max(9, int(px)))
+        f.setBold(bold)
+        return f
+
+    def _text(self, p, rect, text, px, color, align=ALIGN_CENTER, bold=True, min_px=9):
+        f = self._font(px, bold)
+        fm = QFontMetrics(f)
+        while fm.horizontalAdvance(text) > rect.width() and f.pixelSize() > min_px:
+            f.setPixelSize(f.pixelSize() - 1)
+            fm = QFontMetrics(f)
+        p.setFont(f)
+        p.setPen(color)
+        p.drawText(rect, align, fm.elidedText(text, _enum(Qt, "TextElideMode", "ElideRight"), rect.width()))
+
+    def _ring(self, p, cx, cy, r, frac, color, width):
+        cap = _enum(Qt, "PenCapStyle", "RoundCap")
+        track = QPen(QColor(255, 255, 255, 34))
+        track.setWidthF(width)
+        p.setPen(track)
+        p.setBrush(QBrush())
+        rect = QRect(int(cx - r), int(cy - r), int(2 * r), int(2 * r))
+        p.drawEllipse(rect)
+        if frac > 0:
+            pen = QPen(color)
+            pen.setWidthF(width)
+            pen.setCapStyle(cap)
+            p.setPen(pen)
+            p.drawArc(rect, 90 * 16, -int(360 * 16 * min(1.0, frac)))
+
+    def _trays(self, p, x, y, w, size, trays):
+        if not trays:
+            return
+        gap = max(4, size * 0.45)
+        total = len(trays) * size + (len(trays) - 1) * gap
+        if total > w:
+            size = max(8, (w - (len(trays) - 1) * 4) / len(trays))
+            gap = 4
+            total = len(trays) * size + (len(trays) - 1) * gap
+        sx = x + (w - total) / 2
+        for i, t in enumerate(trays):
+            cx = sx + i * (size + gap)
+            path = QPainterPath()
+            path.addRoundedRect(cx, y, size, size, size * 0.3, size * 0.3)
+            col = QColor(t["color"]) if t.get("color") else QColor(70, 70, 70)
+            p.fillPath(path, col)
+            pen = QPen(QColor(255, 255, 255, 235) if t.get("active") else QColor(255, 255, 255, 50))
+            pen.setWidthF(2.4 if t.get("active") else 1)
+            p.setPen(pen)
+            p.setBrush(QBrush())
+            p.drawPath(path)
+
+    def paintEvent(self, _event):
+        p = QPainter(self)
+        p.setRenderHint(ANTIALIAS)
+        w, h = self.width(), self.height()
+        bg = QPainterPath()
+        bg.addRoundedRect(1, 1, w - 2, h - 2, 16, 16)
+        p.fillPath(bg, QColor(6, 8, 12))
+        if self.isDown():
+            p.fillPath(bg, QColor(255, 255, 255, 25))
+        if self.edit_mode:
+            pen = QPen(QColor(255, 255, 255, 220))
+            pen.setWidth(3)
+            pen.setStyle(_enum(Qt, "PenStyle", "DashLine"))
+            p.setPen(pen)
+            p.drawPath(bg)
+
+        info = self.info or {}
+        state = info.get("state", "")
+        printing = state in ("RUNNING", "PAUSE", "PREPARE")
+        frac = (info.get("percent") or 0) / 100 if (printing or state == "FINISH") else 0
+        if state == "FINISH":
+            frac = 1.0
+        col = self.STATE_COLORS.get(state, QColor(148, 163, 184))
+        if state == "FAILED" and not info.get("problem"):
+            col = QColor(148, 163, 184)          # abgebrochen: grau statt rot
+        white, dim = QColor(255, 255, 255), QColor(255, 255, 255, 150)
+        if not info.get("online") and not state:
+            state_text = info.get("error") or self.status or "offline"
+        else:
+            state_text = info.get("state_text") or self.status
+        pct = f"{info['percent']:.0f} %" if printing and info.get("percent") is not None else \
+            ("100 %" if state == "FINISH" else "")
+        rem = info.get("remaining")
+        rem_txt = _fmt_duration(rem * 60) if printing and rem else ""
+        done_at = (datetime.now() + timedelta(minutes=rem)).strftime("%H:%M") if printing and rem else ""
+        layer = ""
+        if printing and info.get("layers"):
+            layer = f"Schicht {info.get('layer') or 0} / {info['layers']}"
+        noz, bed = info.get("nozzle"), info.get("bed")
+        noz_txt = f"{noz:.0f}°" if noz is not None else "–"
+        bed_txt = f"{bed:.0f}°" if bed is not None else "–"
+        trays = info.get("trays") or []
+        name = info.get("file") or self.title
+
+        if w >= 1.45 * h:
+            # breit: Ring links, Infos rechts
+            pad = max(8, int(h * 0.07))
+            r = (h - 2 * pad) / 2
+            ring_w = max(5, r * 0.13)
+            cx, cy = pad + r, h / 2
+            self._ring(p, cx, cy, r - ring_w / 2, frac, col, ring_w)
+            inner = int((r - ring_w) * 1.5)
+            self._text(p, QRect(int(cx - inner / 2), int(cy - r * 0.42), inner, int(r * 0.5)),
+                       pct or "🖨", r * 0.36, white)
+            self._text(p, QRect(int(cx - inner / 2), int(cy + r * 0.08), inner, int(r * 0.3)),
+                       state_text, r * 0.17, col if state else dim, bold=False)
+            x0 = int(pad * 2 + 2 * r)
+            cw = w - x0 - pad
+            line = max(14, int(h * 0.13))
+            y = pad
+            left = _enum(Qt, "AlignmentFlag", "AlignLeft") | _enum(Qt, "AlignmentFlag", "AlignVCenter")
+            self._text(p, QRect(x0, y, cw, line), name, line * 0.8, dim, left, bold=False)
+            y += line + 2
+            big = rem_txt or state_text
+            self._text(p, QRect(x0, y, cw, int(line * 1.7)), big, line * 1.45, white, left)
+            y += int(line * 1.7)
+            sub = " · ".join(t for t in (f"fertig {done_at}" if done_at else "", layer) if t)
+            if sub:
+                self._text(p, QRect(x0, y, cw, line), sub, line * 0.78, dim, left, bold=False)
+                y += line + 2
+            self._text(p, QRect(x0, y, cw, line), f"🔥 Düse {noz_txt}   ▤ Bett {bed_txt}", line * 0.78, white,
+                       left, bold=False)
+            y += line + max(4, int(line * 0.4))
+            if trays and y + line * 0.9 <= h - pad + 2:
+                size = min(line * 0.9, h - pad - y)
+                total = len(trays) * size + (len(trays) - 1) * size * 0.45
+                self._trays(p, x0, y, min(cw, total), size, trays)
+        else:
+            # quadratisch/hoch: rundes Display wie ein Status-Puck
+            d = min(w, h) - 10
+            r = d / 2
+            cx, cy = w / 2, h / 2
+            disc = QPainterPath()
+            disc.addEllipse(cx - r, cy - r, d, d)
+            p.fillPath(disc, QColor(0, 0, 0))
+            ring_w = max(5, r * 0.075)
+            self._ring(p, cx, cy, r - ring_w, frac, col, ring_w)
+            ir = r - ring_w * 2.2      # Innenradius
+            u = ir / 10                # Raster für Schrift und Abstände
+            self._text(p, QRect(int(cx - ir * 0.7), int(cy - ir * 0.86), int(ir * 1.4), int(u * 3.2)),
+                       pct or "–", u * 2.6, white)
+            self._text(p, QRect(int(cx - ir * 0.75), int(cy - ir * 0.5), int(ir * 1.5), int(u * 1.8)),
+                       state_text, u * 1.35, col if state else dim, bold=False)
+            # Mitte: AMS-Farben oder Druckername
+            if trays:
+                self._trays(p, cx - ir * 0.62, cy - u * 1.1, ir * 1.24, u * 2.2, trays)
+            else:
+                self._text(p, QRect(int(cx - ir * 0.6), int(cy - u * 1.1), int(ir * 1.2), int(u * 2.2)),
+                           self.title, u * 1.4, dim, bold=False)
+            # links Düse, rechts Bett
+            self._text(p, QRect(int(cx - ir * 0.98), int(cy + u * 1.6), int(ir * 0.9), int(u * 1.9)),
+                       f"🔥 {noz_txt}", u * 1.45, white)
+            self._text(p, QRect(int(cx + ir * 0.08), int(cy + u * 1.6), int(ir * 0.9), int(u * 1.9)),
+                       f"▤ {bed_txt}", u * 1.45, white)
+            if layer:
+                self._text(p, QRect(int(cx - ir * 0.7), int(cy + u * 3.8), int(ir * 1.4), int(u * 1.7)),
+                           layer, u * 1.25, dim, bold=False)
+            if rem_txt:
+                self._text(p, QRect(int(cx - ir * 0.62), int(cy + u * 5.8), int(ir * 1.24), int(u * 2.2)),
+                           f"⏱ {rem_txt}", u * 1.6, QColor(56, 189, 248))
+        p.end()
+
+
 # ---------------------------------------------------------------------------
 # Bildschirmtastatur
 # ---------------------------------------------------------------------------
@@ -1790,7 +1989,7 @@ class EditorPage(QWidget):
          "logo-portainer.png"),
         ("Proxmox erreichbar?", "check", "IP-ADRESSE:8006", "1x1", "#15803d", "logo-proxmox.png"),
         ("Pomodoro 25 min", "timer", "25", "1x1", "#be123c", "builtin:clock-outline"),
-        ("Bambu Lab A1", "printer", "IP-ADRESSE SERIENNUMMER ZUGANGSCODE", "2x1", "#0f766e",
+        ("Bambu Lab A1", "printer", "IP-ADRESSE SERIENNUMMER ZUGANGSCODE", "2x2", "#0f766e",
          "logo-bambu-lab.png"),
         ("EarnWatch", "earnwatch", "https://earnwatch.DEIN-TAILNET.ts.net SCHLÜSSEL", "2x1", "#15803d",
          "builtin:earnwatch"),
@@ -3322,7 +3521,7 @@ class HomePage(QWidget):
                     tile = Tile("＋", "Neu", "#334155", edit_mode=True)
                     tile.tapped.connect(self.add_requested.emit)
                 else:
-                    cls = EarnTile if item.get("type") == "earnwatch" else Tile
+                    cls = {"earnwatch": EarnTile, "printer": PrinterTile}.get(item.get("type"), Tile)
                     tile = cls(item.get("icon"), item.get("name", ""), item.get("color"),
                                image=item.get("image", ""), edit_mode=self.edit_mode)
                     tile.tapped.connect(lambda b=item: self.tile_tapped.emit(b))
@@ -4807,6 +5006,7 @@ class MiniMqtt(QObject):
         self.sock.abort()
 
 
+PRINT_CANCELLED = 0x0300400C   # „Printing was cancelled“
 PRINT_STATES = {"IDLE": "Bereit", "PREPARE": "Bereitet vor", "RUNNING": "Druckt",
                 "PAUSE": "Pausiert", "FINISH": "Fertig", "FAILED": "Fehler", "SLICING": "Slicen",
                 "INIT": "Startet"}
@@ -4914,7 +5114,13 @@ class BambuPrinter(QObject):
                 ok = str(report.get("result")).lower() == "success"
                 self.command_result.emit("✓ Befehl ausgeführt" if ok else
                                          "✗ Drucker hat den Befehl abgelehnt – Entwicklermodus an?")
-            self.state.update({k: v for k, v in report.items() if k not in ("command", "sequence_id")})
+            new = {k: v for k, v in report.items() if k not in ("command", "sequence_id")}
+            old_ams = self.state.get("ams")
+            if isinstance(new.get("ams"), dict) and isinstance(old_ams, dict):
+                merged = dict(old_ams)
+                merged.update({k: v for k, v in new["ams"].items() if not (k == "ams" and not v)})
+                new["ams"] = merged
+            self.state.update(new)
             self.changed.emit()
 
     def command(self, cmd):
@@ -4934,10 +5140,25 @@ class BambuPrinter(QObject):
                 return float(s.get(key))
             except (TypeError, ValueError):
                 return None
+        try:
+            err = int(s.get("print_error") or 0)
+        except (TypeError, ValueError):
+            err = 0
+        # Nach einem abgebrochenen Druck meldet Bambu „FAILED“ (Fehlercode 0300-400C oder 0) –
+        # das ist kein echter Fehler, sondern bleibt nur bis zum nächsten Druck stehen.
+        problem = gstate == "FAILED" and err not in (0, PRINT_CANCELLED)
+        code = f"{err >> 16:04X}-{err & 0xFFFF:04X}" if problem else ""
+        hms = [h for h in (s.get("hms") or []) if isinstance(h, dict)]
+        if gstate == "FAILED":
+            text = f"Fehler {code}" if problem else "Abgebrochen"
+        else:
+            text = PRINT_STATES.get(gstate, gstate.title() if gstate else
+                                    ("Verbunden" if self.online else self.error))
         return {
             "state": gstate,
-            "state_text": PRINT_STATES.get(gstate, gstate.title() if gstate else
-                                           ("Verbunden" if self.online else self.error)),
+            "state_text": text,
+            "problem": problem or bool(hms) and gstate not in ("FINISH", "IDLE"),
+            "error_code": code, "hms": len(hms),
             "percent": num("mc_percent"),
             "remaining": num("mc_remaining_time"),
             "nozzle": num("nozzle_temper"), "nozzle_target": num("nozzle_target_temper"),
@@ -4945,7 +5166,38 @@ class BambuPrinter(QObject):
             "file": str(s.get("subtask_name") or s.get("gcode_file") or ""),
             "layer": s.get("layer_num"), "layers": s.get("total_layer_num"),
             "online": self.online, "error": self.error,
+            "trays": self._trays(),
         }
+
+    def _trays(self):
+        """AMS-Spulen (und externe Spule) als Liste: Farbe, Material, aktiv."""
+        ams = self.state.get("ams") if isinstance(self.state.get("ams"), dict) else {}
+        now = str(ams.get("tray_now", "255"))
+        out = []
+        for unit in ams.get("ams") or []:
+            if not isinstance(unit, dict):
+                continue
+            try:
+                uid = int(unit.get("id", 0))
+            except (TypeError, ValueError):
+                uid = 0
+            for tray in unit.get("tray") or []:
+                if not isinstance(tray, dict):
+                    continue
+                try:
+                    tid = int(tray.get("id", 0))
+                except (TypeError, ValueError):
+                    tid = 0
+                color = str(tray.get("tray_color") or "")
+                out.append({"color": "#" + color[:6] if len(color) >= 6 else "",
+                            "type": str(tray.get("tray_type") or ""),
+                            "active": now == str(uid * 4 + tid)})
+        vt = self.state.get("vt_tray")
+        if isinstance(vt, dict) and (vt.get("tray_type") or now == "254"):
+            color = str(vt.get("tray_color") or "")
+            out.append({"color": "#" + color[:6] if len(color) >= 6 else "", "type": str(vt.get("tray_type") or ""),
+                        "active": now == "254", "external": True})
+        return out
 
 
 # ---------------------------------------------------------------------------
@@ -5336,6 +5588,8 @@ class WidgetHub(QObject):
             tile.set_live(main, sub, alert, icon)
             if hasattr(tile, "set_earn"):
                 tile.set_earn(self.earn.get(bid))
+            if hasattr(tile, "set_printer") and bid in self.printers:
+                tile.set_printer(self.printers[bid].summary())
 
     def reapply(self):
         for btn in self.win.cfg.get("buttons", []):
@@ -5351,6 +5605,8 @@ class WidgetHub(QObject):
                 tile.set_live(*value)
             if hasattr(tile, "set_earn"):
                 tile.set_earn(self.earn.get(btn.get("id")))
+            if hasattr(tile, "set_printer") and btn.get("id") in self.printers:
+                tile.set_printer(self.printers[btn["id"]].summary())
         self._tick_fast(force=True)
 
     def set_visible(self, on):
@@ -5885,7 +6141,7 @@ class WidgetHub(QObject):
         else:
             sub = info["file"] if state in ("FINISH", "FAILED") and info["file"] else btn.get("name", "")
             self.set(bid, info["state_text"] + (" ✓" if state == "FINISH" else ""), sub,
-                     alert=state == "FAILED")
+                     alert=info["problem"])
         self.printer_changed.emit(bid)
 
 

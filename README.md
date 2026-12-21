@@ -30,7 +30,7 @@ Die Startseite zeigt wie [PhoneBox](https://github.com/ersinkoc/phonebox) Uhr, W
 | 🟢 **Erreichbar?** | ob ein Dienst antwortet (Webadresse oder IP:Port) – wird rot bei Ausfall | öffnet die Seite |
 | 🐳 **Docker** | laufende Container (dieser Pi oder per `ssh://` ein anderer Server) | Docker-Seite: Container starten, stoppen, neu starten |
 | ⏱ **Timer** | Countdown, z. B. Pomodoro 25 min | starten / stoppen |
-| 🖨️ **Bambu-Drucker** | Fortschritt, Restzeit, Düse und Bett | Druckerseite mit Pause, Abbrechen, Licht |
+| 🖨️ **Bambu-Drucker** | Status-Display mit großem Fortschrittsring: Prozent, Restzeit, Fertig-Uhrzeit, Schicht, Düse und Bett, AMS-Farben (aktive Spule umrandet). Quadratisch (2×2) rund wie ein Status-Puck, breit (2×1) mit Infos neben dem Ring | Druckerseite mit Pause, Abbrechen, Licht |
 | 🔗 **Tailscale** | wie viele deiner Geräte online sind und die Tailscale-IP des Pi – rot, wenn getrennt | Tailscale-Seite (siehe unten) |
 | 📈 **EarnWatch** | EarnWatch im Kleinformat: Guthaben gesamt, Einnahmen heute, Geräte online und die Tagessäulen der letzten Wochen – Hinweis bei Fehlern | öffnet EarnWatch in TouchDeck (siehe unten) |
 
