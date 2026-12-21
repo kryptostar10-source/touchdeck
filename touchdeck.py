@@ -41,7 +41,7 @@ import uuid
 from datetime import datetime, timedelta, timezone
 from urllib.parse import parse_qs, urlencode, urlparse
 
-__version__ = "3.4.0"
+__version__ = "3.5.0"
 
 # Touch-Gesten (Wischen/Zoomen) in Webseiten erlauben
 _flags = os.environ.get("QTWEBENGINE_CHROMIUM_FLAGS", "")
@@ -2596,11 +2596,255 @@ def fit_lines(label, text, sizes, max_lines, bold=True):
     return size, "\n".join(lines)
 
 
+def cover_accent(pm, fallback="#14b8a6"):
+    """Leuchtende Akzentfarbe aus einem Cover (Durchschnittsfarbe, kräftiger gemacht)."""
+    if pm is None or pm.isNull():
+        return QColor(fallback)
+    avg = pm.scaled(1, 1, _enum(Qt, "AspectRatioMode", "IgnoreAspectRatio"), SMOOTH).toImage().pixelColor(0, 0)
+    h, s, v, _a = avg.getHsv()
+    return QColor.fromHsv(max(0, h), min(255, max(90, s)), min(255, max(150, v)))
+
+
+class PlaylistCard(QAbstractButton):
+    """Eine Playlist: Cover mit runden Ecken, Name, Anzahl Titel. Grüner Rand = läuft gerade."""
+
+    def __init__(self, item, w, h, parent=None):
+        super().__init__(parent)
+        self.item = item
+        self.pm = None
+        self.current = False
+        self.setFixedSize(w, h)
+        self.setFocusPolicy(NO_FOCUS)
+
+    def set_pixmap(self, pm):
+        self.pm = pm
+        self.update()
+
+    def set_current(self, on):
+        if on != self.current:
+            self.current = on
+            self.update()
+
+    def paintEvent(self, _event):
+        p = QPainter(self)
+        p.setRenderHint(ANTIALIAS)
+        w, h = self.width(), self.height()
+        side = w - 8
+        x, y = 4, 4
+        path = QPainterPath()
+        path.addRoundedRect(x, y, side, side, 10, 10)
+        p.save()
+        p.setClipPath(path)
+        if self.pm is not None and not self.pm.isNull():
+            p.drawPixmap(x, y, self.pm.scaled(side, side, KEEP_ASPECT_EXPAND, SMOOTH))
+        else:
+            grad = QLinearGradient(x, y, x + side, y + side)
+            grad.setColorAt(0, QColor("#1db954"))
+            grad.setColorAt(1, QColor("#0f3d22"))
+            p.fillPath(path, QBrush(grad))
+            p.setPen(QColor(255, 255, 255, 220))
+            f = QFont(self.font())
+            f.setPixelSize(int(side * 0.36))
+            p.setFont(f)
+            p.drawText(x, y, side, side, int(_ival(ALIGN_CENTER)), "♫")
+        if self.isDown():
+            p.fillPath(path, QColor(0, 0, 0, 90))
+        p.restore()
+        if self.current:
+            pen = QPen(QColor("#1db954"))
+            pen.setWidthF(3)
+            p.setPen(pen)
+            p.setBrush(QBrush())
+            p.drawRoundedRect(x + 1, y + 1, side - 2, side - 2, 10, 10)
+            badge = QPainterPath()
+            r = max(10, side * 0.13)
+            badge.addEllipse(x + side - r * 2 - 4, y + side - r * 2 - 4, r * 2, r * 2)
+            p.fillPath(badge, QColor("#1db954"))
+            p.setPen(QColor("black"))
+            f = QFont(self.font())
+            f.setPixelSize(int(r))
+            p.setFont(f)
+            p.drawText(int(x + side - r * 2 - 4), int(y + side - r * 2 - 4), int(r * 2), int(r * 2),
+                       int(_ival(ALIGN_CENTER)), "▶")
+        name = str(self.item.get("name") or "")
+        f = QFont(self.font())
+        f.setPixelSize(13)
+        f.setBold(True)
+        p.setFont(f)
+        p.setPen(QColor("#1db954") if self.current else QColor("white"))
+        fm = QFontMetrics(f)
+        ty = y + side + 4
+        p.drawText(x, ty, side, 18, int(_ival(_enum(Qt, "AlignmentFlag", "AlignLeft"))),
+                   fm.elidedText(name, ELIDE_RIGHT, side))
+        total = self.item.get("total")
+        if total is not None and h - (ty + 18) >= 12:
+            f2 = QFont(self.font())
+            f2.setPixelSize(11)
+            p.setFont(f2)
+            p.setPen(QColor(255, 255, 255, 150))
+            p.drawText(x, ty + 17, side, 15, int(_ival(_enum(Qt, "AlignmentFlag", "AlignLeft"))),
+                       f"{total} Titel")
+        p.end()
+
+
+class PlaylistShelf(QFrame):
+    """Aufklappbare Playlist-Ablage: Kopfzeile mit Zuklappen, darunter scrollbares Raster."""
+    chosen = pyqtSignal(str)
+    close_requested = pyqtSignal()
+
+    def __init__(self, cell_w=104, parent=None):
+        super().__init__(parent)
+        self.setObjectName("plshelf")
+        self.cell_w = cell_w
+        self.items = []
+        self.cards = {}
+        self.current = ""
+        self._cols = 0
+        self.images = ImageLoader(self)
+        self.pixmaps = {}
+        self.anim = QPropertyAnimation(self, b"geometry", self)
+        self.anim.setDuration(240)
+        self.anim.setEasingCurve(_enum(QEasingCurve, "Type", "OutCubic"))
+        self._closing = False
+        self.anim.finished.connect(self._anim_done)
+        self.set_tint(QColor("#14b8a6"))
+
+        v = QVBoxLayout(self)
+        v.setContentsMargins(12, 8, 8, 8)
+        v.setSpacing(6)
+        head = QHBoxLayout()
+        self.title = plain_label("♫  Meine Playlists", "font-size: 17px; font-weight: 800; color: white;")
+        self.count = plain_label("", "font-size: 13px; color: rgba(255,255,255,150);")
+        head.addWidget(self.title)
+        head.addWidget(self.count)
+        head.addStretch(1)
+        close = touch_button("▾ Zuklappen", 34, "font-size: 14px; padding: 0 12px; border-radius: 17px;"
+                             " background: rgba(255,255,255,30); color: white;")
+        close.clicked.connect(self.close_requested.emit)
+        head.addWidget(close)
+        v.addLayout(head)
+        self.scroll = QScrollArea()
+        self.scroll.setWidgetResizable(True)
+        self.scroll.setFrameShape(NO_FRAME)
+        self.scroll.setHorizontalScrollBarPolicy(SCROLLBAR_OFF)
+        self.scroll.setVerticalScrollBarPolicy(SCROLLBAR_OFF)    # gescrollt wird mit dem Finger
+        self.scroll.setStyleSheet("QScrollArea, QScrollArea > QWidget > QWidget { background: transparent; }")
+        self.inner = QWidget()
+        self.grid = QGridLayout(self.inner)
+        self.grid.setContentsMargins(0, 0, 0, 0)
+        self.grid.setSpacing(4)
+        self.grid.setAlignment(ALIGN_TOP_LEFT)
+        self.scroll.setWidget(self.inner)
+        QScroller.grabGesture(self.scroll.viewport(), SCROLL_GESTURE)
+        v.addWidget(self.scroll, 1)
+        self.hide()
+
+    def set_tint(self, color):
+        dark = QColor(color).darker(330)
+        self.setStyleSheet(
+            "#plshelf { border-radius: 18px; border: 1px solid rgba(255,255,255,28);"
+            f" background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 {dark.name()}, stop:1 #070b12); }}")
+
+    def set_items(self, items):
+        out = []
+        for pl in items or []:
+            if not isinstance(pl, dict) or not pl.get("uri"):
+                continue
+            tracks = pl.get("tracks") if isinstance(pl.get("tracks"), dict) else pl.get("items")
+            total = tracks.get("total") if isinstance(tracks, dict) else None
+            out.append({"uri": pl["uri"], "name": pl.get("name", ""), "total": total,
+                        "image": _best_image(pl.get("images"), 160)})
+        self.items = out
+        self.count.setText(f"· {len(out)}" if out else "")
+        self._rebuild()
+        for it in out:
+            if it["image"] and it["image"] not in self.pixmaps:
+                self.images.get(it["image"], lambda pm, u=it["image"]: self._loaded(u, pm))
+
+    def _loaded(self, url, pm):
+        self.pixmaps[url] = pm
+        for card in self.cards.values():
+            if card.item.get("image") == url:
+                card.set_pixmap(pm)
+
+    def set_current(self, uri):
+        self.current = uri or ""
+        for key, card in self.cards.items():
+            card.set_current(key == self.current)
+
+    def _cols_for_width(self):
+        width = self.scroll.viewport().width() or self.width() - 20
+        return max(2, (width + 4) // (self.cell_w + 4))
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if self._cols_for_width() != self._cols:
+            self._rebuild()
+
+    def _rebuild(self):
+        for card in self.cards.values():
+            card.hide()
+            card.deleteLater()
+        self.cards = {}
+        while self.grid.count():
+            item = self.grid.takeAt(0)
+            if item.widget():
+                item.widget().deleteLater()
+        cols = self._cols = self._cols_for_width()
+        if not self.items:
+            lbl = plain_label("Playlists werden geladen …", "color: rgba(255,255,255,150); font-size: 15px;"
+                              " padding: 10px;")
+            self.grid.addWidget(lbl, 0, 0, 1, cols)
+            return
+        width = self.scroll.viewport().width() or self.width() - 20
+        cw = max(80, min(self.cell_w + 30, (width - 4 * (cols - 1)) // cols))
+        for i, it in enumerate(self.items):
+            card = PlaylistCard(it, cw, cw + 32)
+            card.set_pixmap(self.pixmaps.get(it["image"]))
+            card.set_current(it["uri"] == self.current)
+            card.clicked.connect(lambda _=False, u=it["uri"]: self.chosen.emit(u))
+            self.grid.addWidget(card, i // cols, i % cols)
+            self.cards[it["uri"]] = card
+
+    def name_of(self, uri):
+        return next((it["name"] for it in self.items if it["uri"] == uri), "Playlist")
+
+    # -- Ein- und Ausklappen -------------------------------------------------
+
+    def slide_open(self, rect):
+        self._closing = False
+        self.anim.stop()
+        start = QRect(rect.x(), rect.y() + rect.height(), rect.width(), 0) if not self.isVisible() else self.geometry()
+        self.setGeometry(start)
+        self.show()
+        self.raise_()
+        self.anim.setStartValue(start)
+        self.anim.setEndValue(rect)
+        self.anim.start()
+
+    def slide_close(self):
+        if not self.isVisible():
+            return
+        self._closing = True
+        self.anim.stop()
+        g = self.geometry()
+        self.anim.setStartValue(g)
+        self.anim.setEndValue(QRect(g.x(), g.y() + g.height(), g.width(), 0))
+        self.anim.start()
+
+    def _anim_done(self):
+        if self._closing:
+            self.hide()
+            self._closing = False
+
+
 class MediaCard(QFrame):
     """Große Medien-Karte: Cover, Titel, Fortschritt, Steuerung und Lautstärke."""
     action = pyqtSignal(str)
     volume_set = pyqtSignal(int)
     accent_changed = pyqtSignal(QColor)
+    playlists_requested = pyqtSignal()
+    playlist_chosen = pyqtSignal(str, str)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -2691,6 +2935,49 @@ class MediaCard(QFrame):
         self._tick.timeout.connect(self._update_progress)
         self._tick.start(500)
 
+        # Playlists zum Aufklappen (nur mit verbundenem Spotify)
+        self.pl_btn = touch_button("♫ Playlists", 32, "font-size: 13px; font-weight: 700; padding: 0 12px;"
+                                   " border-radius: 16px; background: rgba(255,255,255,34); color: white;")
+        self.pl_btn.setParent(self)
+        self.pl_btn.clicked.connect(self.toggle_shelf)
+        self.pl_btn.hide()
+        self.shelf = PlaylistShelf(92, self)
+        self.shelf.close_requested.connect(self.close_shelf)
+        self.shelf.chosen.connect(self._shelf_chosen)
+
+    def set_spotify(self, on):
+        self.pl_btn.setVisible(bool(on))
+        if not on:
+            self.close_shelf()
+        self._place_pl_btn()
+
+    def _place_pl_btn(self):
+        self.pl_btn.adjustSize()
+        self.pl_btn.move(self.width() - self.pl_btn.width() - 12, 12)
+        self.pl_btn.raise_()
+
+    def toggle_shelf(self):
+        if self.shelf.isVisible() and not self.shelf._closing:
+            self.close_shelf()
+        else:
+            self.playlists_requested.emit()
+            self.shelf.set_tint(self.accent)
+            self.shelf.slide_open(self.rect().adjusted(0, 0, 0, 0))
+
+    def close_shelf(self):
+        self.shelf.slide_close()
+
+    def set_playlists(self, items):
+        self.shelf.set_items(items)
+
+    def set_context(self, uri):
+        self.shelf.set_current(uri)
+
+    def _shelf_chosen(self, uri):
+        self.playlist_chosen.emit(uri, self.shelf.name_of(uri))
+        self.shelf.set_current(uri)
+        QTimer.singleShot(250, self.close_shelf)
+
     def _fit_texts(self):
         title, sub = self._texts
         size, text = fit_lines(self.title, title, (26, 22, 19, 17), 2)
@@ -2703,6 +2990,10 @@ class MediaCard(QFrame):
     def resizeEvent(self, event):
         super().resizeEvent(event)
         QTimer.singleShot(0, self._fit_texts)
+        self._place_pl_btn()
+        if self.shelf.isVisible() and not self.shelf._closing:
+            self.shelf.anim.stop()
+            self.shelf.setGeometry(self.rect())
 
     def _apply_bg(self):
         dark = QColor(self.accent).darker(260)
@@ -2767,11 +3058,7 @@ class MediaCard(QFrame):
     def _cover_loaded(self, url, pm):
         if url != self.cover_key:
             return
-        accent = QColor("#14b8a6")
-        if pm is not None:
-            avg = pm.scaled(1, 1, _enum(Qt, "AspectRatioMode", "IgnoreAspectRatio"), SMOOTH).toImage().pixelColor(0, 0)
-            h, s, v, _a = avg.getHsv()
-            accent = QColor.fromHsv(max(0, h), min(255, max(90, s)), min(255, max(150, v)))
+        accent = cover_accent(pm)
         self.cover.set_pixmap(pm, accent)
         self._set_accent(accent)
 
@@ -4463,8 +4750,19 @@ class SpotifyClient(QObject):
         self.api("PUT", "/me/player", body={"device_ids": [device_id], "play": True}, callback=self._soon)
 
     def load_playlists(self):
-        self.api("GET", "/me/playlists", {"limit": 50},
-                 callback=lambda js: self.playlists_changed.emit((js or {}).get("items", [])))
+        """Alle eigenen und gefolgten Playlists holen (seitenweise, höchstens 200)."""
+        collected = []
+
+        def got(js):
+            js = js if isinstance(js, dict) else {}
+            collected.extend(p for p in (js.get("items") or []) if isinstance(p, dict))
+            nxt = str(js.get("next") or "")
+            if nxt.startswith(SPOTIFY_API + "/") and len(collected) < 200:
+                self.api("GET", nxt[len(SPOTIFY_API):], None, callback=got)
+            else:
+                self.playlists_changed.emit(collected)
+
+        self.api("GET", "/me/playlists", {"limit": 50}, callback=got)
 
     def play_context(self, uri):
         params = None
@@ -4705,14 +5003,21 @@ class SpotifyPage(QWidget):
 
     def _build_player(self):
         page = QWidget()
+        page.setObjectName("spplayer")
+        page.setAttribute(WA_STYLED_BG, True)
+        self.player_page = page
+        self.accent = QColor("#1db954")
         v = QVBoxLayout(page)
         v.setContentsMargins(0, 0, 0, 0)
-        v.setSpacing(6)
+        v.setSpacing(4)
         bar, h, back, self.top_title = self._bar("🎵 Spotify")
+        bar.setStyleSheet("#spbar { background: transparent; }")
         back.clicked.connect(self.home_requested.emit)
-        self.device_btn = touch_button("🔈 Gerät", 40)
+        pill = ("font-size: 15px; padding: 0 14px; border-radius: 20px; background: rgba(255,255,255,26);"
+                " color: white;")
+        self.device_btn = touch_button("🔈 Gerät", 40, pill)
         self.device_btn.clicked.connect(self._open_devices)
-        logout = touch_button("⏏", 40)
+        logout = touch_button("⏏", 40, pill)
         logout.setFixedWidth(48)
         logout.clicked.connect(self._ask_logout)
         h.addWidget(self.device_btn)
@@ -4720,69 +5025,76 @@ class SpotifyPage(QWidget):
         v.addWidget(bar)
 
         body = QHBoxLayout()
-        body.setContentsMargins(12, 4, 12, 0)
-        body.setSpacing(16)
-        self.cover = QLabel()
-        self.cover.setAlignment(ALIGN_CENTER)
-        self.cover.setStyleSheet("background: #1e293b; border-radius: 14px; font-size: 64px;")
-        self.cover.setText("🎵")
+        body.setContentsMargins(16, 2, 16, 0)
+        body.setSpacing(20)
+        self.cover = CoverArt()
         body.addWidget(self.cover)
 
         info = QVBoxLayout()
         info.setSpacing(4)
-        self.title_lbl = plain_label("Gerade läuft nichts", "font-size: 22px; font-weight: 700; color: white;")
+        self.kicker = plain_label("SPIELT GERADE", "font-size: 12px; font-weight: 800; letter-spacing: 2px;"
+                                  " color: #1db954;")
+        self.title_lbl = plain_label("Gerade läuft nichts", "font-size: 24px; font-weight: 800; color: white;")
         self.title_lbl.setWordWrap(True)
         self.artist_lbl = plain_label("Wähle unten eine Playlist oder oben ein Gerät",
-                                      "font-size: 16px; color: #cbd5e1;")
+                                      "font-size: 16px; color: rgba(255,255,255,210);")
         self.artist_lbl.setWordWrap(True)
-        self.album_lbl = plain_label("", "font-size: 14px; color: #94a3b8;")
+        self.album_lbl = plain_label("", "font-size: 14px; color: rgba(255,255,255,140);")
         self.error_lbl = plain_label("", "font-size: 14px; color: #fbbf24;")
         self.error_lbl.setWordWrap(True)
         self.error_lbl.hide()
-        self.here_btn = touch_button("▶ Auf diesem Pi abspielen", 44,
-                                     "background: #1db954; color: black; font-weight: 700;")
+        self.here_btn = touch_button("▶ Auf diesem Pi abspielen", 42,
+                                     "background: #1db954; color: black; font-weight: 700; border-radius: 21px;")
         self.here_btn.clicked.connect(self._play_here)
         self.here_btn.hide()
+        info.addStretch(1)
+        info.addWidget(self.kicker)
         info.addWidget(self.title_lbl)
         info.addWidget(self.artist_lbl)
         info.addWidget(self.album_lbl)
         info.addWidget(self.error_lbl)
         info.addWidget(self.here_btn)
-        info.addStretch(1)
+        info.addSpacing(6)
 
-        prog = QHBoxLayout()
-        self.pos_lbl = plain_label("0:00", "font-size: 13px; color: #94a3b8;")
-        self.len_lbl = plain_label("0:00", "font-size: 13px; color: #94a3b8;")
         self.bar = QProgressBar()
         self.bar.setTextVisible(False)
-        self.bar.setFixedHeight(8)
+        self.bar.setFixedHeight(5)
         self.bar.setRange(0, 1000)
         self.bar.setStyleSheet(
-            "QProgressBar { background: #334155; border: none; border-radius: 4px; }"
-            "QProgressBar::chunk { background: #1db954; border-radius: 4px; }")
-        prog.addWidget(self.pos_lbl)
-        prog.addWidget(self.bar, 1)
-        prog.addWidget(self.len_lbl)
-        info.addLayout(prog)
+            "QProgressBar { background: rgba(255,255,255,45); border: none; border-radius: 2px; }"
+            "QProgressBar::chunk { background: white; border-radius: 2px; }")
+        info.addWidget(self.bar)
+        times = QHBoxLayout()
+        self.pos_lbl = plain_label("0:00", "font-size: 12px; color: rgba(255,255,255,170);")
+        self.len_lbl = plain_label("0:00", "font-size: 12px; color: rgba(255,255,255,170);")
+        times.addWidget(self.pos_lbl)
+        times.addStretch(1)
+        times.addWidget(self.len_lbl)
+        info.addLayout(times)
 
         ctrl = QHBoxLayout()
-        ctrl.setSpacing(8)
-        big = "font-size: 26px; padding: 0; background: #1e293b; border-radius: 28px;"
-        self.shuffle_btn = touch_button("🔀", 48, "font-size: 20px; padding: 0;")
+        ctrl.setSpacing(6)
+        toggle = ("QPushButton { font-size: 20px; padding: 0; background: transparent; color: rgba(255,255,255,150);"
+                  " border-radius: 22px; }"
+                  " QPushButton:checked { color: #1db954; background: rgba(29,185,84,40); }")
+        flat = "font-size: 26px; padding: 0; background: transparent; color: white; border-radius: 26px;"
+        self.shuffle_btn = touch_button("🔀", 44, toggle)
         self.shuffle_btn.setCheckable(True)
-        self.shuffle_btn.setFixedWidth(52)
+        self.shuffle_btn.setFixedWidth(48)
         self.shuffle_btn.clicked.connect(lambda on: self.client.set_shuffle(on))
-        prev_btn = touch_button("⏮", 56, big)
-        self.play_btn = touch_button("▶", 56, "font-size: 28px; padding: 0; background: #1db954;"
-                                     " color: black; border-radius: 28px;")
-        next_btn = touch_button("⏭", 56, big)
-        for b in (prev_btn, self.play_btn, next_btn):
-            b.setFixedWidth(56)
+        prev_btn = touch_button("⏮", 52, flat)
+        self.play_btn = touch_button("▶", 64, "font-size: 28px; padding: 0; background: white; color: black;"
+                                     " border-radius: 32px;")
+        next_btn = touch_button("⏭", 52, flat)
+        prev_btn.setFixedWidth(56)
+        next_btn.setFixedWidth(56)
+        self.play_btn.setFixedSize(64, 64)
         prev_btn.clicked.connect(self.client.previous)
         self.play_btn.clicked.connect(self.client.play_pause)
         next_btn.clicked.connect(self.client.next)
-        self.repeat_btn = touch_button("🔁", 48, "font-size: 20px; padding: 0;")
-        self.repeat_btn.setFixedWidth(52)
+        self.repeat_btn = touch_button("🔁", 44, toggle)
+        self.repeat_btn.setCheckable(True)
+        self.repeat_btn.setFixedWidth(48)
         self.repeat_btn.clicked.connect(self._cycle_repeat)
         ctrl.addStretch(1)
         for b in (self.shuffle_btn, prev_btn, self.play_btn, next_btn, self.repeat_btn):
@@ -4791,33 +5103,37 @@ class SpotifyPage(QWidget):
         info.addLayout(ctrl)
 
         vol = QHBoxLayout()
-        vol.addWidget(plain_label("🔉", "font-size: 18px;"))
+        vol.addWidget(plain_label("🔈", "font-size: 16px;"))
         self.volume = QSlider(HORIZONTAL)
         self.volume.setRange(0, 100)
-        self.volume.setFixedHeight(32)
+        self.volume.setFixedHeight(30)
         self.volume.setStyleSheet(
-            "QSlider::groove:horizontal { height: 8px; background: #334155; border-radius: 4px; }"
-            "QSlider::sub-page:horizontal { background: #1db954; border-radius: 4px; }"
-            "QSlider::handle:horizontal { background: white; width: 24px; margin: -9px 0;"
-            " border-radius: 12px; }"
-            "QSlider::sub-page:horizontal:disabled { background: #475569; }"
-            "QSlider::handle:horizontal:disabled { background: #64748b; }")
+            "QSlider::groove:horizontal { height: 5px; background: rgba(255,255,255,50); border-radius: 2px; }"
+            "QSlider::sub-page:horizontal { background: white; border-radius: 2px; }"
+            "QSlider::handle:horizontal { background: white; width: 20px; margin: -8px 0; border-radius: 10px; }"
+            "QSlider::sub-page:horizontal:disabled { background: rgba(255,255,255,70); }"
+            "QSlider::handle:horizontal:disabled { background: rgba(255,255,255,90); }")
         self.volume.sliderPressed.connect(lambda: setattr(self, "_volume_busy", True))
         self.volume.sliderReleased.connect(self._volume_released)
         vol.addWidget(self.volume, 1)
-        vol.addWidget(plain_label("🔊", "font-size: 18px;"))
+        vol.addWidget(plain_label("🔊", "font-size: 16px;"))
         info.addLayout(vol)
+        info.addStretch(1)
         body.addLayout(info, 1)
         v.addLayout(body, 1)
 
-        self.playlist_grid = ChoiceGrid(92, 92, 60)
-        self.playlist_grid.setFixedHeight(98)
-        self.playlist_grid.chosen.connect(self._play_playlist)
-        pl_wrap = QWidget()
-        pw = QVBoxLayout(pl_wrap)
-        pw.setContentsMargins(10, 0, 10, 6)
-        pw.addWidget(self.playlist_grid)
-        v.addWidget(pl_wrap)
+        # Leiste unten: Playlists aufklappen
+        self.pl_handle = touch_button("▴   Meine Playlists", 44,
+                                      "font-size: 16px; font-weight: 700; color: white; border-radius: 16px;"
+                                      " background: rgba(255,255,255,22); border: 1px solid rgba(255,255,255,30);")
+        self.pl_handle.clicked.connect(self._toggle_shelf)
+        hw = QHBoxLayout()
+        hw.setContentsMargins(12, 2, 12, 8)
+        hw.addWidget(self.pl_handle)
+        v.addLayout(hw)
+        self.shelf = PlaylistShelf(116, page)
+        self.shelf.chosen.connect(self._play_playlist)
+        self.shelf.close_requested.connect(self.shelf.slide_close)
         self.playlists = {}
 
         # Geräteauswahl (liegt über der Seite)
@@ -4829,22 +5145,42 @@ class SpotifyPage(QWidget):
         self.dev_layout.setContentsMargins(10, 10, 10, 10)
         self.dev_panel.hide()
 
-        self.player_page = page
+        self._apply_accent(self.accent)
         self.stack.addWidget(page)
+
+    def _apply_accent(self, color):
+        self.accent = QColor(color)
+        top = QColor(color).darker(220)
+        self.player_page.setStyleSheet(
+            "#spplayer { background: qlineargradient(x1:0, y1:0, x2:0.4, y2:1,"
+            f" stop:0 {top.name()}, stop:0.65 #0b1018, stop:1 #05080c); }}")
+        self.kicker.setStyleSheet("font-size: 12px; font-weight: 800; letter-spacing: 2px;"
+                                  f" color: {QColor(color).lighter(125).name()};")
+        self.shelf.set_tint(color)
+
+    def _shelf_rect(self):
+        page = self.player_page
+        return QRect(8, 50, page.width() - 16, page.height() - 58)
+
+    def _toggle_shelf(self):
+        if self.shelf.isVisible() and not self.shelf._closing:
+            self.shelf.slide_close()
+            return
+        self.client.load_playlists()
+        self.shelf.slide_open(self._shelf_rect())
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
-        side = max(120, min(int(self.height() - 48 - 110), int(self.width() * 0.4)))
+        side = max(120, min(int(self.height() - 52 - 62), int(self.width() * 0.42)))
         self.cover.setFixedSize(side, side)
-        self._draw_cover()
+        if self.shelf.isVisible() and not self.shelf._closing:
+            self.shelf.anim.stop()
+            self.shelf.setGeometry(self._shelf_rect())
 
     def _draw_cover(self):
-        if self.cover_pm is None:
-            self.cover.setPixmap(QPixmap())
-            self.cover.setText("🎵")
-            return
-        side = self.cover.width()
-        self.cover.setPixmap(self.cover_pm.scaled(side, side, KEEP_ASPECT_EXPAND, SMOOTH))
+        accent = cover_accent(self.cover_pm, "#1db954") if self.cover_pm is not None else QColor("#1db954")
+        self.cover.set_pixmap(self.cover_pm, accent)
+        self._apply_accent(accent)
 
     def open(self):
         if not self.client.logged_in:
@@ -4869,6 +5205,7 @@ class SpotifyPage(QWidget):
     def show_state(self, st):
         self.here_btn.setVisible(not (st or {}).get("is_playing"))
         if not st or not st.get("item"):
+            self.kicker.setText("SPOTIFY")
             self.title_lbl.setText("Gerade läuft nichts")
             self.artist_lbl.setText("Starte Spotify auf dem Handy oder PC, wähle oben bei 🔊 ein Gerät, "
                                     "oder spiele direkt auf dem Pi ab.")
@@ -4882,6 +5219,8 @@ class SpotifyPage(QWidget):
             self._update_progress()
             return
         item = st["item"]
+        self.shelf.set_current(((st.get("context") or {}).get("uri")) or "")
+        self.kicker.setText("SPIELT GERADE" if st.get("is_playing") else "PAUSIERT")
         self.title_lbl.setText(item.get("name", ""))
         artists = item.get("artists") or []
         show = item.get("show") or {}
@@ -4897,8 +5236,6 @@ class SpotifyPage(QWidget):
         self.shuffle_btn.setChecked(bool(st.get("shuffle_state")))
         self.repeat_mode = st.get("repeat_state") or "off"
         self.repeat_btn.setText({"off": "🔁", "context": "🔁", "track": "🔂"}.get(self.repeat_mode, "🔁"))
-        self.repeat_btn.setChecked(self.repeat_mode != "off")
-        self.repeat_btn.setCheckable(True)
         self.repeat_btn.setChecked(self.repeat_mode != "off")
         dev = st.get("device") or {}
         self.device_btn.setText(f"🔊 {dev.get('name', 'Gerät')}"[:28])
@@ -4946,32 +5283,15 @@ class SpotifyPage(QWidget):
         self.client.set_volume(self.volume.value())
 
     def _show_playlists(self, items):
-        self.playlists = {}
-        grid_items = []
-        for pl in items or []:
-            if not isinstance(pl, dict) or not pl.get("uri"):
-                continue
-            key = pl["uri"]
-            self.playlists[key] = pl
-            grid_items.append({"key": key, "label": pl.get("name", "")})
-        if not grid_items:
-            self.playlist_grid.set_message("Keine Playlists gefunden (oder Spotify hat sie nicht geliefert).")
-            return
-        self.playlist_grid.set_items(grid_items)
-        for key, pl in self.playlists.items():
-            url = _best_image(pl.get("images"), 120)
-            if url:
-                self.images.get(url, lambda pm, k=key: self._playlist_cover(k, pm))
-
-    def _playlist_cover(self, key, pm):
-        btn = self.playlist_grid.buttons.get(key)
-        if btn is not None and pm is not None:
-            size = self.playlist_grid.icon_size
-            btn.setIcon(QIcon(pm.scaled(size, size, KEEP_ASPECT_EXPAND, SMOOTH)))
+        self.shelf.set_items(items)
+        n = len(self.shelf.items)
+        self.pl_handle.setText(f"▴   Meine Playlists  ·  {n}" if n else "▴   Meine Playlists")
 
     def _play_playlist(self, uri):
         self.client.play_context(uri)
-        self.window().toast(f"▶ {self.playlists.get(uri, {}).get('name', 'Playlist')}")
+        self.window().toast(f"▶ {self.shelf.name_of(uri)}")
+        self.shelf.set_current(uri)
+        QTimer.singleShot(250, self.shelf.slide_close)
 
     def _open_devices(self):
         self.client.load_devices()
@@ -7190,6 +7510,15 @@ class MainWindow(QMainWindow):
         self.media.changed.connect(self._media_changed)
         self.media.details.connect(self._media_details)
         self.home.dashboard.media_action.connect(self._media_action)
+        card = self.home.dashboard.media
+        card.playlists_requested.connect(self.spotify.load_playlists)
+        card.playlist_chosen.connect(lambda uri, name: (self.spotify.play_context(uri), self.toast(f"▶ {name}"),
+                                                        QTimer.singleShot(900, self._poll_media)))
+        self.spotify.playlists_changed.connect(card.set_playlists)
+        self.spotify.state_changed.connect(
+            lambda st: card.set_context(((st or {}).get("context") or {}).get("uri") or ""))
+        self.spotify.login_changed.connect(lambda _ok: card.set_spotify(self.spotify.logged_in))
+        card.set_spotify(self.spotify.logged_in)
         self.home.dashboard.volume_set.connect(self._set_volume)
         self.home.dashboard.weather_city_requested.connect(self._ask_city)
         self.home.page_changed.connect(lambda _i: self._page_changed(0))
