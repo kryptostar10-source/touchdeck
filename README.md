@@ -16,7 +16,7 @@ Die Startseite zeigt wie [PhoneBox](https://github.com/ersinkoc/phonebox) Uhr, W
 - **Uhr** mit Sekunden, Datum und Name des Pi. Der Punkt vor dem Namen zeigt Tailscale (grün = verbunden), Antippen öffnet die Tailscale-Seite.
 - **Wetter** für deinen Ort mit Höchst- und Tiefstwert (Open-Meteo, ohne Anmeldung). Antippen zeigt Wind und Details, **lange drücken ändert den Ort**.
 - **CPU, GPU, RAM und Netzwerk** als Karten mit Verlaufskurve, dazu CPU-Temperatur, Grafiktakt und Ping.
-- **Medien-Karte** mit Albumcover, Titel, Fortschritt, ⏮ ⏯ ⏭ und Lautstärke. Die Farbe der Seite passt sich dem Cover an. Sie zeigt, was in Spotify läuft (auf jedem Gerät, wenn du Spotify in TouchDeck verbunden hast, siehe unten) oder was auf dem Pi spielt (z. B. YouTube in Chromium oder VLC). Mit **♫ Playlists** oben rechts klappst du direkt auf der Startseite deine Spotify-Playlists auf – antippen spielt sie ab, **▾ Zuklappen** schließt die Ablage wieder.
+- **Medien-Karte** mit Albumcover, Titel, Fortschritt, ⏮ ⏯ ⏭ und Lautstärke. Die Farbe der Seite passt sich dem Cover an. Sie zeigt, was in Spotify läuft (auf jedem Gerät, wenn du Spotify in TouchDeck verbunden hast, siehe unten) oder was auf dem Pi spielt (z. B. YouTube in Chromium oder VLC). Mit **♫ Playlists** oben rechts klappst du direkt auf der Startseite deine Spotify-Playlists auf – antippen öffnet die Songliste zum Aussuchen, **▾ Zuklappen** schließt die Ablage wieder.
 - **Arbeitsspeicher-Karte** mit RAM, Swap, Speicherplatz und Laufzeit.
 - **Wischen:** nach links oder rechts zu den App-Seiten, im Kreis in beide Richtungen. Die Punkte unten zeigen, wo du bist, und lassen sich auch antippen.
 
@@ -40,7 +40,7 @@ Kacheln gibt es in vier Größen: **1×1, 2×1, 1×2, 2×2**. Neue Widgets finde
 
 - **🌐 Webseiten in der App:** Portainer, Proxmox, Home Assistant, NAS und so weiter öffnen sich im Vollbild in TouchDeck. Oben gibt es Start, Zurück, Vor und Neu laden. Logins bleiben gespeichert, bis zu 4 Seiten bleiben im Hintergrund offen.
 - **🚀 Programme:** startet Programme auf dem Pi, zum Beispiel Terminal, Dateimanager oder VLC.
-- **🎵 Spotify-Seite:** großes Albumcover, Hintergrund in der Farbe des Covers, Titel, Fortschritt, ⏮ ⏯ ⏭, Zufall, Wiederholen (grün, wenn an), Lautstärke und die Wahl des Wiedergabegeräts (z. B. Raspotify, Handy, PC). Unten klappt **„Meine Playlists“** deine **Lieblingssongs** und alle Playlists mit Cover auf (bis zu 200, die laufende ist grün markiert). Läuft über die offizielle Spotify-Schnittstelle und braucht Premium (siehe unten).
+- **🎵 Spotify-Seite:** großes Albumcover, Hintergrund in der Farbe des Covers, Titel, Fortschritt, ⏮ ⏯ ⏭, Zufall, Wiederholen (grün, wenn an), Lautstärke und die Wahl des Wiedergabegeräts (z. B. Raspotify, Handy, PC). Unten klappt **„Meine Playlists“** deine **Lieblingssongs** und alle Playlists mit Cover auf (bis zu 200, die laufende ist grün markiert). Eine Playlist antippen **öffnet ihre Songliste**: Song antippen spielt die Playlist ab genau diesem Song, **▶ Alle** von vorn, **🔀** zufällig. Läuft über die offizielle Spotify-Schnittstelle und braucht Premium (siehe unten).
 - **🎶 Musik-Leiste:** Solange Musik läuft (Spotify, YouTube, VLC …), zeigen die App-Seiten unten Interpret und Titel mit ⏮ ⏯ ⏭ an.
 - **⚡ Befehle:** führt Befehle aus, zum Beispiel `docker restart portainer`, und zeigt das Ergebnis kurz an. Auf Wunsch kommt vorher eine Sicherheitsabfrage.
 - **📋 Vorlagen:**
