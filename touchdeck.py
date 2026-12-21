@@ -42,7 +42,7 @@ import uuid
 from datetime import datetime, timedelta, timezone
 from urllib.parse import parse_qs, urlencode, urlparse
 
-__version__ = "3.9.0"
+__version__ = "3.9.1"
 
 # Touch-Gesten (Wischen/Zoomen) in Webseiten erlauben
 _flags = os.environ.get("QTWEBENGINE_CHROMIUM_FLAGS", "")
@@ -4954,6 +4954,7 @@ def _b64url(data):
 
 
 class SpotifyClient(QObject):
+    playing_changed = pyqtSignal(bool)
     state_changed = pyqtSignal(object)    # Wiedergabe-Zustand (dict) oder None
     devices_changed = pyqtSignal(list)
     playlists_changed = pyqtSignal(list)
@@ -4976,6 +4977,10 @@ class SpotifyClient(QObject):
         self._waiting = []
         self.last_state = None
         self._errors = {}
+        self.blocked_until = 0.0       # Spotify hat „zu viele Anfragen“ gemeldet – bis dahin Ruhe
+        self._pl_cache = (0.0, None)   # (Zeit, Liste) der Playlists
+        self._pl_waiting = []
+        self._items_cache = {}         # Playlist → (Zeit, Songs)
         self.poll = QTimer(self)
         self.poll.timeout.connect(self.refresh_state)
         self._load()
@@ -5098,7 +5103,19 @@ class SpotifyClient(QObject):
 
     # -- Anfragen ----------------------------------------------------------------
 
+    def blocked_for(self):
+        return max(0, int(self.blocked_until - time.time() + 0.99))
+
     def api(self, method, path, params=None, body=None, callback=None, retry=True):
+        wait = self.blocked_for()
+        if wait:
+            # Während Spotify bremst, nichts schicken – sonst verlängert sich die Sperre
+            if method != "GET":
+                self.message.emit(f"Spotify bremst gerade – in {wait} s geht es wieder")
+            elif callback:
+                callback(None)
+            return
+
         def go():
             url = SPOTIFY_API + path + ("?" + urlencode(params) if params else "")
             req = QNetworkRequest(QUrl(url))
@@ -5118,6 +5135,13 @@ class SpotifyClient(QObject):
     def _api_done(self, reply, method, path, params, body, callback, retry):
         status = reply.attribute(HTTP_STATUS_ATTR)
         status = int(status) if status is not None else 0
+        if status == 429:
+            try:
+                after = int(bytes(reply.rawHeader(b"Retry-After")).decode() or "0")
+            except ValueError:
+                after = 0
+            self.blocked_until = max(self.blocked_until, time.time() + min(3600, max(10, after)))
+            QTimer.singleShot(int((self.blocked_until - time.time()) * 1000) + 500, self._unblocked)
         data = bytes(reply.readAll())
         reply.deleteLater()
         if status == 401 and retry:
@@ -5142,7 +5166,7 @@ class SpotifyClient(QObject):
                             + " – ist dein Konto in der Spotify-App unter „User Management“"
                             " eingetragen und hast du Premium?")
                 elif status == 429:
-                    text = "Spotify: zu viele Anfragen – kurz warten"
+                    text = f"Spotify bremst gerade (zu viele Anfragen) – wieder in {self.blocked_for()} s"
                 else:
                     text = f"Spotify-Fehler {status}" + (f": {detail}" if detail else "")
                 self._errors[path] = text
@@ -5157,7 +5181,7 @@ class SpotifyClient(QObject):
                 elif status == 404:
                     self.message.emit("Kein aktives Spotify-Gerät – auf der Spotify-Seite ein Gerät wählen")
                 elif status == 429:
-                    self.message.emit("Spotify: zu viele Anfragen – kurz warten")
+                    self.message.emit(f"Spotify bremst gerade – in {self.blocked_for()} s geht es wieder")
                 elif status == 0:
                     self.message.emit("Spotify ist gerade nicht erreichbar")
                 else:
@@ -5173,12 +5197,24 @@ class SpotifyClient(QObject):
 
     # -- Wiedergabe --------------------------------------------------------------
 
+    def _unblocked(self):
+        if self.blocked_for():
+            return
+        self._errors = {k: v for k, v in self._errors.items() if "bremst" not in v}
+        self.api_status.emit(" · ".join(dict.fromkeys(self._errors.values())))
+        self.refresh_state()
+
     def refresh_state(self):
+        if self.blocked_for():
+            return
         self.api("GET", "/me/player", {"additional_types": "track,episode"}, callback=self._state_done)
 
     def _state_done(self, js):
+        if js is None and self.blocked_for():
+            return                          # gebremst: alten Stand behalten
         self.last_state = js if isinstance(js, dict) else None
         self.state_changed.emit(self.last_state)
+        self.playing_changed.emit(bool((self.last_state or {}).get("is_playing")))
 
     def _soon(self, _js=None):
         QTimer.singleShot(350, self.refresh_state)
@@ -5215,8 +5251,16 @@ class SpotifyClient(QObject):
     def transfer(self, device_id):
         self.api("PUT", "/me/player", body={"device_ids": [device_id], "play": True}, callback=self._soon)
 
-    def load_playlists(self):
-        """Lieblingssongs + alle eigenen und gefolgten Playlists (seitenweise, höchstens 200)."""
+    def load_playlists(self, force=False):
+        """Lieblingssongs + alle eigenen und gefolgten Playlists (seitenweise, höchstens 200).
+        Hält das Ergebnis 10 Minuten, damit Aufklappen keine neuen Anfragen kostet."""
+        stamp, cached = self._pl_cache
+        if cached is not None and not force and time.time() - stamp < 600:
+            self.playlists_changed.emit(cached)
+            return
+        if self._pl_waiting:
+            return                          # läuft schon
+        self._pl_waiting.append(True)
         collected = []
 
         def emit():
@@ -5226,6 +5270,11 @@ class SpotifyClient(QObject):
                 # „Lieblingssongs“ sind bei Spotify keine Playlist, lassen sich aber so abspielen
                 items.insert(0, {"uri": f"spotify:user:{uid}:collection", "name": "Lieblingssongs",
                                  "liked": True, "images": []})
+            self._pl_waiting.clear()
+            if collected:
+                self._pl_cache = (time.time(), items)
+            elif self._pl_cache[1] is not None:
+                items = self._pl_cache[1]   # Fehler/gebremst: alte Liste zeigen
             self.playlists_changed.emit(items)
 
         def got(js):
@@ -5262,7 +5311,17 @@ class SpotifyClient(QObject):
         if not re.fullmatch(r"[A-Za-z0-9]{10,40}", pid):
             callback(None)
             return
+        stamp, cached = self._items_cache.get(uri, (0, None))
+        if cached is not None and time.time() - stamp < 300:
+            callback(cached)
+            return
         out = []
+        user_cb = callback
+
+        def callback(result):
+            if result:
+                self._items_cache[uri] = (time.time(), result)
+            user_cb(result)
 
         def got(js):
             if not isinstance(js, dict):
@@ -8429,6 +8488,7 @@ class MainWindow(QMainWindow):
             QTimer.singleShot(1000, self.spotify.refresh_state)
             self._page_changed(0)
         self.spotify.login_changed.connect(lambda _ok: self._page_changed(0))
+        self.spotify.playing_changed.connect(self._spotify_interval)
         if cfg.get("media_bar", True):
             QTimer.singleShot(300, self.media.start)
 
@@ -8628,12 +8688,24 @@ class MainWindow(QMainWindow):
         # Tailscale: auf der eigenen Seite oft abfragen, auf der Startseite alle 30 s, sonst gar nicht
         self.tailscale.set_interval(4000 if current is self.tailscale_page else
                                     30000 if current is self.home else 0)
-        if not self.spotify.logged_in:
+        self._spotify_interval()
+
+    def _spotify_interval(self, *_args):
+        """Spotify so selten wie möglich fragen: Der Fortschritt läuft auf dem Pi selbst weiter.
+        Läuft Musik: Spotify-Seite 4 s, Startseite 6 s, sonst 15 s. Pausiert/nichts: 20–30 s."""
+        if not self.spotify.logged_in or getattr(self, "sleeping", False):
             self.spotify.poll.stop()
             return
         page = self.stack.currentWidget()
-        fast = page is self.spotify_page or (page is self.home and self.home.on_dashboard())
-        self.spotify.poll.start(2000 if fast else 8000)
+        playing = bool((self.spotify.last_state or {}).get("is_playing"))
+        if page is self.spotify_page:
+            ms = 4000 if playing else 20000
+        elif page is self.home and self.home.on_dashboard():
+            ms = 6000 if playing else 20000
+        else:
+            ms = 15000 if playing else 30000
+        if self.spotify.poll.interval() != ms or not self.spotify.poll.isActive():
+            self.spotify.poll.start(ms)
 
     # -- Allgemein ---------------------------------------------------------
 
