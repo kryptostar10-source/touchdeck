@@ -43,7 +43,7 @@ import uuid
 from datetime import datetime, timedelta, timezone
 from urllib.parse import parse_qs, urlencode, urlparse
 
-__version__ = "4.0.0"
+__version__ = "4.1.0"
 
 # Touch-Gesten (Wischen/Zoomen) in Webseiten erlauben
 _flags = os.environ.get("QTWEBENGINE_CHROMIUM_FLAGS", "")
@@ -57,7 +57,7 @@ try:
     from PyQt6.QtCore import (Qt, QUrl, QTimer, QProcess, QProcessEnvironment, QObject, QRect,
                               QSize, QStandardPaths, QEvent, QCoreApplication, QPoint,
                               QPropertyAnimation, QEasingCurve, pyqtSignal, QPointF)
-    from PyQt6.QtGui import (QColor, QIcon, QPixmap, QKeyEvent, QPainter, QPainterPath, QPen, QBrush,
+    from PyQt6.QtGui import (QColor, QIcon, QPixmap, QKeyEvent, QMouseEvent, QPainter, QPainterPath, QPen, QBrush,
                              QLinearGradient, QRadialGradient, QFont, QFontMetrics)
     from PyQt6.QtWidgets import (
         QApplication, QMainWindow, QWidget, QStackedWidget, QVBoxLayout,
@@ -77,7 +77,7 @@ except ImportError:
         from PyQt5.QtCore import (Qt, QUrl, QTimer, QProcess, QProcessEnvironment, QObject, QRect,
                                   QSize, QStandardPaths, QEvent, QCoreApplication, QPoint,
                                   QPropertyAnimation, QEasingCurve, pyqtSignal, QPointF)
-        from PyQt5.QtGui import (QColor, QIcon, QPixmap, QKeyEvent, QPainter, QPainterPath, QPen, QBrush,
+        from PyQt5.QtGui import (QColor, QIcon, QPixmap, QKeyEvent, QMouseEvent, QPainter, QPainterPath, QPen, QBrush,
                                  QLinearGradient, QRadialGradient, QFont, QFontMetrics)
         from PyQt5.QtWidgets import (
             QApplication, QMainWindow, QWidget, QStackedWidget, QVBoxLayout,
@@ -104,6 +104,14 @@ except ImportError:
 # ---------------------------------------------------------------------------
 # Kleine Helfer, damit der Code mit PyQt5 und PyQt6 läuft
 # ---------------------------------------------------------------------------
+
+def safe_int(value, default=0):
+    """Zahl aus fremden Daten – Unsinn wird zu default statt zu einem Absturz."""
+    try:
+        return int(float(value))
+    except (TypeError, ValueError, OverflowError):
+        return default
+
 
 def alive(obj):
     """True, solange das Qt-Objekt hinter dem Python-Objekt noch existiert."""
@@ -160,6 +168,23 @@ TEXT_UNDER_ICON = _enum(Qt, "ToolButtonStyle", "ToolButtonTextUnderIcon")
 TEXT_ONLY = _enum(Qt, "ToolButtonStyle", "ToolButtonTextOnly")
 ELIDE_RIGHT = _enum(Qt, "TextElideMode", "ElideRight")
 EXPANDING = _enum(QSizePolicy, "Policy", "Expanding")
+IGNORED = _enum(QSizePolicy, "Policy", "Ignored")
+UNCONNECTED = _enum(QTcpSocket, "SocketState", "UnconnectedState")
+
+
+def ignore_width(*widgets):
+    """Breite kommt nur noch vom Layout, nicht vom Inhalt: Wechselnde Zahlen lösen dann kein
+    Neuanordnen der ganzen Seite mehr aus (spart auf dem Pi viel Zeichenarbeit)."""
+    for w in widgets:
+        sp = w.sizePolicy()
+        sp.setHorizontalPolicy(IGNORED)
+        w.setSizePolicy(sp)
+
+
+def reserve_width(label, sample):
+    """Feste Mindestbreite für Text, der sich ständig ändert (Uhrzeit, Sekunden)."""
+    label.ensurePolished()
+    label.setMinimumWidth(QFontMetrics(label.font()).horizontalAdvance(sample) + 2)
 NO_FRAME = _enum(QFrame, "Shape", "NoFrame")
 SCROLL_GESTURE = _enum(QScroller, "ScrollerGestureType", "LeftMouseButtonGesture")
 MERGED_CHANNELS = _enum(QProcess, "ProcessChannelMode", "MergedChannels")
@@ -1033,8 +1058,11 @@ class Tile(QPushButton):
         h = self.height()
         if self.live:
             main = max(17, min(54, int(h * 0.24)))
-            self.name_lbl.setStyleSheet(f"font-size: {main}px; font-weight: 700; color: white;")
             sub = max(12, min(18, int(h * 0.09)))
+            if getattr(self, "_font_key", None) == (main, sub):
+                return                      # unverändert: kein teures setStyleSheet
+            self._font_key = (main, sub)
+            self.name_lbl.setStyleSheet(f"font-size: {main}px; font-weight: 700; color: white;")
             self.sub_lbl.setStyleSheet(f"font-size: {sub}px; color: rgba(255,255,255,0.88);")
 
     def resizeEvent(self, event):
@@ -2696,6 +2724,8 @@ class BarRow(QWidget):
         h = QHBoxLayout()
         self.name = plain_label(name, "font-size: 13px; color: #e2e8f0;")
         self.val = plain_label("", "font-size: 13px; color: #cbd5e1;")
+        self.val.setAlignment(_enum(Qt, "AlignmentFlag", "AlignRight") | _enum(Qt, "AlignmentFlag", "AlignVCenter"))
+        reserve_width(self.val, "100 % · 88.8 / 88 GB")
         h.addWidget(self.name)
         h.addStretch(1)
         h.addWidget(self.val)
@@ -3292,6 +3322,9 @@ class MediaCard(QFrame):
         times = QHBoxLayout()
         self.pos_lbl = plain_label("0:00", "font-size: 11px; color: #cbd5e1;")
         self.len_lbl = plain_label("0:00", "font-size: 11px; color: #cbd5e1;")
+        reserve_width(self.pos_lbl, "00:00")
+        reserve_width(self.len_lbl, "00:00")
+        self.len_lbl.setAlignment(_enum(Qt, "AlignmentFlag", "AlignRight") | _enum(Qt, "AlignmentFlag", "AlignVCenter"))
         times.addWidget(self.pos_lbl)
         times.addStretch(1)
         times.addWidget(self.len_lbl)
@@ -3583,7 +3616,12 @@ class DashboardPage(QWidget):
         tiles.addWidget(self.t_ram, 1, 0)
         tiles.addWidget(self.t_net, 1, 1)
         left.addLayout(tiles, 5)
-        root.addLayout(left, 37)
+        # Spalten als feste Behälter: Aufteilung 41 : 59 hängt nicht mehr vom Inhalt ab
+        left_box = QWidget()
+        left.setContentsMargins(0, 0, 0, 0)
+        left_box.setLayout(left)
+        ignore_width(left_box)
+        root.addWidget(left_box, 412)
 
         right = QVBoxLayout()
         right.setSpacing(12)
@@ -3614,7 +3652,15 @@ class DashboardPage(QWidget):
             ml.addWidget(row)
             ml.addStretch(1)
         right.addWidget(mem, 38)
-        root.addLayout(right, 63)
+        right_box = QWidget()
+        right.setContentsMargins(0, 0, 0, 0)
+        right_box.setLayout(right)
+        ignore_width(right_box)
+        root.addWidget(right_box, 588)
+        # Linke Spalte: Breite nur vom Layout. Rechte Spalte behält ihre Breite wie bisher,
+        # dort stehen nur die ständig wechselnden Zahlen auf fester Breite (BarRow, MediaCard).
+        ignore_width(self.t_cpu, self.t_gpu, self.t_ram, self.t_net,
+                     self.weather_btn, self.host_btn, self.date)
 
         try:
             import socket
@@ -3660,6 +3706,8 @@ class DashboardPage(QWidget):
         self.clock.setStyleSheet(f"color: white; font-weight: 300; font-size: {big}px;")
         self.secs.setStyleSheet(f"color: white; font-weight: 400; font-size: {max(14, big // 4)}px;"
                                 f" padding-top: {big // 6}px;")
+        reserve_width(self.clock, "00:00")
+        reserve_width(self.secs, "00")
 
     # -- Werte -------------------------------------------------------------
 
@@ -3817,7 +3865,7 @@ class SwipePager(QWidget):
         self._drag = False
         self._target = None
         self._t0 = 0.0
-        QApplication.instance().installEventFilter(self)
+        QTimer.singleShot(0, lambda: QApplication.instance().installEventFilter(self))   # erst nach dem Aufbau
 
     def set_pages(self, pages):
         keep = set(id(p) for p in pages)
@@ -3910,6 +3958,8 @@ class SwipePager(QWidget):
                 timer.stop()
 
     def eventFilter(self, obj, ev):
+        if not isinstance(ev, QMouseEvent):
+            return False                    # Zeichnen, Timer usw.: sofort weiter (läuft für jedes Ereignis)
         t = ev.type()
         if t not in (self.PRESS, self.MOVE, self.RELEASE) or len(self.pages) < 2:
             return False
@@ -4047,7 +4097,8 @@ class TileDragger(QObject):
         self.edge.setSingleShot(True)
         self.edge.timeout.connect(self._edge_flip)
         self.edge_dir = 0
-        QApplication.instance().installEventFilter(self)   # nach dem Pager → läuft vor ihm
+        # nach dem Pager einhängen → läuft vor ihm; erst nach dem Aufbau (spart Tausende Aufrufe beim Start)
+        QTimer.singleShot(0, lambda: QApplication.instance().installEventFilter(self))
 
     def _tile_at(self, obj):
         w = obj
@@ -4064,6 +4115,8 @@ class TileDragger(QObject):
         return None
 
     def eventFilter(self, obj, ev):
+        if self.drag is None and (self.cand is None and not self.home.edit_mode or not isinstance(ev, QMouseEvent)):
+            return False                    # schneller Ausstieg: außerhalb des Bearbeitens nichts zu tun
         t = ev.type()
         if t not in (self.PRESS, self.MOVE, self.RELEASE):
             return False
@@ -6756,14 +6809,18 @@ class ClaudeReceiver(QObject):
             self.server.deleteLater()
             self.server = None
 
+    MAX_CONNECTIONS = 8
+
     def _accept(self):
         while self.server is not None and self.server.hasPendingConnections():
             sock = self.server.nextPendingConnection()
             peer = sock.peerAddress().toString().replace("::ffff:", "")
-            if not is_local_host(peer):
-                sock.abort()                     # nur Heimnetz und Tailscale
+            self.open = [s for s in getattr(self, "open", []) if alive(s) and s.state() != UNCONNECTED]
+            if not is_local_host(peer) or len(self.open) >= self.MAX_CONNECTIONS:
+                sock.abort()                     # nur Heimnetz/Tailscale, und nicht zu viele auf einmal
                 sock.deleteLater()
                 continue
+            self.open.append(sock)
             buf = bytearray()
             sock.readyRead.connect(lambda s=sock, b=buf: self._read(s, b))
             sock.disconnected.connect(sock.deleteLater)
@@ -6991,10 +7048,15 @@ class WidgetHub(QObject):
                 w = rl.get(key)
                 if isinstance(w, dict) and w.get("used_percentage") is not None:
                     try:
-                        self.claude["limits"][key] = {"pct": float(w["used_percentage"]),
-                                                      "reset": float(w.get("resets_at") or 0)}
-                    except (TypeError, ValueError):
-                        pass
+                        pct = float(w["used_percentage"])
+                        reset = float(w.get("resets_at") or 0)
+                    except (TypeError, ValueError, OverflowError):
+                        continue
+                    if not (0 <= pct <= 1000) or pct != pct:
+                        continue                          # Unsinn (auch NaN) ignorieren
+                    if not (now - 86400 < reset < now + 31 * 86400):
+                        reset = 0                         # unplausibler Zeitpunkt: weglassen
+                    self.claude["limits"][key] = {"pct": pct, "reset": reset}
             model = data.get("model") if isinstance(data.get("model"), dict) else {}
             ws = data.get("workspace") if isinstance(data.get("workspace"), dict) else {}
             cost = data.get("cost") if isinstance(data.get("cost"), dict) else {}
@@ -7013,7 +7075,6 @@ class WidgetHub(QObject):
                 sess["state"], sess["since"] = "working", now
             elif event == "Notification":
                 sess["state"] = "waiting"
-                sess["note"] = str(data.get("message") or "")[:80]
             elif event == "Stop":
                 if sess.get("state") in ("working", "waiting") and sess.get("since"):
                     sess["took"] = now - sess["since"]      # ganze Aufgabe, auch mit Rückfragen
@@ -7021,9 +7082,12 @@ class WidgetHub(QObject):
             elif event == "SessionEnd":
                 sess["state"] = "ended"
         self.claude["updated"] = now
-        # alte Sitzungen vergessen (älter als 1 Tag)
-        for k in [k for k, v in self.claude["sessions"].items() if now - v.get("seen", 0) > 86400]:
-            del self.claude["sessions"][k]
+        # alte Sitzungen vergessen (älter als 1 Tag), höchstens 20 behalten
+        sessions = self.claude["sessions"]
+        for k in [k for k, v in sessions.items() if now - v.get("seen", 0) > 86400]:
+            del sessions[k]
+        for k in sorted(sessions, key=lambda k: sessions[k].get("seen", 0))[:-20]:
+            del sessions[k]
         try:
             private_dir(CACHE_DIR)
             with open(os.path.join(CACHE_DIR, "claude.json"), "w", encoding="utf-8") as f:
@@ -7463,8 +7527,7 @@ class WidgetHub(QObject):
             parts = [f"Woche {d.get('week_fmt', '–')}", f"Monat {d.get('month_fmt', '–')}"]
             if d.get("devices_total"):
                 parts.append(f"🖥 {d.get('devices_online', 0)}/{d['devices_total']}")
-            errors = int(d.get("errors") or 0)
-            updated = int(d.get("updated") or 0)
+            errors, updated = safe_int(d.get("errors")), safe_int(d.get("updated"))
             stale = updated and time.time() - updated > 3 * 3600
             if errors:
                 parts.append(f"⚠ {errors} Fehler")
@@ -8616,7 +8679,7 @@ class MainWindow(QMainWindow):
         self._reaper.timeout.connect(self._reap)
         self._reaper.start(5000)
 
-        self._fetch_missing_logos()
+        QTimer.singleShot(3000, self._fetch_missing_logos)    # Netz erst nach dem Start
         if not cfg.get("auto_images_done"):
             self.logos.index_changed.connect(self._auto_images)
             QTimer.singleShot(200, self.logos.ensure_index)
@@ -8736,7 +8799,7 @@ class MainWindow(QMainWindow):
             d = self.mpris_details or {}
             try:
                 length_ms = int(int(d.get("length") or 0) / 1000)
-            except ValueError:
+            except (TypeError, ValueError):
                 length_ms = 0
             playing = d.get("status") == "Playing"
             return {"source": "mpris", "playing": playing, "title": d.get("title", ""),

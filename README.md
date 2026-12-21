@@ -141,7 +141,7 @@ Das Claude-Widget zeigt, wie viel von deinem Claude-Limit verbraucht ist und was
    Das Skript holt per SSH einen geheimen Schlüssel vom Pi, trägt Statuszeile und Hooks in `~/.claude/settings.json` ein (Sicherung: `settings.json.vor-touchdeck`) und testet die Verbindung. Eine eigene Statuszeile bleibt im Terminal sichtbar.
 3. Claude Code neu starten.
 
-**Sicherheit:** TouchDeck nimmt die Werte auf Port 8791 nur aus dem Heimnetz und über Tailscale an und nur mit dem Schlüssel aus `~/.config/touchdeck/claude.token`. Geschickt werden nur Verbrauch, Zustand, Modell und Ordnername – keine Inhalte deiner Chats. „Wie lange noch“ kann Claude Code nicht schätzen; das Widget zeigt, wie lange Claude schon arbeitet und wann es fertig wurde.
+**Sicherheit:** TouchDeck nimmt die Werte auf Port 8791 nur aus dem Heimnetz und über Tailscale an und nur mit dem Schlüssel aus `~/.config/touchdeck/claude.token`. Das Mac-Skript nimmt aus den Daten von Claude Code nur Ereignis, Sitzungs-ID, Ordner, Modell, Kosten und Limits heraus – deine Nachrichten an Claude und seine Antworten verlassen den Mac nie. „Wie lange noch“ kann Claude Code nicht schätzen; das Widget zeigt, wie lange Claude schon arbeitet und wann es fertig wurde.
 
 ## Startanimation
 
@@ -238,9 +238,9 @@ Die Datei `~/.config/touchdeck/config.json` kannst du auch von Hand bearbeiten:
 
 ## Sicherheit
 
-TouchDeck ist so gebaut, dass es keine Angriffsfläche ins Netz öffnet und deine Daten bei dir bleiben:
+TouchDeck ist so gebaut, dass es kaum Angriffsfläche ins Netz öffnet und deine Daten bei dir bleiben:
 
-- **Kein offener Port:** TouchDeck lauscht auf keinem Netzwerk-Port. Niemand kann es von außen ansprechen.
+- **Höchstens ein offener Port:** Ohne Claude-Widget lauscht TouchDeck auf keinem Netzwerk-Port. Mit Claude-Widget nimmt es auf Port 8791 Meldungen an – nur aus dem Heimnetz und dem Tailscale-Netz, nur mit dem geheimen Schlüssel, höchstens 8 Verbindungen gleichzeitig und höchstens 64 KB pro Meldung. Unsinnige Werte werden verworfen.
 - **PIN-Schutz:** Unter „✎ Bearbeiten“ → „🔒 PIN“ legst du eine PIN fest. Dann kann niemand ohne PIN Buttons ändern, eigene Befehle einschleusen oder die App beenden. Nach 5 falschen Versuchen ist 60 Sekunden Pause. Die PIN wird nur als sicherer Hash gespeichert (PBKDF2).
 - **Einstellungen privat:** `config.json`, eigene Bilder und die Browserdaten sind nur für deinen Benutzer lesbar (Rechte 600/700).
 - **Abgeschotteter Browser:** Webseiten in TouchDeck dürfen keine lokalen Dateien öffnen (`file://`) und haben keinen Zugriff auf Kamera, Mikrofon, Standort, Bildschirm oder Zwischenablage. Downloads sind gesperrt, Plugins aus. Oben siehst du 🔒 (verschlüsselt) oder 🔓 (unverschlüsselt) und die Adresse, wenn eine Seite dich woanders hinleitet.
@@ -248,6 +248,9 @@ TouchDeck ist so gebaut, dass es keine Angriffsfläche ins Netz öffnet und dein
 - **Logins löschen:** „✎ Bearbeiten“ → „🧹 Daten“ löscht alle gespeicherten Logins, Cookies und Seitendaten.
 - **Kein root:** TouchDeck startet nicht als root, weil dann der Schutz des eingebauten Browsers abgeschaltet wäre.
 - **Logos:** Es werden nur PNG-Bilder bis 3 MB mit harmlosen Dateinamen geladen.
+- **Fremde Texte nur als Text:** Songtitel, Playlist-Namen, Gerätenamen aus dem Tailnet oder Container-Namen zeigt TouchDeck nur als reinen Text an – eingeschmuggeltes HTML wird nicht ausgeführt.
+- **Robust gegen Unsinn:** Daten von außen (Drucker, EarnWatch, Spotify, Claude) werden geprüft; unerwartete Werte führen nicht zum Absturz. Unerwartete Fehler landen in `~/.cache/touchdeck/fehler.log`, statt die App zu beenden.
+- **Claude-Widget ohne Chat-Inhalte:** Das Mac-Skript schickt nur Ereignis, Sitzungs-ID, Ordner, Modell, Kosten und Limits – deine Nachrichten an Claude und seine Antworten verlassen den Mac nicht.
 
 TouchDeck schützt aber nicht den ganzen Pi. Dafür solltest du ein eigenes, starkes Passwort für deinen Benutzer setzen, das System aktuell halten (`sudo apt update && sudo apt full-upgrade`) und im Router keine Ports zum Pi freigeben. Für den Fernzugriff ist Tailscale die bessere Wahl.
 
