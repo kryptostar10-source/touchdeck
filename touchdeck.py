@@ -41,7 +41,7 @@ import uuid
 from datetime import datetime, timedelta, timezone
 from urllib.parse import parse_qs, urlencode, urlparse
 
-__version__ = "3.3.0"
+__version__ = "3.4.0"
 
 # Touch-Gesten (Wischen/Zoomen) in Webseiten erlauben
 _flags = os.environ.get("QTWEBENGINE_CHROMIUM_FLAGS", "")
@@ -61,7 +61,7 @@ try:
         QApplication, QMainWindow, QWidget, QStackedWidget, QVBoxLayout,
         QHBoxLayout, QGridLayout, QPushButton, QLabel, QLineEdit, QFrame,
         QSizePolicy, QCheckBox, QButtonGroup, QScrollArea, QScroller, QToolButton,
-        QSlider, QProgressBar, QAbstractButton,
+        QSlider, QProgressBar, QAbstractButton, QGraphicsOpacityEffect,
     )
     from PyQt6.QtNetwork import QNetworkAccessManager, QNetworkRequest, QNetworkReply, QTcpSocket
     QT6 = True
@@ -76,7 +76,7 @@ except ImportError:
             QApplication, QMainWindow, QWidget, QStackedWidget, QVBoxLayout,
             QHBoxLayout, QGridLayout, QPushButton, QLabel, QLineEdit, QFrame,
             QSizePolicy, QCheckBox, QButtonGroup, QScrollArea, QScroller, QToolButton,
-            QSlider, QProgressBar, QAbstractButton,
+            QSlider, QProgressBar, QAbstractButton, QGraphicsOpacityEffect,
         )
         from PyQt5.QtNetwork import QNetworkAccessManager, QNetworkRequest, QNetworkReply, QTcpSocket
         QT6 = False
@@ -3307,6 +3307,229 @@ class PageDots(QWidget):
 # Startseite: Dashboard + Kachel-Seiten zum Wischen
 # ---------------------------------------------------------------------------
 
+class TileDragger(QObject):
+    """Kacheln im Bearbeiten-Modus verschieben: kurz halten, ziehen, loslassen.
+    Am linken/rechten Rand kurz verweilen blättert zur Nachbarseite."""
+    PRESS = _enum(QEvent, "Type", "MouseButtonPress")
+    MOVE = _enum(QEvent, "Type", "MouseMove")
+    RELEASE = _enum(QEvent, "Type", "MouseButtonRelease")
+    LIFT_MS = 350
+    EDGE = 36
+
+    def __init__(self, home):
+        super().__init__(home)
+        self.home = home
+        self.cand = None          # (Kachel, ID) zwischen Drücken und Anheben
+        self.drag = None          # ID der gezogenen Kachel
+        self.tile = None
+        self.ghost = None
+        self.marker = None
+        self.target = None        # ("tile", id) | ("add",) | ("end", page) | None
+        self.press = None
+        self.offset = QPoint()
+        self.lift = QTimer(self)
+        self.lift.setSingleShot(True)
+        self.lift.timeout.connect(self._lift)
+        self.edge = QTimer(self)
+        self.edge.setSingleShot(True)
+        self.edge.timeout.connect(self._edge_flip)
+        self.edge_dir = 0
+        QApplication.instance().installEventFilter(self)   # nach dem Pager → läuft vor ihm
+
+    def _tile_at(self, obj):
+        w = obj
+        while w is not None and w is not self.home:
+            if isinstance(w, Tile):
+                return w
+            w = w.parentWidget()
+        return None
+
+    def _id_of(self, tile):
+        for bid, t in self.home.tiles.items():
+            if t is tile:
+                return bid
+        return None
+
+    def eventFilter(self, obj, ev):
+        t = ev.type()
+        if t not in (self.PRESS, self.MOVE, self.RELEASE):
+            return False
+        if self.drag is not None:
+            pos = _global_pos(ev)
+            if t == self.MOVE:
+                self._follow(pos)
+                return True
+            if t == self.RELEASE:
+                QTimer.singleShot(0, self._drop)   # erst das Loslassen zustellen, dann neu aufbauen
+                return False
+            return True
+        if not self.home.edit_mode or not self.home.isVisible() or not isinstance(obj, QWidget):
+            return False
+        if t == self.PRESS:
+            self.cand = None
+            if ev.button() != LEFT_BUTTON or not self.home.isAncestorOf(obj):
+                return False
+            tile = self._tile_at(obj)
+            bid = self._id_of(tile) if tile is not None else None
+            if bid is None:
+                return False
+            self.cand = (tile, bid)
+            self.press = _global_pos(ev)
+            self.lift.start(self.LIFT_MS)
+            return False
+        if self.cand is None:
+            return False
+        pos = _global_pos(ev)
+        if t == self.MOVE:
+            if (pos - self.press).manhattanLength() > 18:
+                self.cand = None        # zu früh bewegt → normales Wischen
+                self.lift.stop()
+            return False
+        self.cand = None                # losgelassen vor dem Anheben → normaler Tipp
+        self.lift.stop()
+        return False
+
+    def _lift(self):
+        if self.cand is None or not self.home.edit_mode:
+            return
+        tile, bid = self.cand
+        self.cand = None
+        if not tile.isVisible():
+            return
+        tile.setDown(False)
+        tile._timer.stop()
+        tile._held = True               # Loslassen öffnet nicht den Editor
+        self.drag, self.tile = bid, tile
+        src = tile.grab()
+        pm = QPixmap(src.size())
+        pm.setDevicePixelRatio(src.devicePixelRatio())
+        pm.fill(QColor(0, 0, 0, 0))
+        painter = QPainter(pm)
+        painter.setRenderHint(ANTIALIAS)
+        clip = QPainterPath()
+        clip.addRoundedRect(1, 1, tile.width() - 2, tile.height() - 2, 16, 16)
+        painter.setClipPath(clip)
+        painter.drawPixmap(0, 0, src)
+        painter.end()
+        self.ghost = QLabel(self.home)
+        self.ghost.setStyleSheet("background: transparent;")
+        self.ghost.setPixmap(pm)
+        self.ghost.setAttribute(WA_MOUSE_TRANSPARENT, True)
+        self.ghost.resize(pm.size())
+        eff = QGraphicsOpacityEffect(self.ghost)
+        eff.setOpacity(0.88)
+        self.ghost.setGraphicsEffect(eff)
+        dim = QGraphicsOpacityEffect(tile)
+        dim.setOpacity(0.25)
+        tile.setGraphicsEffect(dim)
+        self.offset = tile.mapToGlobal(QPoint(0, 0)) - self.press
+        self.marker = QFrame(self.home)
+        self.marker.setAttribute(WA_MOUSE_TRANSPARENT, True)
+        self.marker.setStyleSheet("background: rgba(56,189,248,0.18); border: 3px solid #38bdf8;"
+                                  " border-radius: 16px;")
+        self.marker.hide()
+        self.ghost.show()
+        self.ghost.raise_()
+        self._follow(self.press)
+
+    def _page(self):
+        pages = self.home.pager.pages
+        i = self.home.pager.index
+        return pages[i] if 0 <= i < len(pages) else None
+
+    def _follow(self, pos):
+        if self.ghost is None:
+            return
+        self.ghost.move(self.home.mapFromGlobal(pos + self.offset))
+        self.ghost.raise_()
+        page = self._page()
+        self.target = None
+        rect = None
+        if page is not None and page in self.home.app_pages:
+            for bid, tile in self.home.tiles.items():
+                if bid == self.drag or not page.isAncestorOf(tile):
+                    continue
+                g = QRect(tile.mapToGlobal(QPoint(0, 0)), tile.size())
+                if g.contains(pos):
+                    self.target, rect = ("tile", bid), g
+                    break
+            add = getattr(self.home, "add_tile", None)
+            if self.target is None and add is not None and page.isAncestorOf(add):
+                g = QRect(add.mapToGlobal(QPoint(0, 0)), add.size())
+                if g.contains(pos):
+                    self.target, rect = ("add",), g
+            if self.target is None:
+                self.target = ("end", page)
+        if rect is not None:
+            self.marker.setGeometry(QRect(self.home.mapFromGlobal(rect.topLeft()), rect.size()))
+            self.marker.show()
+            self.marker.raise_()
+            self.ghost.raise_()
+        else:
+            self.marker.hide()
+        # am Rand verweilen = umblättern
+        x = self.home.mapFromGlobal(pos).x()
+        d = -1 if x < self.EDGE else (1 if x > self.home.width() - self.EDGE else 0)
+        if d != self.edge_dir:
+            self.edge_dir = d
+            self.edge.stop()
+            if d:
+                self.edge.start(600)
+
+    def _edge_flip(self):
+        if self.drag is None or not self.edge_dir:
+            return
+        pages = self.home.pager.pages
+        nxt = self.home.pager.index + self.edge_dir
+        if 0 <= nxt < len(pages) and pages[nxt] in self.home.app_pages:
+            self.home.pager.go(nxt, self.edge_dir)
+        self.edge.start(900)       # weiter blättern, solange der Finger am Rand bleibt
+
+    def _drop(self):
+        bid, target = self.drag, self.target
+        self.cancel()
+        if bid is None or target is None:
+            return
+        ids = [b.get("id") for b in self.home.cfg.get("buttons", [])]
+        if bid not in ids:
+            return
+        old = ids.index(bid)
+        rest = [i for i in ids if i != bid]
+        if target[0] == "tile":
+            if target[1] not in rest:
+                return
+            t_old = ids.index(target[1])
+            pos = rest.index(target[1]) + (1 if old < t_old else 0)
+        elif target[0] == "add":
+            pos = len(rest)
+        else:
+            on_page = [b for b, t in self.home.tiles.items() if b != bid and target[1].isAncestorOf(t)]
+            if not on_page:
+                return
+            pos = max(rest.index(b) for b in on_page if b in rest) + 1
+        new = rest[:pos] + [bid] + rest[pos:]
+        if new != ids:
+            self.home.reorder_requested.emit(new)
+
+    def cancel(self):
+        self.lift.stop()
+        self.edge.stop()
+        self.edge_dir = 0
+        self.cand = None
+        if self.tile is not None:
+            try:
+                self.tile.setGraphicsEffect(None)
+            except RuntimeError:
+                pass
+        for w in (self.ghost, self.marker):
+            if w is not None:
+                w.hide()
+                w.deleteLater()
+        self.ghost = self.marker = self.tile = None
+        self.drag = None
+        self.target = None
+
+
 class HomePage(QWidget):
     tile_tapped = pyqtSignal(dict)
     tile_held = pyqtSignal(dict)
@@ -3318,6 +3541,7 @@ class HomePage(QWidget):
     wipe_requested = pyqtSignal()
     rebuilt = pyqtSignal()
     page_changed = pyqtSignal(int)
+    reorder_requested = pyqtSignal(list)
 
     HEADER_H = 50
     DOTS_H = 22
@@ -3381,6 +3605,8 @@ class HomePage(QWidget):
         self._clock_timer.timeout.connect(self._tick)
         self._clock_timer.start(1000)
         self._tick()
+        self.add_tile = None
+        self.dragger = TileDragger(self)
 
     # -- Allgemein -----------------------------------------------------------
 
@@ -3449,6 +3675,7 @@ class HomePage(QWidget):
             self.pager.go(0, 0, animate=False)
 
     def set_edit_mode(self, on):
+        self.dragger.cancel()
         self.edit_mode = on
         self.edit_btn.setChecked(on)
         self.edit_btn.setText("✓ Fertig" if on else "✎ Bearbeiten")
@@ -3505,7 +3732,9 @@ class HomePage(QWidget):
                 new_page()
                 place(item, iw, ih)
 
+        self.dragger.cancel()
         self.tiles = {}
+        self.add_tile = None
         widgets = []
         for placed in pages:
             page = QWidget()
@@ -3520,6 +3749,7 @@ class HomePage(QWidget):
                 if item == "ADD":
                     tile = Tile("＋", "Neu", "#334155", edit_mode=True)
                     tile.tapped.connect(self.add_requested.emit)
+                    self.add_tile = tile
                 else:
                     cls = {"earnwatch": EarnTile, "printer": PrinterTile}.get(item.get("type"), Tile)
                     tile = cls(item.get("icon"), item.get("name", ""), item.get("color"),
@@ -6932,6 +7162,7 @@ class MainWindow(QMainWindow):
         self.editor.cancelled.connect(self.go_home)
         self.editor.delete_requested.connect(self.on_delete)
         self.editor.move_requested.connect(self.on_move)
+        self.home.reorder_requested.connect(self.on_reorder)
 
         self.overlay = Overlay(central)
         self.pinpad = PinPad(central)
@@ -7214,7 +7445,8 @@ class MainWindow(QMainWindow):
             self.home.set_edit_mode(False)
             self.unlocked_until = 0.0
         else:
-            self.require_unlock(lambda: self.home.set_edit_mode(True))
+            self.require_unlock(lambda: (self.home.set_edit_mode(True),
+                                         self.toast("Antippen = bearbeiten · kurz halten und ziehen = verschieben")))
 
     def set_pin(self):
         has_pin = bool(self.cfg.get("pin"))
@@ -7524,6 +7756,13 @@ class MainWindow(QMainWindow):
             self.go_home()
             self.toast("Gelöscht")
         self.overlay.ask("Diesen Button wirklich löschen?", "Löschen", really, danger=True)
+
+    def on_reorder(self, ids):
+        by_id = {b.get("id"): b for b in self.cfg["buttons"]}
+        if sorted(ids) != sorted(by_id):
+            return
+        self.cfg["buttons"] = [by_id[i] for i in ids]
+        self._persist()
 
     def on_move(self, bid, delta):
         idx = self._index(bid)

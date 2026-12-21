@@ -36,6 +36,8 @@ Die Startseite zeigt wie [PhoneBox](https://github.com/ersinkoc/phonebox) Uhr, W
 
 Kacheln gibt es in vier Größen: **1×1, 2×1, 1×2, 2×2**. Neue Widgets findest du im Editor unter „📋 Vorlagen“ → „🧩 Widgets“.
 
+**Kacheln verschieben:** Oben auf **✎ Bearbeiten** tippen, dann eine Kachel **kurz halten** – sie hebt sich an – und an die neue Stelle **ziehen**. Das blaue Feld zeigt, wo sie landet. Zum Umblättern die Kachel kurz an den linken oder rechten Rand halten. Auf einer freien Fläche losgelassen, kommt sie ans Ende dieser Seite. Kurz antippen öffnet wie bisher den Editor.
+
 - **🌐 Webseiten in der App:** Portainer, Proxmox, Home Assistant, NAS und so weiter öffnen sich im Vollbild in TouchDeck. Oben gibt es Start, Zurück, Vor und Neu laden. Logins bleiben gespeichert, bis zu 4 Seiten bleiben im Hintergrund offen.
 - **🚀 Programme:** startet Programme auf dem Pi, zum Beispiel Terminal, Dateimanager oder VLC.
 - **🎵 Spotify-Seite:** Albumcover, Titel, Fortschritt, ⏮ ⏯ ⏭, Zufall, Wiederholen, Lautstärke, deine Playlists mit Bildern und die Wahl des Wiedergabegeräts (z. B. Raspotify, Handy, PC). Läuft über die offizielle Spotify-Schnittstelle und braucht Premium (siehe unten).
