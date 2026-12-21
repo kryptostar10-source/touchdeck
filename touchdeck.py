@@ -42,7 +42,7 @@ import uuid
 from datetime import datetime, timedelta, timezone
 from urllib.parse import parse_qs, urlencode, urlparse
 
-__version__ = "3.7.0"
+__version__ = "3.8.0"
 
 # Touch-Gesten (Wischen/Zoomen) in Webseiten erlauben
 _flags = os.environ.get("QTWEBENGINE_CHROMIUM_FLAGS", "")
@@ -55,7 +55,7 @@ os.environ["QTWEBENGINE_CHROMIUM_FLAGS"] = _flags.strip()
 try:
     from PyQt6.QtCore import (Qt, QUrl, QTimer, QProcess, QProcessEnvironment, QObject, QRect,
                               QSize, QStandardPaths, QEvent, QCoreApplication, QPoint,
-                              QPropertyAnimation, QEasingCurve, pyqtSignal)
+                              QPropertyAnimation, QEasingCurve, pyqtSignal, QPointF)
     from PyQt6.QtGui import (QColor, QIcon, QPixmap, QKeyEvent, QPainter, QPainterPath, QPen, QBrush,
                              QLinearGradient, QRadialGradient, QFont, QFontMetrics)
     from PyQt6.QtWidgets import (
@@ -64,7 +64,8 @@ try:
         QSizePolicy, QCheckBox, QButtonGroup, QScrollArea, QScroller, QToolButton,
         QSlider, QProgressBar, QAbstractButton, QGraphicsOpacityEffect,
     )
-    from PyQt6.QtNetwork import QNetworkAccessManager, QNetworkRequest, QNetworkReply, QTcpSocket
+    from PyQt6.QtNetwork import (QNetworkAccessManager, QNetworkRequest, QNetworkReply, QTcpSocket,
+                                 QTcpServer, QHostAddress)
     try:
         from PyQt6 import sip
     except ImportError:
@@ -74,7 +75,7 @@ except ImportError:
     try:
         from PyQt5.QtCore import (Qt, QUrl, QTimer, QProcess, QProcessEnvironment, QObject, QRect,
                                   QSize, QStandardPaths, QEvent, QCoreApplication, QPoint,
-                                  QPropertyAnimation, QEasingCurve, pyqtSignal)
+                                  QPropertyAnimation, QEasingCurve, pyqtSignal, QPointF)
         from PyQt5.QtGui import (QColor, QIcon, QPixmap, QKeyEvent, QPainter, QPainterPath, QPen, QBrush,
                                  QLinearGradient, QRadialGradient, QFont, QFontMetrics)
         from PyQt5.QtWidgets import (
@@ -83,7 +84,8 @@ except ImportError:
             QSizePolicy, QCheckBox, QButtonGroup, QScrollArea, QScroller, QToolButton,
             QSlider, QProgressBar, QAbstractButton, QGraphicsOpacityEffect,
         )
-        from PyQt5.QtNetwork import QNetworkAccessManager, QNetworkRequest, QNetworkReply, QTcpSocket
+        from PyQt5.QtNetwork import (QNetworkAccessManager, QNetworkRequest, QNetworkReply, QTcpSocket,
+                                     QTcpServer, QHostAddress)
         try:
             from PyQt5 import sip
         except ImportError:
@@ -259,17 +261,17 @@ TYPE_IMAGES = {"web": "builtin:web", "app": "builtin:application", "cmd": "built
                "spotify": "logo-spotify.png", "stats": "builtin:chip", "clock": "",
                "weather": "", "check": "builtin:server", "docker": "logo-docker.png",
                "timer": "builtin:clock-outline", "printer": "logo-bambu-lab.png",
-               "tailscale": "logo-tailscale-light.png", "earnwatch": "builtin:earnwatch"}
+               "tailscale": "logo-tailscale-light.png", "earnwatch": "builtin:earnwatch", "claude": ""}
 
 TYPES = [("web", "🌐 Webseite"), ("app", "🚀 Programm"), ("cmd", "⚡ Befehl"),
          ("spotify", "🎵 Spotify"), ("stats", "📊 Pi-Status"), ("clock", "🕒 Uhr"),
          ("weather", "🌤 Wetter"), ("check", "🟢 Erreichbar?"), ("docker", "🐳 Docker"),
          ("timer", "⏱ Timer"), ("printer", "🖨️ Bambu-Drucker"), ("tailscale", "🔗 Tailscale"),
-         ("earnwatch", "📈 EarnWatch")]
+         ("earnwatch", "📈 EarnWatch"), ("claude", "✳️ Claude")]
 TYPE_NAMES = dict(TYPES)
-NO_TARGET_TYPES = {"spotify", "stats", "clock", "tailscale"}      # brauchen kein Ziel
+NO_TARGET_TYPES = {"spotify", "stats", "clock", "tailscale", "claude"}      # brauchen kein Ziel
 WIDGET_TYPES = {"stats", "clock", "weather", "check", "docker", "timer", "printer", "tailscale",
-                "earnwatch"}
+                "earnwatch", "claude"}
 SIZES = ["1x1", "2x1", "1x2", "2x2"]
 WEATHER_GEO = os.environ.get("TOUCHDECK_WEATHER_GEO", "https://geocoding-api.open-meteo.com/v1/search")
 WEATHER_API = os.environ.get("TOUCHDECK_WEATHER_API", "https://api.open-meteo.com/v1/forecast")
@@ -299,6 +301,7 @@ PLACEHOLDERS = {
     "printer": "IP Seriennummer Zugangscode, z. B. 192.168.2.60 03919C123456789 12345678",
     "tailscale": "– nicht nötig, zeigt deine Tailscale-Geräte –",
     "earnwatch": "Adresse Schlüssel, z. B. https://earnwatch.tail1234.ts.net ew_…",
+    "claude": "– nicht nötig, Claude Code auf dem Mac schickt die Werte (siehe README) –",
     "web": "Adresse, z. B. http://192.168.2.147:9003",
     "app": "Programm, z. B. lxterminal",
     "cmd": "Befehl, z. B. docker restart portainer",
@@ -1442,6 +1445,164 @@ class PrinterTile(Tile):
         p.end()
 
 
+class ClaudeTile(Tile):
+    """Claude-Verbrauch im Stil eines Usage-Meters: 5-Stunden- und Wochenlimit als Balken,
+    Rücksetzzeit, 🔥 bei zu schnellem Verbrauch, darüber der Zustand von Claude Code."""
+
+    ORANGE = QColor("#d97757")
+    WINDOWS = (("five_hour", "5 Std", 5 * 3600), ("seven_day", "Woche", 7 * 86400))
+
+    def __init__(self, icon, name, color, image="", edit_mode=False, parent=None):
+        super().__init__(icon, name, color, image, edit_mode, parent)
+        for lbl in (self.icon_lbl, self.name_lbl, self.sub_lbl):
+            lbl.hide()
+        self.data = {}
+
+    def _restyle(self):
+        self.setStyleSheet("QPushButton { background: transparent; border: none; }")
+        self.update()
+
+    def set_live(self, main, sub="", alert=None, icon_text=None):
+        self.live = True
+        self.update()
+
+    def set_claude(self, data):
+        self.data = data or {}
+        self.update()
+
+    def resizeEvent(self, event):
+        QPushButton.resizeEvent(self, event)
+
+    @staticmethod
+    def level_color(pct):
+        if pct >= 90:
+            return QColor("#ef4444")
+        if pct >= 75:
+            return QColor("#f59e0b")
+        return QColor("#22c55e")
+
+    def _font(self, px, bold=True):
+        f = QFont(self.font())
+        f.setPixelSize(max(9, int(px)))
+        f.setBold(bold)
+        return f
+
+    def _star(self, p, cx, cy, r):
+        pen = QPen(self.ORANGE)
+        pen.setWidthF(max(1.6, r * 0.32))
+        pen.setCapStyle(_enum(Qt, "PenCapStyle", "RoundCap"))
+        p.setPen(pen)
+        import math
+        for i in range(6):
+            a = math.pi * i / 6
+            dx, dy = math.cos(a) * r, math.sin(a) * r
+            p.drawLine(QPointF(cx - dx, cy - dy), QPointF(cx + dx, cy + dy))
+
+    def paintEvent(self, _event):
+        p = QPainter(self)
+        p.setRenderHint(ANTIALIAS)
+        w, h = self.width(), self.height()
+        bg = QPainterPath()
+        bg.addRoundedRect(1, 1, w - 2, h - 2, 16, 16)
+        grad = QLinearGradient(0, 0, w, h)
+        grad.setColorAt(0, QColor(46, 30, 22))
+        grad.setColorAt(1, QColor(18, 14, 12))
+        p.fillPath(bg, QBrush(grad))
+        if self.isDown():
+            p.fillPath(bg, QColor(255, 255, 255, 25))
+        if self.edit_mode:
+            pen = QPen(QColor(255, 255, 255, 220))
+            pen.setWidth(3)
+            pen.setStyle(_enum(Qt, "PenStyle", "DashLine"))
+            p.setPen(pen)
+            p.drawPath(bg)
+
+        left = _enum(Qt, "AlignmentFlag", "AlignLeft") | _enum(Qt, "AlignmentFlag", "AlignVCenter")
+        right = _enum(Qt, "AlignmentFlag", "AlignRight") | _enum(Qt, "AlignmentFlag", "AlignVCenter")
+        white, dim = QColor("white"), QColor(255, 255, 255, 150)
+        pad = max(8, int(min(w, h) * 0.08))
+        x0, x1 = pad, w - pad
+        lim = self.data.get("limits") or {}
+        sess = claude_main_session(self.data)
+
+        # Kopf: Stern + „Claude“, rechts der Zustand
+        top_h = max(14, min(24, int(h * 0.15)))
+        self._star(p, x0 + top_h / 2, pad + top_h / 2, top_h * 0.42)
+        p.setFont(self._font(top_h * 0.82))
+        p.setPen(white)
+        p.drawText(QRect(int(x0 + top_h + 6), pad, w, top_h), left, "Claude")
+        state = sess.get("state")
+        st_txt = claude_state_text(sess)
+        if st_txt:
+            col = {"working": self.ORANGE, "waiting": QColor("#f59e0b"), "done": QColor("#22c55e")}.get(state, dim)
+            tf = self._font(top_h * 0.66, True)
+            fm = QFontMetrics(tf)
+            room = int((x1 - x0) * 0.6)
+            text = fm.elidedText(st_txt, ELIDE_RIGHT, room - top_h)
+            tw = fm.horizontalAdvance(text) + top_h
+            rect = QRect(x1 - tw, pad, tw, top_h)
+            pill = QPainterPath()
+            pill.addRoundedRect(rect.x(), rect.y(), rect.width(), rect.height(), top_h / 2, top_h / 2)
+            fill = QColor(col)
+            fill.setAlpha(55)
+            p.fillPath(pill, fill)
+            p.setFont(tf)
+            p.setPen(col.lighter(130))
+            p.drawText(rect, ALIGN_CENTER, text)
+
+        # zwei Balken
+        y = pad + top_h + max(4, int(h * 0.06))
+        bottom = h - pad
+        rows = [(k, lab, span) for k, lab, span in self.WINDOWS]
+        row_h = (bottom - y) / len(rows) if rows else 0
+        if not lim:
+            p.setFont(self._font(max(11, h * 0.09), False))
+            p.setPen(dim)
+            p.drawText(QRect(x0, int(y), x1 - x0, int(bottom - y)), left | _enum(Qt, "TextFlag", "TextWordWrap"),
+                       "Noch keine Daten – auf dem Mac claude/install-mac.sh ausführen")
+            p.end()
+            return
+        lab_w = int(min(70, (x1 - x0) * 0.2))
+        for i, (key, label, span) in enumerate(rows):
+            wnd = lim.get(key)
+            ry = y + i * row_h
+            line_h = row_h * 0.46
+            p.setFont(self._font(line_h * 0.78, True))
+            p.setPen(dim)
+            p.drawText(QRect(x0, int(ry), lab_w, int(line_h)), left, label)
+            if not wnd:
+                p.drawText(QRect(x0 + lab_w, int(ry), x1 - x0 - lab_w, int(line_h)), left, "–")
+                continue
+            pct = max(0.0, float(wnd.get("pct") or 0))
+            reset = float(wnd.get("reset") or 0)
+            col = self.level_color(pct)
+            # 🔥: mehr verbraucht, als im Zeitfenster bisher „dran“ wäre
+            elapsed = span - max(0.0, reset - time.time()) if reset else 0
+            hot = elapsed > span * 0.1 and pct > 100 * elapsed / span * 1.15 and pct >= 20
+            right_txt = f"{pct:.0f} %" + (" 🔥" if hot else "")
+            pf = self._font(line_h * 0.86, True)
+            p.setFont(pf)
+            p.setPen(col.lighter(115))
+            pw = QFontMetrics(pf).horizontalAdvance(right_txt) + 4
+            p.drawText(QRect(x1 - pw, int(ry), pw, int(line_h)), right, right_txt)
+            if reset:
+                p.setFont(self._font(line_h * 0.66, False))
+                p.setPen(dim)
+                p.drawText(QRect(x0 + lab_w, int(ry), x1 - x0 - lab_w - pw - 6, int(line_h)), left,
+                           f"↺ {_fmt_until(reset)}")
+            # Balken
+            by = ry + line_h + row_h * 0.08
+            bh = max(6, row_h * 0.22)
+            track = QPainterPath()
+            track.addRoundedRect(x0, by, x1 - x0, bh, bh / 2, bh / 2)
+            p.fillPath(track, QColor(255, 255, 255, 30))
+            if pct > 0:
+                fill = QPainterPath()
+                fill.addRoundedRect(x0, by, max(bh, (x1 - x0) * min(1.0, pct / 100)), bh, bh / 2, bh / 2)
+                p.fillPath(fill, col)
+        p.end()
+
+
 # ---------------------------------------------------------------------------
 # Bildschirmtastatur
 # ---------------------------------------------------------------------------
@@ -2010,6 +2171,7 @@ class EditorPage(QWidget):
          "logo-bambu-lab.png"),
         ("EarnWatch", "earnwatch", "https://earnwatch.DEIN-TAILNET.ts.net SCHLÜSSEL", "2x1", "#15803d",
          "builtin:earnwatch"),
+        ("Claude", "claude", "claude", "2x1", "#d97757", ""),
     ]
 
     def _choose_widget(self, index):
@@ -4328,7 +4490,7 @@ class HomePage(QWidget):
                     tile.tapped.connect(self.add_requested.emit)
                     self.add_tile = tile
                 else:
-                    cls = {"earnwatch": EarnTile, "printer": PrinterTile}.get(item.get("type"), Tile)
+                    cls = {"earnwatch": EarnTile, "printer": PrinterTile, "claude": ClaudeTile}.get(item.get("type"), Tile)
                     tile = cls(item.get("icon"), item.get("name", ""), item.get("color"),
                                image=item.get("image", ""), edit_mode=self.edit_mode)
                     tile.tapped.connect(lambda b=item: self.tile_tapped.emit(b))
@@ -6454,6 +6616,163 @@ class TailscaleService(QObject):
         self.cancel_login()
 
 
+def claude_main_session(claude):
+    """Die wichtigste Sitzung: wartende/arbeitende zuerst, sonst die zuletzt aktive."""
+    sessions = list(((claude or {}).get("sessions") or {}).values())
+    if not sessions:
+        return {}
+    rank = {"waiting": 0, "working": 1}
+    return sorted(sessions, key=lambda v: (rank.get(v.get("state"), 2), -v.get("seen", 0)))[0]
+
+
+def claude_state_text(sess):
+    st = (sess or {}).get("state")
+    now = time.time()
+    if st == "working" and sess.get("since"):
+        return f"arbeitet seit {max(1, int((now - sess['since']) // 60))} min" if now - sess["since"] >= 60 \
+            else "arbeitet …"
+    if st == "waiting":
+        return "wartet auf dich"
+    if st == "done" and sess.get("done"):
+        took = sess.get("took")
+        return "fertig " + _fmt_ago(sess["done"]) + (f" (nach {max(1, int(took // 60))} min)" if took and took >= 60 else "")
+    if st == "ended":
+        return "Sitzung beendet"
+    return ""
+
+
+CLAUDE_PORT = int(os.environ.get("TOUCHDECK_CLAUDE_PORT", "8791"))
+CLAUDE_TOKEN_FILE = os.path.join(CONFIG_DIR, "claude.token")
+
+
+def claude_token():
+    """Geheimer Schlüssel, mit dem Claude Code auf dem Mac Werte schicken darf (wird einmal erzeugt)."""
+    try:
+        with open(CLAUDE_TOKEN_FILE, encoding="utf-8") as f:
+            tok = f.read().strip()
+        if len(tok) >= 24:
+            return tok
+    except OSError:
+        pass
+    tok = base64.urlsafe_b64encode(os.urandom(30)).decode().rstrip("=")
+    try:
+        private_dir(CONFIG_DIR)
+        fd = os.open(CLAUDE_TOKEN_FILE, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(tok + "\n")
+    except OSError:
+        pass
+    return tok
+
+
+class ClaudeReceiver(QObject):
+    """Nimmt Statuszeile und Hooks von Claude Code an (HTTP-POST, nur Heimnetz/Tailscale, mit Schlüssel)."""
+    received = pyqtSignal(str, object)      # ("status" | "hook", JSON)
+    MAX_BODY = 64 * 1024
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.server = None
+        self.token = ""
+
+    def start(self):
+        if self.server is not None and self.server.isListening():
+            return True
+        self.token = claude_token()
+        self.server = QTcpServer(self)
+        self.server.newConnection.connect(self._accept)
+        any_addr = getattr(QHostAddress, "SpecialAddress", QHostAddress).Any
+        return self.server.listen(QHostAddress(any_addr), CLAUDE_PORT)
+
+    def stop(self):
+        if self.server is not None:
+            self.server.close()
+            self.server.deleteLater()
+            self.server = None
+
+    def _accept(self):
+        while self.server is not None and self.server.hasPendingConnections():
+            sock = self.server.nextPendingConnection()
+            peer = sock.peerAddress().toString().replace("::ffff:", "")
+            if not is_local_host(peer):
+                sock.abort()                     # nur Heimnetz und Tailscale
+                sock.deleteLater()
+                continue
+            buf = bytearray()
+            sock.readyRead.connect(lambda s=sock, b=buf: self._read(s, b))
+            sock.disconnected.connect(sock.deleteLater)
+            QTimer.singleShot(5000, lambda s=sock: alive(s) and s.abort())
+
+    def _reply(self, sock, code, text):
+        sock.write(f"HTTP/1.1 {code} {text}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".encode())
+        sock.disconnectFromHost()
+
+    def _read(self, sock, buf):
+        buf += bytes(sock.readAll())
+        if len(buf) > self.MAX_BODY + 8192:
+            self._reply(sock, 413, "Too Large")
+            return
+        head_end = buf.find(b"\r\n\r\n")
+        if head_end < 0:
+            return
+        head = buf[:head_end].decode("latin-1", errors="replace").split("\r\n")
+        parts = head[0].split()
+        headers = {}
+        for line in head[1:]:
+            k, _, v = line.partition(":")
+            headers[k.strip().lower()] = v.strip()
+        try:
+            length = int(headers.get("content-length", "0"))
+        except ValueError:
+            length = -1
+        if length < 0 or length > self.MAX_BODY:
+            self._reply(sock, 400, "Bad Request")
+            return
+        body = bytes(buf[head_end + 4:])
+        if len(body) < length:
+            return                               # Rest kommt noch
+        auth = headers.get("authorization", "")
+        tok = auth[7:].strip() if auth.lower().startswith("bearer ") else ""
+        if not self.token or not hmac.compare_digest(tok.encode(), self.token.encode()):
+            self._reply(sock, 401, "Unauthorized")
+            return
+        if len(parts) < 2 or parts[0] != "POST" or parts[1] not in ("/claude/status", "/claude/hook"):
+            self._reply(sock, 404, "Not Found")
+            return
+        try:
+            data = json.loads(body[:length].decode("utf-8"))
+        except ValueError:
+            data = None
+        if not isinstance(data, dict):
+            self._reply(sock, 400, "Bad Request")
+            return
+        self._reply(sock, 204, "No Content")
+        self.received.emit(parts[1].rsplit("/", 1)[-1], data)
+
+
+def _fmt_until(ts):
+    """„in 2 Std 10 min“ / „Do 14:00“ bis zu einem Zeitpunkt."""
+    rest = ts - time.time()
+    if rest <= 0:
+        return "jetzt"
+    if rest < 20 * 3600:
+        h, m = divmod(int(rest // 60), 60)
+        return f"{h} Std {m} min" if h else f"{m} min"
+    dt = datetime.fromtimestamp(ts)
+    return f"{WEEKDAYS[dt.weekday()][:2]} {dt:%H:%M}"
+
+
+def _fmt_ago(ts):
+    rest = int(time.time() - ts)
+    if rest < 60:
+        return "gerade eben"
+    if rest < 3600:
+        return f"vor {rest // 60} min"
+    if rest < 86400:
+        return f"vor {rest // 3600} Std"
+    return f"vor {rest // 86400} T"
+
+
 class WidgetHub(QObject):
     """Holt die Live-Daten für alle Widgets und schreibt sie in die Kacheln."""
     printer_changed = pyqtSignal(str)
@@ -6473,6 +6792,16 @@ class WidgetHub(QObject):
         self.weather_time = {}
         self.earn_time = {}
         self.earn = {}
+        self.claude = {"limits": {}, "sessions": {}, "updated": 0}
+        try:
+            with open(os.path.join(CACHE_DIR, "claude.json"), encoding="utf-8") as f:
+                old = json.load(f)
+            if isinstance(old, dict):
+                self.claude.update({k: old[k] for k in ("limits", "sessions", "updated") if k in old})
+        except (OSError, ValueError):
+            pass
+        self.claude_rx = ClaudeReceiver(self)
+        self.claude_rx.received.connect(self._claude_in)
         self.geo = {}
         self.visible = False
         self._busy = set()
@@ -6504,6 +6833,8 @@ class WidgetHub(QObject):
                 tile.set_earn(self.earn.get(bid))
             if hasattr(tile, "set_printer") and bid in self.printers:
                 tile.set_printer(self.printers[bid].summary())
+            if hasattr(tile, "set_claude"):
+                tile.set_claude(self.claude)
 
     def reapply(self):
         for btn in self.win.cfg.get("buttons", []):
@@ -6521,6 +6852,8 @@ class WidgetHub(QObject):
                 tile.set_earn(self.earn.get(btn.get("id")))
             if hasattr(tile, "set_printer") and btn.get("id") in self.printers:
                 tile.set_printer(self.printers[btn["id"]].summary())
+            if hasattr(tile, "set_claude"):
+                tile.set_claude(self.claude)
         self._tick_fast(force=True)
 
     def set_visible(self, on):
@@ -6564,12 +6897,103 @@ class WidgetHub(QObject):
         self.earn_time.clear()
         if self.buttons("tailscale"):
             self._show_tailscale(self.win.tailscale.status)
+        if self.buttons("claude"):
+            if not self.claude_rx.start():
+                for btn in self.buttons("claude"):
+                    self.set(btn["id"], "Claude", f"Port {CLAUDE_PORT} belegt", alert=True)
+            self._show_claude()
+        else:
+            self.claude_rx.stop()
         if self.visible:
             QTimer.singleShot(100, self._tick_slow)
 
     def shutdown(self):
         for printer in self.printers.values():
             printer.stop()
+        self.claude_rx.stop()
+
+    # -- Claude (Claude Code auf dem Mac) ------------------------------------
+
+    def _claude_in(self, kind, data):
+        now = time.time()
+        sid = str(data.get("session_id") or "?")[:64]
+        sess = self.claude["sessions"].setdefault(sid, {})
+        sess["seen"] = now
+        if kind == "status":
+            rl = data.get("rate_limits") if isinstance(data.get("rate_limits"), dict) else {}
+            for key in ("five_hour", "seven_day"):
+                w = rl.get(key)
+                if isinstance(w, dict) and w.get("used_percentage") is not None:
+                    try:
+                        self.claude["limits"][key] = {"pct": float(w["used_percentage"]),
+                                                      "reset": float(w.get("resets_at") or 0)}
+                    except (TypeError, ValueError):
+                        pass
+            model = data.get("model") if isinstance(data.get("model"), dict) else {}
+            ws = data.get("workspace") if isinstance(data.get("workspace"), dict) else {}
+            cost = data.get("cost") if isinstance(data.get("cost"), dict) else {}
+            sess["model"] = str(model.get("display_name") or "")[:40]
+            sess["project"] = os.path.basename(str(ws.get("current_dir") or data.get("cwd") or ""))[:40]
+            try:
+                sess["cost"] = float(cost.get("total_cost_usd") or 0)
+            except (TypeError, ValueError):
+                pass
+            sess.setdefault("state", "idle")
+        else:
+            event = str(data.get("hook_event_name") or "")
+            if data.get("cwd"):
+                sess["project"] = os.path.basename(str(data["cwd"]))[:40]
+            if event == "UserPromptSubmit":
+                sess["state"], sess["since"] = "working", now
+            elif event == "Notification":
+                sess["state"] = "waiting"
+                sess["note"] = str(data.get("message") or "")[:80]
+            elif event == "Stop":
+                if sess.get("state") in ("working", "waiting") and sess.get("since"):
+                    sess["took"] = now - sess["since"]      # ganze Aufgabe, auch mit Rückfragen
+                sess["state"], sess["done"] = "done", now
+            elif event == "SessionEnd":
+                sess["state"] = "ended"
+        self.claude["updated"] = now
+        # alte Sitzungen vergessen (älter als 1 Tag)
+        for k in [k for k, v in self.claude["sessions"].items() if now - v.get("seen", 0) > 86400]:
+            del self.claude["sessions"][k]
+        try:
+            private_dir(CACHE_DIR)
+            with open(os.path.join(CACHE_DIR, "claude.json"), "w", encoding="utf-8") as f:
+                json.dump(self.claude, f)
+        except OSError:
+            pass
+        self._show_claude()
+
+    def claude_session(self):
+        return claude_main_session(self.claude)
+
+    def _show_claude(self):
+        lim = self.claude["limits"]
+        five = lim.get("five_hour", {})
+        main = f"{five['pct']:.0f} %" if five else "Claude"
+        sub = claude_state_text(self.claude_session()) or "wartet auf Daten vom Mac"
+        for btn in self.buttons("claude"):
+            self.set(btn["id"], main, sub, alert=bool(five and five.get("pct", 0) >= 90))
+
+    def claude_text(self):
+        lim = self.claude["limits"]
+        parts = []
+        for key, label in (("five_hour", "5 Std"), ("seven_day", "Woche")):
+            w = lim.get(key)
+            if w:
+                parts.append(f"{label} {w['pct']:.0f} % (zurück {_fmt_until(w['reset'])})")
+        sess = self.claude_session()
+        st = claude_state_text(sess)
+        if st:
+            parts.append(st + (f" · {sess['project']}" if sess.get("project") else ""))
+        if self.claude.get("updated"):
+            parts.append(f"aktualisiert {_fmt_ago(self.claude['updated'])}")
+        return "✳️ " + " · ".join(parts) if parts else \
+            "✳️ Noch keine Daten – auf dem Mac claude/install-mac.sh ausführen (siehe README)"
+
+    # ------------------------------------------------------------------------
 
     def _tick_fast(self, force=False):
         now = time.time()
@@ -6581,6 +7005,8 @@ class WidgetHub(QObject):
             dt = datetime.now()
             self.set(btn["id"], dt.strftime("%H:%M"),
                      f"{WEEKDAYS[dt.weekday()]}, {dt.day}. {MONTHS[dt.month - 1]}", icon="")
+        if self.buttons("claude") and (force or int(now) % 20 == 0):
+            self._show_claude()
         if self.buttons("stats") and (force or int(now) % 3 == 0):
             self.stats, self.cpu_prev = read_system_stats(self.cpu_prev)
             for btn in self.buttons("stats"):
@@ -8290,6 +8716,8 @@ class MainWindow(QMainWindow):
             self.open_tailscale()
         elif typ == "earnwatch":
             self.open_earnwatch(btn)
+        elif typ == "claude":
+            self.toast(self.hub.claude_text())
         elif typ == "app":
             self.launch_app(btn)
         elif typ == "cmd":

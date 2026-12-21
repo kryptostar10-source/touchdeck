@@ -33,6 +33,7 @@ Die Startseite zeigt wie [PhoneBox](https://github.com/ersinkoc/phonebox) Uhr, W
 | 🖨️ **Bambu-Drucker** | Status-Display mit großem Fortschrittsring: Prozent, Restzeit, Fertig-Uhrzeit, Schicht, Düse und Bett, AMS-Farben (aktive Spule umrandet). Quadratisch (2×2) rund wie ein Status-Puck, breit (2×1) mit Infos neben dem Ring | Druckerseite mit Pause, Abbrechen, Licht |
 | 🔗 **Tailscale** | wie viele deiner Geräte online sind und die Tailscale-IP des Pi – rot, wenn getrennt | Tailscale-Seite (siehe unten) |
 | 📈 **EarnWatch** | EarnWatch im Kleinformat: Guthaben gesamt, Einnahmen heute, Geräte online und die Tagessäulen der letzten Wochen – Hinweis bei Fehlern | öffnet EarnWatch in TouchDeck (siehe unten) |
+| ✳️ **Claude** | dein Claude-Verbrauch: 5-Stunden- und Wochenlimit als Balken (grün/gelb/rot, 🔥 bei zu schnellem Verbrauch), wann es zurückgesetzt wird, und ob Claude Code gerade arbeitet, auf dich wartet oder fertig ist | alle Werte |
 
 Kacheln gibt es in vier Größen: **1×1, 2×1, 1×2, 2×2**. Neue Widgets findest du im Editor unter „📋 Vorlagen“ → „🧩 Widgets“.
 
@@ -127,6 +128,20 @@ Für die Tagessäulen braucht EarnWatch den Stand vom 21.12.2026 oder neuer (`su
 Das neue Widget landet als 2×1-Kachel **oben auf der ersten App-Seite** (ein Wisch von der Startseite). Es fragt jede Minute neu ab, solange TouchDeck zu sehen ist. **Antippen öffnet EarnWatch selbst** im Vollbild in TouchDeck (nur die Adresse, ohne Schlüssel). Beim ersten Mal meldest du dich mit Benutzer, Passwort und 2FA-Code an – die Anmeldung bleibt gespeichert. Lange drücken bearbeitet das Widget.
 
 **Sicherheit:** Der Schlüssel geht nur an Adressen im Heimnetz oder im Tailscale-Netz, nie ins Internet. Das eigene Zertifikat von EarnWatch wird nur dort akzeptiert.
+
+## Claude (Claude Code auf dem Mac)
+
+Das Claude-Widget zeigt, wie viel von deinem Claude-Limit verbraucht ist und was Claude Code gerade macht. Die Werte kommen offiziell aus der [Statuszeile von Claude Code](https://code.claude.com/docs/en/statusline) und aus [Hooks](https://code.claude.com/docs/en/hooks) – kein Passwort, kein Browser-Cookie. Der Verbrauch kommt mit einem claude.ai-Abo (Pro, Max oder Ultra) und erst nach der ersten Antwort in einer Sitzung.
+
+1. In TouchDeck: **✎ → ＋ → 📋 Vorlagen → 🧩 Widgets → Claude**.
+2. Auf dem **Mac** im Terminal (Pi-Benutzer und -Name anpassen):
+   ```bash
+   curl -fsSL https://raw.githubusercontent.com/kryptostar10-source/touchdeck/main/claude/install-mac.sh | bash -s -- pi@raspberrypi
+   ```
+   Das Skript holt per SSH einen geheimen Schlüssel vom Pi, trägt Statuszeile und Hooks in `~/.claude/settings.json` ein (Sicherung: `settings.json.vor-touchdeck`) und testet die Verbindung. Eine eigene Statuszeile bleibt im Terminal sichtbar.
+3. Claude Code neu starten.
+
+**Sicherheit:** TouchDeck nimmt die Werte auf Port 8791 nur aus dem Heimnetz und über Tailscale an und nur mit dem Schlüssel aus `~/.config/touchdeck/claude.token`. Geschickt werden nur Verbrauch, Zustand, Modell und Ordnername – keine Inhalte deiner Chats. „Wie lange noch“ kann Claude Code nicht schätzen; das Widget zeigt, wie lange Claude schon arbeitet und wann es fertig wurde.
 
 ## Wenn etwas hakt
 
