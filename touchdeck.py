@@ -42,7 +42,7 @@ import uuid
 from datetime import datetime, timedelta, timezone
 from urllib.parse import parse_qs, urlencode, urlparse
 
-__version__ = "3.8.0"
+__version__ = "3.9.0"
 
 # Touch-Gesten (Wischen/Zoomen) in Webseiten erlauben
 _flags = os.environ.get("QTWEBENGINE_CHROMIUM_FLAGS", "")
@@ -261,15 +261,15 @@ TYPE_IMAGES = {"web": "builtin:web", "app": "builtin:application", "cmd": "built
                "spotify": "logo-spotify.png", "stats": "builtin:chip", "clock": "",
                "weather": "", "check": "builtin:server", "docker": "logo-docker.png",
                "timer": "builtin:clock-outline", "printer": "logo-bambu-lab.png",
-               "tailscale": "logo-tailscale-light.png", "earnwatch": "builtin:earnwatch", "claude": ""}
+               "tailscale": "logo-tailscale-light.png", "earnwatch": "builtin:earnwatch", "claude": "", "sleep": ""}
 
 TYPES = [("web", "🌐 Webseite"), ("app", "🚀 Programm"), ("cmd", "⚡ Befehl"),
          ("spotify", "🎵 Spotify"), ("stats", "📊 Pi-Status"), ("clock", "🕒 Uhr"),
          ("weather", "🌤 Wetter"), ("check", "🟢 Erreichbar?"), ("docker", "🐳 Docker"),
          ("timer", "⏱ Timer"), ("printer", "🖨️ Bambu-Drucker"), ("tailscale", "🔗 Tailscale"),
-         ("earnwatch", "📈 EarnWatch"), ("claude", "✳️ Claude")]
+         ("earnwatch", "📈 EarnWatch"), ("claude", "✳️ Claude"), ("sleep", "🌙 Ruhemodus")]
 TYPE_NAMES = dict(TYPES)
-NO_TARGET_TYPES = {"spotify", "stats", "clock", "tailscale", "claude"}      # brauchen kein Ziel
+NO_TARGET_TYPES = {"spotify", "stats", "clock", "tailscale", "claude", "sleep"}      # brauchen kein Ziel
 WIDGET_TYPES = {"stats", "clock", "weather", "check", "docker", "timer", "printer", "tailscale",
                 "earnwatch", "claude"}
 SIZES = ["1x1", "2x1", "1x2", "2x2"]
@@ -302,6 +302,7 @@ PLACEHOLDERS = {
     "tailscale": "– nicht nötig, zeigt deine Tailscale-Geräte –",
     "earnwatch": "Adresse Schlüssel, z. B. https://earnwatch.tail1234.ts.net ew_…",
     "claude": "– nicht nötig, Claude Code auf dem Mac schickt die Werte (siehe README) –",
+    "sleep": "– nicht nötig: Bildschirm aus, bis du ihn antippst –",
     "web": "Adresse, z. B. http://192.168.2.147:9003",
     "app": "Programm, z. B. lxterminal",
     "cmd": "Befehl, z. B. docker restart portainer",
@@ -2172,6 +2173,7 @@ class EditorPage(QWidget):
         ("EarnWatch", "earnwatch", "https://earnwatch.DEIN-TAILNET.ts.net SCHLÜSSEL", "2x1", "#15803d",
          "builtin:earnwatch"),
         ("Claude", "claude", "claude", "2x1", "#d97757", ""),
+        ("Ruhemodus", "sleep", "sleep", "1x1", "#1e293b", ""),
     ]
 
     def _choose_widget(self, index):
@@ -2181,8 +2183,8 @@ class EditorPage(QWidget):
         self.set_type(typ)
         self.set_size(size)
         self.set_color(color)
-        self.icon = {"clock": "🕒", "weather": "🌤️"}.get(typ, "⭐")
-        self.icon_chosen = typ in ("clock", "weather")
+        self.icon = {"clock": "🕒", "weather": "🌤️", "sleep": "🌙"}.get(typ, "⭐")
+        self.icon_chosen = typ in ("clock", "weather", "sleep")
         self._set_image("")
         if image.startswith("logo-"):
             self.logos.fetch(image[5:-4], lambda path, img=image: path and self._set_image(img))
@@ -4275,6 +4277,7 @@ class HomePage(QWidget):
     rebuilt = pyqtSignal()
     page_changed = pyqtSignal(int)
     reorder_requested = pyqtSignal(list)
+    sleep_requested = pyqtSignal()
 
     HEADER_H = 50
     DOTS_H = 22
@@ -4320,6 +4323,9 @@ class HomePage(QWidget):
         self.edit_btn.clicked.connect(
             lambda: (self.edit_btn.setChecked(self.edit_mode), self.edit_requested.emit()))
         top.addWidget(self.edit_btn)
+        self.sleep_btn = touch_button("🌙", 38, "font-size: 20px; padding: 0 10px;")
+        self.sleep_btn.clicked.connect(self.sleep_requested.emit)
+        top.addWidget(self.sleep_btn)
         self.full_btn = touch_button("⛶", 38, "font-size: 22px; padding: 0 10px;")
         self.full_btn.clicked.connect(self.fullscreen_requested.emit)
         top.addWidget(self.full_btn)
@@ -8212,6 +8218,93 @@ class PinPad(QWidget):
 # Hauptfenster
 # ---------------------------------------------------------------------------
 
+class DisplayPower(QObject):
+    """Bildschirm aus- und wieder einschalten. Der Reihe nach: Hintergrundbeleuchtung (offizielles
+    Display, DSI), wlopm (Wayland), xset (X11). Klappt nichts, bleibt nur das schwarze Bild."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.method = ""
+        self.saved = {}
+
+    @staticmethod
+    def _write(path, value):
+        try:
+            with open(path, "w") as f:
+                f.write(str(value))
+            return True
+        except OSError:
+            return False
+
+    def off(self):
+        self.method, self.saved = "", {}
+        for d in sorted(glob.glob("/sys/class/backlight/*")):
+            bl = os.path.join(d, "bl_power")
+            br = os.path.join(d, "brightness")
+            if os.path.exists(bl) and self._write(bl, 4):          # 4 = aus
+                self.saved[bl] = "0"
+                self.method = "backlight"
+            elif os.path.exists(br):
+                try:
+                    with open(br) as f:
+                        old = f.read().strip()
+                except OSError:
+                    continue
+                if self._write(br, 0):
+                    self.saved[br] = old or "255"
+                    self.method = "backlight"
+        if self.method:
+            return self.method
+        if os.environ.get("WAYLAND_DISPLAY") and shutil.which("wlopm"):
+            QProcess.startDetached("wlopm", ["--off", "*"])
+            self.method = "wlopm"
+        elif os.environ.get("DISPLAY") and shutil.which("xset"):
+            QProcess.startDetached("xset", ["dpms", "force", "off"])
+            self.method = "xset"
+        return self.method
+
+    def on(self):
+        if self.method == "backlight":
+            for path, value in self.saved.items():
+                self._write(path, value)
+        elif self.method == "wlopm":
+            QProcess.startDetached("wlopm", ["--on", "*"])
+        elif self.method == "xset":
+            QProcess.startDetached("xset", ["dpms", "force", "on"])
+        self.method, self.saved = "", {}
+
+
+class SleepOverlay(QWidget):
+    """Schwarzer Vorhang im Ruhemodus. Der erste Tipp weckt nur – er löst nichts darunter aus."""
+    wake_requested = pyqtSignal()
+    woke = pyqtSignal()
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setAttribute(WA_STYLED_BG, True)
+        self.setStyleSheet("background: black;")
+        v = QVBoxLayout(self)
+        v.addStretch(1)
+        self.hint = plain_label("🌙  Ruhemodus\nZum Aufwecken antippen",
+                                "color: rgba(255,255,255,90); font-size: 22px; background: transparent;")
+        self.hint.setAlignment(ALIGN_CENTER)
+        v.addWidget(self.hint)
+        v.addStretch(1)
+        self.hide()
+
+    def mousePressEvent(self, event):
+        self.wake_requested.emit()          # Bildschirm schon beim Drücken einschalten
+        event.accept()
+
+    def mouseReleaseEvent(self, event):
+        event.accept()
+        self.hide()                         # erst beim Loslassen weg – so trifft der Tipp keine Kachel
+        self.woke.emit()
+
+    def mouseMoveEvent(self, event):
+        event.accept()
+
+
 class MainWindow(QMainWindow):
     def __init__(self, cfg):
         super().__init__()
@@ -8281,6 +8374,12 @@ class MainWindow(QMainWindow):
         self.pinpad = PinPad(central)
         self.prompt = TextPrompt(central)
         self.toast_lbl = Toast(central)
+        self.sleep_cover = SleepOverlay(central)          # liegt über allem
+        self.display = DisplayPower(self)
+        self.sleeping = False
+        self.sleep_cover.wake_requested.connect(self.wake)
+        self.sleep_cover.woke.connect(self._after_wake)
+        self.home.sleep_requested.connect(self.sleep)
 
         # beendete Programme aufräumen (keine Zombie-Prozesse)
         self._reaper = QTimer(self)
@@ -8541,6 +8640,40 @@ class MainWindow(QMainWindow):
     def toast(self, text):
         self.toast_lbl.show_text(text)
 
+    # -- Ruhemodus -------------------------------------------------------------
+
+    def sleep(self):
+        """Bildschirm aus und alle Abfragen anhalten, bis jemand auf den Bildschirm tippt."""
+        if self.sleeping:
+            return
+        self.sleeping = True
+        self.home.dragger.cancel()
+        self.sleep_cover.setGeometry(self.centralWidget().rect())
+        self.sleep_cover.hint.show()
+        self.sleep_cover.show()
+        self.sleep_cover.raise_()
+        # erst schwarz zeichnen, dann Beleuchtung aus; Hinweis nach ein paar Sekunden ausblenden
+        QTimer.singleShot(600, lambda: self.sleeping and self.display.off())
+        QTimer.singleShot(4000, lambda: self.sleeping and self.sleep_cover.hint.hide())
+        self.hub.set_visible(False)
+        self.spotify.poll.stop()
+        self._media_timer.stop()
+        self.tailscale.set_interval(0)
+
+    def wake(self):
+        if not self.sleeping:
+            return
+        self.sleeping = False
+        self.display.on()
+        self.sleep_cover.hint.hide()
+
+    def _after_wake(self):
+        self.sleep_cover.hide()
+        self._media_timer.start(1000)
+        self._page_changed(None)          # Abfragen wieder wie vorher starten
+        if self.spotify.logged_in:
+            QTimer.singleShot(300, self.spotify.refresh_state)
+
     # -- Schutz per PIN ------------------------------------------------------
 
     def require_unlock(self, then):
@@ -8636,6 +8769,8 @@ class MainWindow(QMainWindow):
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
+        if self.sleep_cover.isVisible():
+            self.sleep_cover.setGeometry(self.centralWidget().rect())
         if self.overlay.isVisible():
             self.overlay.sync()
         if self.pinpad.isVisible():
@@ -8644,6 +8779,10 @@ class MainWindow(QMainWindow):
             self.prompt.setGeometry(self.centralWidget().rect())
 
     def keyPressEvent(self, event):
+        if self.sleep_cover.isVisible():          # Tastatur weckt auch
+            self.wake()
+            self._after_wake()
+            return
         key = _ival(event.key())
         if key == _ival(KEY_Q) and (event.modifiers() & CTRL_MOD):
             QApplication.instance().quit()
@@ -8669,6 +8808,8 @@ class MainWindow(QMainWindow):
 
     def shutdown(self):
         self._closing = True
+        if self.display.method:
+            self.display.on()                 # nie mit dunklem Bildschirm beenden
         self.tailscale.shutdown()
         self.hub.shutdown()
         self.media.stop()
@@ -8718,6 +8859,8 @@ class MainWindow(QMainWindow):
             self.open_earnwatch(btn)
         elif typ == "claude":
             self.toast(self.hub.claude_text())
+        elif typ == "sleep":
+            self.sleep()
         elif typ == "app":
             self.launch_app(btn)
         elif typ == "cmd":

@@ -81,6 +81,17 @@ if command -v docker >/dev/null 2>&1 && ! id -nG "$USER" | grep -qw docker; then
     sudo usermod -aG docker "$USER"
 fi
 
+# Ruhemodus: TouchDeck darf die Hintergrundbeleuchtung des Displays schalten (ohne sudo)
+echo "==> Ruhemodus: Bildschirm-Beleuchtung für die Gruppe video freigeben …"
+RULE=/etc/udev/rules.d/90-touchdeck-backlight.rules
+echo 'SUBSYSTEM=="backlight", RUN+="/bin/sh -c '"'"'chgrp video /sys%p/brightness /sys%p/bl_power; chmod g+w /sys%p/brightness /sys%p/bl_power'"'"'"' \
+    | sudo tee "$RULE" >/dev/null && sudo udevadm control --reload && \
+    sudo udevadm trigger --subsystem-match=backlight || echo "    Ging gerade nicht – der Ruhemodus macht den Bildschirm dann nur schwarz."
+if ! id -nG "$USER" | grep -qw video; then
+    sudo usermod -aG video "$USER"
+fi
+sudo apt install -y wlopm >/dev/null 2>&1 || true   # Bildschirm aus bei HDMI-Displays unter Wayland
+
 echo
 echo "Fertig! TouchDeck findest du im Menü unter Zubehör und auf dem Desktop."
 echo "Direkt starten: python3 $APP_DIR/touchdeck.py"

@@ -143,6 +143,12 @@ Das Claude-Widget zeigt, wie viel von deinem Claude-Limit verbraucht ist und was
 
 **Sicherheit:** TouchDeck nimmt die Werte auf Port 8791 nur aus dem Heimnetz und über Tailscale an und nur mit dem Schlüssel aus `~/.config/touchdeck/claude.token`. Geschickt werden nur Verbrauch, Zustand, Modell und Ordnername – keine Inhalte deiner Chats. „Wie lange noch“ kann Claude Code nicht schätzen; das Widget zeigt, wie lange Claude schon arbeitet und wann es fertig wurde.
 
+## Ruhemodus
+
+Tipp oben auf **🌙** (oder leg dir über **📋 Vorlagen → 🧩 Widgets → Ruhemodus** eine eigene Kachel hin): Der Bildschirm wird schwarz, die Beleuchtung geht aus und TouchDeck hält alle Abfragen an (Widgets, Spotify, Musik, Tailscale). **Einmal auf den Bildschirm tippen** weckt alles wieder auf – dieser erste Tipp löst nichts aus.
+
+Der Pi selbst läuft weiter (Docker, Miner, Raspotify …) – ein Raspberry Pi 4 hat keinen Standby, aus dem ihn ein Tipp wecken könnte. Die Beleuchtung schaltet TouchDeck beim offiziellen Display über `/sys/class/backlight` (dafür richtet `install.sh` eine udev-Regel ein), bei HDMI-Displays unter Wayland mit `wlopm`. Geht beides nicht, wird der Bildschirm nur schwarz.
+
 ## Wenn etwas hakt
 
 Unerwartete Fehler beenden TouchDeck nicht mehr, sondern landen in `~/.cache/touchdeck/fehler.log`. Stürzt TouchDeck trotzdem einmal ganz ab, steht der Grund in `~/.cache/touchdeck/absturz.log`. Beide Dateien helfen bei der Fehlersuche.
