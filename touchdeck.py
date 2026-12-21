@@ -32,19 +32,24 @@ import hmac
 import ipaddress
 import json
 import os
+import queue
 import re
 import shlex
 import shutil
+import socket
+import ssl
+import struct
 import subprocess
 import sys
 import threading
 import time
 import traceback
 import uuid
+import wave
 from datetime import datetime, timedelta, timezone
 from urllib.parse import parse_qs, urlencode, urlparse
 
-__version__ = "4.2.0"
+__version__ = "5.0.0"
 
 # Touch-Gesten (Wischen/Zoomen) in Webseiten erlauben
 _flags = os.environ.get("QTWEBENGINE_CHROMIUM_FLAGS", "")
@@ -245,7 +250,7 @@ def render_widget(widget, fill=None, size=None, live=False):
     Anders als grab() malt das nicht den grauen Standard-Hintergrund unter durchsichtige Seiten.
     Browser-Flächen werden nicht mit abgebildet, sondern durch web_stand_in() ersetzt; Knöpfe mit
     der Eigenschaft "td_float" (schweben über dem Browser) kommen danach obendrauf."""
-    size = size or widget.size()
+    size = size or QWidget.size(widget)       # nicht widget.size(): der Editor hat ein Feld „size“
     try:
         dpr = float(widget.devicePixelRatioF())
     except AttributeError:
@@ -566,17 +571,24 @@ TYPE_IMAGES = {"web": "builtin:web", "app": "builtin:application", "cmd": "built
                "spotify": "logo-spotify.png", "stats": "builtin:chip", "clock": "",
                "weather": "", "check": "builtin:server", "docker": "logo-docker.png",
                "timer": "builtin:clock-outline", "printer": "logo-bambu-lab.png",
-               "tailscale": "logo-tailscale-light.png", "earnwatch": "builtin:earnwatch", "claude": "", "sleep": ""}
+               "tailscale": "logo-tailscale-light.png", "earnwatch": "builtin:earnwatch", "claude": "", "sleep": "",
+               "power": "builtin:lightbulb", "mining": "builtin:pickaxe", "fan": "builtin:fan",
+               "proxmox": "logo-proxmox.png", "disk": "builtin:harddisk", "mac": "builtin:application",
+               "tv": "builtin:television", "wol": "builtin:power"}
 
 TYPES = [("web", "🌐 Webseite"), ("app", "🚀 Programm"), ("cmd", "⚡ Befehl"),
          ("spotify", "🎵 Spotify"), ("stats", "📊 Pi-Status"), ("clock", "🕒 Uhr"),
          ("weather", "🌤 Wetter"), ("check", "🟢 Erreichbar?"), ("docker", "🐳 Docker"),
          ("timer", "⏱ Timer"), ("printer", "🖨️ Bambu-Drucker"), ("tailscale", "🔗 Tailscale"),
-         ("earnwatch", "📈 EarnWatch"), ("claude", "✳️ Claude"), ("sleep", "🌙 Ruhemodus")]
+         ("earnwatch", "📈 EarnWatch"), ("claude", "✳️ Claude"), ("sleep", "🌙 Ruhemodus"),
+         ("power", "⚡ Strom"), ("mining", "⛏️ Mining"), ("fan", "🌀 Lüfter"), ("proxmox", "🖥️ Proxmox"),
+         ("disk", "💾 Speicher"), ("mac", "🍎 Mac-Kurzbefehl"), ("tv", "📺 Fernbedienung"),
+         ("wol", "⏰ Aufwecken (WoL)")]
 TYPE_NAMES = dict(TYPES)
 NO_TARGET_TYPES = {"spotify", "stats", "clock", "tailscale", "claude", "sleep"}      # brauchen kein Ziel
 WIDGET_TYPES = {"stats", "clock", "weather", "check", "docker", "timer", "printer", "tailscale",
-                "earnwatch", "claude"}
+                "earnwatch", "claude", "power", "mining", "fan", "proxmox", "disk"}
+RICH_TYPES = {"power", "mining", "fan", "proxmox", "disk"}
 SIZES = ["1x1", "2x1", "1x2", "2x2"]
 WEATHER_GEO = os.environ.get("TOUCHDECK_WEATHER_GEO", "https://geocoding-api.open-meteo.com/v1/search")
 WEATHER_API = os.environ.get("TOUCHDECK_WEATHER_API", "https://api.open-meteo.com/v1/forecast")
@@ -611,6 +623,14 @@ PLACEHOLDERS = {
     "web": "Adresse, z. B. http://192.168.2.147:9003",
     "app": "Programm, z. B. lxterminal",
     "cmd": "Befehl, z. B. docker restart portainer",
+    "power": "IP der Steckdose (Shelly/Tasmota) und Strompreis, z. B. 192.168.2.70 0,35",
+    "mining": "duco:NAME dgb:ADRESSE unm:DOGE:ADRESSE (was du nutzt; optional docker:ssh://root@server)",
+    "fan": "GPIO-Nummer des Lüfters (leer = 14, also Pin 8)",
+    "proxmox": "https://IP:8006 BENUTZER@pve!TOKENNAME=GEHEIMNIS (API-Token, siehe README)",
+    "disk": "Ordner auf dem Pi (z. B. /mnt/nas) oder proxmox:NAME des Speichers",
+    "mac": "Name des Kurzbefehls auf dem Mac, z. B. Mikro stumm",
+    "tv": "samsung IP [MAC-Adresse]  oder  appletv IP",
+    "wol": "MAC-Adresse, z. B. AA:BB:CC:DD:EE:FF (optional Broadcast-IP)",
 }
 
 # PhoneBox (github.com/ersinkoc/phonebox, MIT) – das Original-Panel im Browser-Panel-Modus
@@ -2322,7 +2342,7 @@ class EditorPage(QWidget):
 
     def _build_template_panel(self):
         self.tpl_panel = Panel([("widgets", "🧩 Widgets"), ("web", "⭐ Apps && Web-Dienste"),
-                                ("pi", "🍓 Programme")], self)
+                                ("pi", "🍓 Programme"), ("mac", "🍎 Mac")], self)
         self.widget_grid = ChoiceGrid(120, 76, 40)
         self.widget_grid.chosen.connect(self._choose_widget)
         self.tpl_panel.add_page("widgets", self.widget_grid)
@@ -2332,6 +2352,10 @@ class EditorPage(QWidget):
         self.app_grid = ChoiceGrid(104, 76, 40)
         self.app_grid.chosen.connect(self._choose_desktop_app)
         self.tpl_panel.add_page("pi", self.app_grid)
+        self.mac_grid = ChoiceGrid(150, 64, 40)
+        self.mac_grid.chosen.connect(self._choose_mac)
+        self.tpl_panel.add_page("mac", self.mac_grid)
+        self.mac_shortcuts = []
         self.tpl_panel.tab_changed.connect(self._template_tab)
         self.tpl_panel.closed.connect(self._panel_closed)
 
@@ -2482,6 +2506,15 @@ class EditorPage(QWidget):
          "builtin:earnwatch"),
         ("Claude", "claude", "claude", "2x1", "#d97757", ""),
         ("Ruhemodus", "sleep", "sleep", "1x1", "#1e293b", ""),
+        ("Strom & Gewinn", "power", "IP-ADRESSE 0,35", "2x1", "#b45309", "builtin:lightbulb"),
+        ("Mining", "mining", "duco:NAME dgb:ADRESSE unm:DOGE:ADRESSE", "2x1", "#92400e", "builtin:pickaxe"),
+        ("Lüfter", "fan", "14", "1x1", "#0e7490", "builtin:fan"),
+        ("Proxmox", "proxmox", "https://IP-ADRESSE:8006 touchdeck@pve!td=GEHEIMNIS", "2x1", "#c2410c",
+         "logo-proxmox.png"),
+        ("NAS-Speicher", "disk", "proxmox:NAS", "1x1", "#0f766e", "builtin:harddisk"),
+        ("Fernseher (Samsung)", "tv", "samsung IP-ADRESSE", "1x1", "#1d4ed8", "builtin:television"),
+        ("Apple TV", "tv", "appletv IP-ADRESSE", "1x1", "#334155", "builtin:television"),
+        ("PC aufwecken", "wol", "AA:BB:CC:DD:EE:FF", "1x1", "#4338ca", "builtin:power"),
     ]
 
     def _choose_widget(self, index):
@@ -2491,7 +2524,8 @@ class EditorPage(QWidget):
         self.set_type(typ)
         self.set_size(size)
         self.set_color(color)
-        self.icon = {"clock": "🕒", "weather": "🌤️", "sleep": "🌙"}.get(typ, "⭐")
+        self.icon = {"clock": "🕒", "weather": "🌤️", "sleep": "🌙", "power": "⚡", "mining": "⛏️", "fan": "🌀",
+                     "proxmox": "🖥️", "disk": "💾", "tv": "📺", "wol": "⏰"}.get(typ, "⭐")
         self.icon_chosen = typ in ("clock", "weather", "sleep")
         self._set_image("")
         if image.startswith("logo-"):
@@ -2512,10 +2546,50 @@ class EditorPage(QWidget):
             if typ == "earnwatch":
                 self.target_edit.setSelection(0, len(target))
                 self.window().toast("Tailscale-Adresse von EarnWatch und den Widget-Schlüssel (ew_…) eintragen")
+            hints = {"mining": "Deine Namen/Adressen eintragen – nicht genutzte Teile einfach löschen",
+                     "proxmox": "Adresse und API-Token aus Proxmox eintragen (README: „Proxmox-Widget“)",
+                     "wol": "MAC-Adresse des Geräts eintragen (steht in den Netzwerk-Einstellungen)",
+                     "disk": "Name des Speichers wie in Proxmox, oder ein Ordner wie /mnt/nas"}
+            if typ in hints:
+                self.target_edit.setSelection(0, len(target))
+                self.window().toast(hints[typ])
         else:
             self.kb.target = self.name_edit
 
+    def _choose_mac(self, index):
+        if not 0 <= index < len(self.mac_shortcuts):
+            return
+        name = self.mac_shortcuts[index]
+        self.tpl_panel.hide()
+        self.name_edit.setText(name[:40])
+        self.set_type("mac")
+        self.set_color("#334155")
+        self.icon = "🍎"
+        self.icon_chosen = True
+        self._set_image("builtin:application")
+        self.target_edit.setText(name)
+        self.kb.target = self.name_edit
+
+    def _load_mac(self):
+        self.mac_grid.set_message("Frage den Mac nach seinen Kurzbefehlen …")
+
+        def done(ok, out):
+            if not ok:
+                self.mac_grid.set_message(out or "Der Mac antwortet nicht (Mac an und im gleichen Netz?)")
+                return
+            names = [ln.strip() for ln in out.splitlines() if ln.strip()][:200]
+            self.mac_shortcuts = names
+            if not names:
+                self.mac_grid.set_message("Auf dem Mac gibt es noch keine Kurzbefehle (App „Kurzbefehle“).")
+                return
+            self.mac_grid.set_items([{"key": i, "label": n, "image": "builtin:application"}
+                                     for i, n in enumerate(names)])
+        mac_call(self, "list", done)
+
     def _template_tab(self, key):
+        if key == "mac":
+            self._load_mac()
+            return
         if key == "widgets":
             self.widget_grid.set_items([{"key": i, "label": p[0], "image": p[5] or "builtin:star"}
                                         for i, p in enumerate(self.WIDGET_PRESETS)])
@@ -2722,6 +2796,13 @@ class EditorPage(QWidget):
             self.window().toast("EarnWatch: „Adresse Schlüssel“ eintragen – Adresse aus dem Heimnetz "
                                 "oder Tailscale, Schlüssel beginnt mit ew_")
             return
+        if self.typ in ("power", "mining", "proxmox", "disk", "tv", "wol", "fan", "mac"):
+            problem = target_problem(self.typ, target)
+            if problem:
+                self.window().toast(problem)
+                return
+        if self.typ == "fan" and not target:
+            target = "14"
         if self.typ == "docker" and not target:
             target = ""
         elif not name or not target:
@@ -4603,7 +4684,7 @@ class SlideStack(QStackedWidget):
         if old_pm is None:
             return
         try:
-            if widget.size() != self.size():
+            if QWidget.size(widget) != self.size():
                 widget.setGeometry(self.rect())          # Seite war noch nie zu sehen
             new_pm = render_widget(widget, WINDOW_BG)
         except Exception:  # noqa: BLE001
@@ -4953,6 +5034,7 @@ class HomePage(QWidget):
     page_changed = pyqtSignal(int)
     reorder_requested = pyqtSignal(list)
     sleep_requested = pyqtSignal()
+    settings_requested = pyqtSignal()
 
     HEADER_H = 50
     DOTS_H = 22
@@ -4996,7 +5078,9 @@ class HomePage(QWidget):
         self.pin_btn.clicked.connect(self.pin_requested.emit)
         self.exit_btn = touch_button("✕ Beenden", 38, "background: #7f1d1d;")
         self.exit_btn.clicked.connect(self.exit_requested.emit)
-        for btn in (self.wipe_btn, self.pin_btn, self.exit_btn):
+        self.settings_btn = touch_button("⚙", 38, "font-size: 20px; padding: 0 10px;")
+        self.settings_btn.clicked.connect(self.settings_requested.emit)
+        for btn in (self.settings_btn, self.wipe_btn, self.pin_btn, self.exit_btn):
             btn.hide()
             top.addWidget(btn)
         self.edit_btn = touch_button("✎ Bearbeiten", 38)
@@ -5127,7 +5211,7 @@ class HomePage(QWidget):
         self.edit_mode = on
         self.edit_btn.setChecked(on)
         self.edit_btn.setText("✓ Fertig" if on else "✎ Bearbeiten")
-        for btn in (self.wipe_btn, self.pin_btn, self.exit_btn):
+        for btn in (self.settings_btn, self.wipe_btn, self.pin_btn, self.exit_btn):
             btn.setVisible(on)
         self.rebuild()
 
@@ -5205,6 +5289,8 @@ class HomePage(QWidget):
                     self.add_tile = tile
                 else:
                     cls = {"earnwatch": EarnTile, "printer": PrinterTile, "claude": ClaudeTile}.get(item.get("type"), Tile)
+                    if item.get("type") in RICH_TYPES:
+                        cls = RichTile
                     tile = cls(item.get("icon"), item.get("name", ""), item.get("color"),
                                image=item.get("image", ""), edit_mode=self.edit_mode)
                     tile.tapped.connect(lambda b=item: self.tile_tapped.emit(b))
@@ -7571,6 +7657,9 @@ class WidgetHub(QObject):
         self.weather_time = {}
         self.earn_time = {}
         self.earn = {}
+        self.rich = {}
+        self.docker_seen = {}
+        self.check_ok = {}
         self.claude = {"limits": {}, "sessions": {}, "updated": 0}
         try:
             with open(os.path.join(CACHE_DIR, "claude.json"), encoding="utf-8") as f:
@@ -7608,6 +7697,8 @@ class WidgetHub(QObject):
         tile = self.win.home.tiles.get(bid)
         if tile is not None:
             tile.set_live(main, sub, alert, icon)
+            if hasattr(tile, "set_rich"):
+                tile.set_rich(self.rich.get(bid))
             if hasattr(tile, "set_earn"):
                 tile.set_earn(self.earn.get(bid))
             if hasattr(tile, "set_printer") and bid in self.printers:
@@ -7627,6 +7718,8 @@ class WidgetHub(QObject):
                 tile.set_live(btn.get("name", ""), "…")
             else:
                 tile.set_live(*value)
+            if hasattr(tile, "set_rich"):
+                tile.set_rich(self.rich.get(btn.get("id")))
             if hasattr(tile, "set_earn"):
                 tile.set_earn(self.earn.get(btn.get("id")))
             if hasattr(tile, "set_printer") and btn.get("id") in self.printers:
@@ -7672,6 +7765,9 @@ class WidgetHub(QObject):
         for bid in list(self.values):
             if bid not in known:
                 del self.values[bid]
+        for bid in list(self.rich):
+            if bid not in known:
+                del self.rich[bid]
         self.weather_time.clear()
         self.earn_time.clear()
         if self.buttons("tailscale"):
@@ -7870,9 +7966,17 @@ class WidgetHub(QObject):
         def done(ok, detail=""):
             self._busy.discard(bid)
             ms = int((time.time() - start) * 1000)
+            prev = self.check_ok.get(bid)
             if ok:
+                self.check_ok[bid] = 0
                 self.set(bid, name, f"✓ online · {ms} ms", alert=False)
             else:
+                fails = (prev or 0) + 1 if prev is not None else None
+                self.check_ok[bid] = fails if fails is not None else 99
+                if fails == 2:
+                    self.win.notifier.notify("check", "🔴", f"{name} nicht erreichbar",
+                                             f"{target} antwortet nicht mehr.", color="#dc2626",
+                                             key=f"check|{bid}")
                 self.set(bid, name, "✗ nicht erreichbar" + (f" ({detail})" if detail else ""), alert=True)
 
         self._busy.add(bid)
@@ -7977,6 +8081,23 @@ class WidgetHub(QObject):
     def _show_docker(self, target):
         info = self.docker.get(target, {})
         conts = info.get("containers", [])
+        if info.get("ok"):
+            before = self.docker_seen.get(target)
+            now_states = {str(c.get("Names", "")): (str(c.get("State", "")).lower(), str(c.get("Status", "")))
+                          for c in conts}
+            if before is not None:
+                for name, (state, status) in now_states.items():
+                    old = before.get(name, ("", ""))[0]
+                    expected = time.time() - self.win.docker_expected.get(name, 0) < 180
+                    if old == "running" and state in ("exited", "dead") and not expected:
+                        self.win.notifier.notify("docker", "🐳", "Container ausgefallen",
+                                                 f"{name} läuft nicht mehr ({status[:40]}).", color="#2563eb",
+                                                 key=f"docker|{target}|{name}")
+                    elif "unhealthy" in status.lower() and "unhealthy" not in before.get(name, ("", ""))[1].lower():
+                        self.win.notifier.notify("docker", "🐳", "Container ungesund",
+                                                 f"{name} meldet „unhealthy“.", color="#f59e0b",
+                                                 key=f"docker-h|{target}|{name}")
+            self.docker_seen[target] = now_states
         running = sum(1 for c in conts if str(c.get("State", "")).lower() == "running")
         trouble = any(str(c.get("State", "")).lower() == "restarting"
                       or "unhealthy" in str(c.get("Status", "")).lower() for c in conts)
@@ -8256,6 +8377,16 @@ class WidgetHub(QObject):
             return
         info = printer.summary()
         state = info["state"]
+        prev = getattr(self, "_printer_prev", {}).get(bid)
+        self._printer_prev = dict(getattr(self, "_printer_prev", {}), **{bid: state})
+        if prev in ("RUNNING", "PAUSE", "PREPARE") and state == "FINISH":
+            self.win.notifier.notify("printer", "🖨️", "Druck fertig ✓",
+                                     f"{info['file'] or 'Der Druck'} ist fertig – {btn.get('name', '')}.",
+                                     color="#16a34a", key=f"printer|{bid}|{info['file']}|fertig")
+        elif prev in ("RUNNING", "PAUSE", "PREPARE") and state == "FAILED":
+            self.win.notifier.notify("printer", "🖨️", "Druck abgebrochen",
+                                     f"{info['file'] or 'Der Druck'} – {info['state_text']}.",
+                                     color="#dc2626", key=f"printer|{bid}|{info['file']}|fehler")
         if not info["online"] and not state:
             self.set(bid, btn.get("name", ""), info["error"] or "offline", alert=False)
         elif state in ("RUNNING", "PAUSE", "PREPARE") and info["percent"] is not None:
@@ -8383,6 +8514,8 @@ class DockerPage(QWidget):
                                     f"✗ {name}: {out[-1][:80] if out else 'Fehler'}")
                 self.refresh()
             proc.finished.connect(finished)
+            if action in ("stop", "restart"):
+                self.window().docker_expected[name] = time.time()
             proc.start("docker", [action, name])
             self.window().toast(f"{name} …")
         if action == "stop":
@@ -9355,6 +9488,3286 @@ class SleepOverlay(QWidget):
         event.accept()
 
 
+# ---------------------------------------------------------------------------
+# Version 5: Strom, Mining, Lüfter, Proxmox, Speicher, Meldungen
+# ---------------------------------------------------------------------------
+
+DUCO_API = os.environ.get("TOUCHDECK_DUCO_API", "https://server.duinocoin.com")
+HMPOOL_API = os.environ.get("TOUCHDECK_HMPOOL_API", "https://digi.hmpool.io/api/miner/")
+UNM_API = os.environ.get("TOUCHDECK_UNM_API", "https://api.unminable.com/v4")
+POWER_FILE = os.path.join(CACHE_DIR, "strom.json")
+MINING_FILE = os.path.join(CACHE_DIR, "mining.json")
+FAN_CFG_FILE = os.path.join(CONFIG_DIR, "luefter.json")
+FAN_STATUS_FILE = os.path.join(CACHE_DIR, "luefter-status.json")
+DEFAULT_PRICE = 0.35                       # €/kWh, wenn im Ziel kein Preis steht
+_DUCO_USER_RE = re.compile(r"^[A-Za-z0-9_.\-]{1,64}$")
+_DGB_RE = re.compile(r"^(dgb1[02-9ac-hj-np-z]{20,90}|[DS][1-9A-HJ-NP-Za-km-z]{25,40})$")
+_UNM_ADDR_RE = re.compile(r"^[A-Za-z0-9]{10,120}$")
+_UNM_COIN_RE = re.compile(r"^[A-Za-z0-9]{2,12}$")
+_UNM_MHS = {"ethash", "etchash", "kawpow", "autolykos", "octopus", "beamhash"}   # dort meist MH/s
+_PVE_TOKEN_RE = re.compile(r"^([A-Za-z0-9._\-]+@[A-Za-z0-9._\-]+)!([A-Za-z0-9._\-]+)=([A-Za-z0-9\-]{8,80})$")
+MINER_WORDS = ("miner", "duco", "duino", "xmrig", "unmineable", "mining")
+
+
+def _num(value, default=None):
+    """Zahl aus Text oder JSON (auch mit Komma); Unsinn (NaN, unendlich) → default."""
+    if isinstance(value, bool):
+        return default
+    try:
+        v = float(str(value).strip().replace(",", "."))
+    except (TypeError, ValueError):
+        return default
+    if v != v or v in (float("inf"), float("-inf")):
+        return default
+    return v
+
+
+def _de(x, digits=1):
+    return f"{x:.{digits}f}".replace(".", ",")
+
+
+def fmt_hashrate(hs):
+    hs = _num(hs, 0.0) or 0.0
+    for unit, f in (("TH/s", 1e12), ("GH/s", 1e9), ("MH/s", 1e6), ("kH/s", 1e3)):
+        if hs >= f:
+            return f"{_de(hs / f)} {unit}"
+    return f"{hs:.0f} H/s"
+
+
+def fmt_bytes(n):
+    n = _num(n, 0.0) or 0.0
+    for unit, f in (("TB", 1024 ** 4), ("GB", 1024 ** 3), ("MB", 1024 ** 2), ("KB", 1024)):
+        if n >= f:
+            return f"{_de(n / f)} {unit}"
+    return f"{n:.0f} B"
+
+
+def fmt_money(v, cur="€", sign=False):
+    v = _num(v, 0.0) or 0.0
+    text = _de(abs(v), 2) + " " + cur
+    if v < 0:
+        return "−" + text
+    return ("+" + text) if sign else text
+
+
+CURRENCY_SIGNS = {"EUR": "€", "USD": "$", "GBP": "£", "CHF": "CHF"}
+
+
+def _read_json(path, default):
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, type(default)) else default
+    except (OSError, ValueError):
+        return default
+
+
+def _write_json(path, data):
+    try:
+        private_dir(os.path.dirname(path))
+        tmp = path + ".tmp"
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False)
+        os.replace(tmp, path)
+        return True
+    except OSError:
+        return False
+
+
+class JsonFetcher(QObject):
+    """JSON-Abrufe mit Zeitlimit. Selbstsignierte Zertifikate nur im Heimnetz/Tailscale."""
+    MAX_BYTES = 4 * 1024 * 1024
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.nam = QNetworkAccessManager(self)
+        if hasattr(self.nam, "setRedirectPolicy"):
+            self.nam.setRedirectPolicy(REDIRECT_POLICY)
+
+    def request(self, url, callback, headers=None, timeout=8000, method="GET", body=b""):
+        req = QNetworkRequest(QUrl(url))
+        req.setRawHeader(b"Accept", b"application/json")
+        req.setRawHeader(b"User-Agent", f"TouchDeck/{__version__}".encode())
+        for k, v in (headers or {}).items():
+            req.setRawHeader(k.encode(), v.encode())
+        if method == "POST":
+            req.setHeader(CONTENT_TYPE_HEADER, "application/x-www-form-urlencoded")
+            reply = self.nam.post(req, body)
+        else:
+            reply = self.nam.get(req)
+        host = QUrl(url).host()
+        reply.sslErrors.connect(lambda _e, r=reply: is_local_host(host) and r.ignoreSslErrors())
+        state = {"done": False}
+        reply.downloadProgress.connect(
+            lambda got, _t, r=reply: got > self.MAX_BYTES and not state["done"] and r.abort())
+
+        def done(r=reply):
+            if state["done"]:
+                return
+            state["done"] = True
+            status = r.attribute(HTTP_STATUS_ATTR)
+            error = r.errorString() if r.error() != NET_NO_ERROR else None
+            data = bytes(r.readAll())
+            r.deleteLater()
+            js = None
+            if data and len(data) <= self.MAX_BYTES:
+                try:
+                    js = json.loads(data.decode("utf-8"))
+                except ValueError:
+                    js = None
+            try:
+                callback(status, js, error)
+            except Exception:  # noqa: BLE001
+                log_error("Abruf " + host)
+
+        reply.finished.connect(done)
+        QTimer.singleShot(timeout, lambda r=reply: (not state["done"]) and alive(r) and r.abort())
+
+
+# -- Meldungen (Banner oben, mit Ton) -----------------------------------------
+
+NOTIFY_KINDS = [("printer", "🖨️ Druck fertig oder abgebrochen"), ("docker", "🐳 Container ausgefallen"),
+                ("mining", "⛏️ Miner offline"), ("check", "🟢 Gerät nicht mehr erreichbar"),
+                ("proxmox", "🖥️ Proxmox-Gast ausgefallen")]
+
+
+def chime_file():
+    """Kurzer Zwei-Ton-Klang als WAV (wird einmal erzeugt)."""
+    path = os.path.join(CACHE_DIR, "meldung.wav")
+    if os.path.isfile(path):
+        return path
+    rate, frames = 22050, []
+    for start, freq in ((0.0, 880.0), (0.16, 1318.5)):
+        for i in range(int(rate * 0.55)):
+            t = i / rate
+            frames.append((start, t, freq))
+    total = int(rate * 0.75)
+    buf = [0.0] * total
+    for start, t, freq in frames:
+        idx = int((start + t) * rate)
+        if idx < total:
+            buf[idx] += 0.32 * math.sin(2 * math.pi * freq * t) * math.exp(-6.0 * t) * min(1.0, t * 200)
+    try:
+        private_dir(CACHE_DIR)
+        with wave.open(path, "wb") as w:
+            w.setnchannels(1)
+            w.setsampwidth(2)
+            w.setframerate(rate)
+            w.writeframes(b"".join(struct.pack("<h", int(max(-1.0, min(1.0, s)) * 32000)) for s in buf))
+    except OSError:
+        return ""
+    return path
+
+
+def play_chime():
+    path = chime_file()
+    if not path:
+        QApplication.beep()
+        return
+    for prog, args in (("pw-play", [path]), ("paplay", [path]), ("aplay", ["-q", path])):
+        if shutil.which(prog):
+            QProcess.startDetached(prog, args)
+            return
+    QApplication.beep()
+
+
+class NotifyBanner(QFrame):
+    """Meldung oben am Bildschirm. Antippen schließt sie."""
+    closed = pyqtSignal()
+
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.setObjectName("notify")
+        h = QHBoxLayout(self)
+        h.setContentsMargins(14, 10, 10, 10)
+        h.setSpacing(12)
+        self.icon = plain_label("", "font-size: 30px;")
+        h.addWidget(self.icon)
+        col = QVBoxLayout()
+        col.setSpacing(0)
+        self.title = plain_label("", "font-size: 18px; font-weight: 700; color: white;")
+        self.text = plain_label("", "font-size: 15px; color: #cbd5e1;")
+        self.text.setWordWrap(True)
+        col.addWidget(self.title)
+        col.addWidget(self.text)
+        h.addLayout(col, 1)
+        self.time = plain_label("", "font-size: 13px; color: #94a3b8;")
+        h.addWidget(self.time)
+        self.anim = QPropertyAnimation(self, b"pos", self)
+        self.anim.setDuration(240)
+        self.anim.setEasingCurve(_enum(QEasingCurve, "Type", "OutCubic"))
+        self._timer = QTimer(self)
+        self._timer.setSingleShot(True)
+        self._timer.timeout.connect(self.dismiss)
+        self.hide()
+
+    def show_item(self, item, ms=25000):
+        color = item.get("color") or "#2563eb"
+        self.setStyleSheet(f"#notify {{ background: #1e293b; border-radius: 16px; border-left: 6px solid {color}; }}")
+        self.icon.setText(item.get("icon", "🔔"))
+        self.title.setText(item.get("title", ""))
+        self.text.setText(item.get("text", ""))
+        self.time.setText(datetime.fromtimestamp(item.get("time", time.time())).strftime("%H:%M"))
+        parent = self.parentWidget()
+        w = min(680, parent.width() - 24)
+        self.setFixedWidth(w)
+        self.adjustSize()
+        x = (parent.width() - w) // 2
+        self.move(x, -self.height() - 4)
+        self.show()
+        self.raise_()
+        self.anim.stop()
+        self.anim.setStartValue(QPoint(x, -self.height() - 4))
+        self.anim.setEndValue(QPoint(x, 10))
+        self.anim.start()
+        self._timer.start(ms)
+
+    def mousePressEvent(self, event):
+        event.accept()
+
+    def mouseReleaseEvent(self, event):
+        event.accept()
+        self.dismiss()
+
+    def dismiss(self):
+        self._timer.stop()
+        if self.isVisible():
+            self.hide()
+            self.closed.emit()
+
+
+class Notifier(QObject):
+    """Sammelt Meldungen (Drucker fertig, Container aus, Miner offline …) und zeigt sie nacheinander."""
+
+    def __init__(self, win):
+        super().__init__(win)
+        self.win = win
+        self.queue = []
+        self.history = []
+        self._seen = {}
+        self.banner = NotifyBanner(win.centralWidget())
+        self.banner.closed.connect(self._next)
+
+    def settings(self):
+        n = self.win.cfg.get("notify")
+        return n if isinstance(n, dict) else {}
+
+    def enabled(self, kind):
+        s = self.settings()
+        return s.get("enabled", True) and s.get(kind, True)
+
+    def notify(self, kind, icon, title, text, color="#2563eb", key=None, sound=True):
+        if not self.enabled(kind):
+            return False
+        key = key or f"{kind}|{title}|{text}"
+        now = time.time()
+        if now - self._seen.get(key, 0) < 600:
+            return False                                  # gleiche Meldung nicht ständig wiederholen
+        self._seen[key] = now
+        item = {"kind": kind, "icon": icon, "title": title, "text": text, "color": color, "time": now}
+        self.history = (self.history + [item])[-30:]
+        self.queue.append(item)
+        if sound and self.sound_allowed():
+            play_chime()
+        if not self.win.sleeping:
+            self._next()
+        return True
+
+    def sound_allowed(self):
+        s = self.settings()
+        if not s.get("sound", True):
+            return False
+        if s.get("quiet_night", True) and self.win.night_window():
+            return False
+        return True
+
+    def _next(self):
+        if self.banner.isVisible() or not self.queue or self.win.sleeping:
+            return
+        self.banner.show_item(self.queue.pop(0))
+
+    def on_wake(self):
+        QTimer.singleShot(400, self._next)
+
+    def relayout(self):
+        if self.banner.isVisible():
+            parent = self.banner.parentWidget()
+            w = min(680, parent.width() - 24)
+            self.banner.setFixedWidth(w)
+            self.banner.move((parent.width() - w) // 2, 10)
+
+
+# -- Kachel mit Kopfzeile, großer Zahl und Zeilen ---------------------------------
+
+class RichTile(Tile):
+    """Gemeinsame Darstellung der neuen Widgets: Symbol + Titel, Hinweis-Pille, große Zahl,
+    Zeilen (Bezeichnung – Wert) und darunter Balken oder ein Füllstand."""
+
+    def __init__(self, icon, name, color, image="", edit_mode=False, parent=None):
+        super().__init__(icon, name, color, image, edit_mode, parent)
+        for lbl in (self.icon_lbl, self.name_lbl, self.sub_lbl):
+            lbl.hide()
+        self.title = name
+        self.rich = None
+        self.main = ""
+        self.status = ""
+
+    def _restyle(self):
+        self.setStyleSheet("QPushButton { background: transparent; border: none; }")
+        self.update()
+
+    def set_live(self, main, sub="", alert=None, icon_text=None):
+        self.live = True
+        self.main, self.status = main, sub
+        if alert is not None:
+            self.alert = alert
+        self.update()
+
+    def set_rich(self, data):
+        self.rich = data
+        self.update()
+
+    def resizeEvent(self, event):
+        QPushButton.resizeEvent(self, event)
+
+    @staticmethod
+    def _font(px, bold=True):
+        f = QFont()
+        f.setPixelSize(max(9, int(px)))
+        f.setBold(bold)
+        return f
+
+    def paintEvent(self, _event):
+        p = QPainter(self)
+        p.setRenderHint(ANTIALIAS)
+        w, h = self.width(), self.height()
+        d = self.rich or {}
+        accent = QColor(d.get("accent") or self.base_color or "#2563eb")
+        if not accent.isValid():
+            accent = QColor("#2563eb")
+        path = QPainterPath()
+        path.addRoundedRect(1, 1, w - 2, h - 2, 16, 16)
+        p.fillPath(path, QColor("#111827"))
+        glow = QLinearGradient(0, 0, w, h)
+        c1 = QColor(accent)
+        c1.setAlpha(110)
+        c2 = QColor(accent)
+        c2.setAlpha(18)
+        glow.setColorAt(0, c1)
+        glow.setColorAt(1, c2)
+        p.fillPath(path, QBrush(glow))
+        if self.isDown():
+            p.fillPath(path, QColor(0, 0, 0, 70))
+        alert = bool(d.get("alert", self.alert))
+        if alert:
+            pen = QPen(QColor("#ef4444"))
+            pen.setWidth(2)
+            p.setPen(pen)
+            p.drawPath(path)
+        if self.edit_mode:
+            pen = QPen(QColor(255, 255, 255, 220))
+            pen.setWidth(3)
+            pen.setStyle(_enum(Qt, "PenStyle", "DashLine"))
+            p.setPen(pen)
+            p.drawPath(path)
+
+        pad = max(9, int(min(w, h) * 0.08))
+        x0, x1 = pad, w - pad
+        left = _enum(Qt, "AlignmentFlag", "AlignLeft") | _enum(Qt, "AlignmentFlag", "AlignVCenter")
+        right = _enum(Qt, "AlignmentFlag", "AlignRight") | _enum(Qt, "AlignmentFlag", "AlignVCenter")
+        small = w < 190 or h < 105
+
+        # Kopfzeile
+        top_h = max(15, min(24, int(h * 0.12)))
+        title = d.get("title") or self.title
+        icon = d.get("icon") or self.icon_text
+        pill = d.get("pill") or ""
+        tf = self._font(top_h * 0.78)
+        fm = QFontMetrics(tf)
+        pw = 0
+        if pill and not small:
+            pf = self._font(top_h * 0.62)
+            pw = min(QFontMetrics(pf).horizontalAdvance(pill) + top_h, int((x1 - x0) * 0.5))
+            prect = QRect(x1 - pw, pad, pw, top_h)
+            pp = QPainterPath()
+            pp.addRoundedRect(prect.x(), prect.y(), prect.width(), prect.height(), top_h / 2, top_h / 2)
+            p.fillPath(pp, QColor(185, 28, 28, 235) if d.get("pill_alert") else QColor(255, 255, 255, 34))
+            p.setFont(pf)
+            p.setPen(QColor("white"))
+            p.drawText(prect, ALIGN_CENTER, QFontMetrics(pf).elidedText(pill, ELIDE_RIGHT, pw - top_h // 2))
+        p.setFont(tf)
+        p.setPen(QColor(255, 255, 255, 215))
+        head = f"{icon}  {title}" if icon else title
+        room = x1 - x0 - pw - (6 if pw else 0)
+        p.drawText(QRect(x0, pad, room, top_h), left, fm.elidedText(head, ELIDE_RIGHT, room))
+
+        y = pad + top_h + max(2, int(h * 0.03))
+        if not d:
+            p.setFont(self._font(max(12, h * 0.1), False))
+            p.setPen(QColor(255, 255, 255, 190))
+            msg = self.status or "lädt …"
+            p.drawText(QRect(x0, y, x1 - x0, h - y - pad),
+                       ALIGN_TOP_LEFT | _enum(Qt, "TextFlag", "TextWordWrap"), msg)
+            p.end()
+            return
+
+        # große Zahl (+ kleiner Zusatz daneben oder darunter)
+        big = str(d.get("big", "–"))
+        big_sub = str(d.get("big_sub") or "")
+        big_h = max(20, min(60, int(h * (0.30 if small else 0.27))))
+        bf = self._font(big_h)
+        while QFontMetrics(bf).horizontalAdvance(big) > (x1 - x0) * (0.62 if big_sub and not small else 1.0) \
+                and bf.pixelSize() > 14:
+            bf.setPixelSize(bf.pixelSize() - 2)
+        p.setFont(bf)
+        p.setPen(QColor(d.get("big_color") or "white"))
+        bw = QFontMetrics(bf).horizontalAdvance(big)
+        p.drawText(QRect(x0, y, x1 - x0, big_h), left, big)
+        if big_sub and not small:
+            sf = self._font(big_h * 0.34, False)
+            p.setFont(sf)
+            p.setPen(QColor(255, 255, 255, 170))
+            room = x1 - x0 - bw - 10
+            if room > 40:
+                p.drawText(QRect(x0 + bw + 10, y, room, big_h), left | _enum(Qt, "TextFlag", "TextWordWrap"),
+                           QFontMetrics(sf).elidedText(big_sub, ELIDE_RIGHT, room * 2))
+        y += big_h + max(2, int(h * 0.02))
+
+        # Füllstand
+        frac = d.get("progress")
+        if frac is not None:
+            bar_h = max(5, int(h * 0.05))
+            track = QPainterPath()
+            track.addRoundedRect(x0, y + 2, x1 - x0, bar_h, bar_h / 2, bar_h / 2)
+            p.fillPath(track, QColor(255, 255, 255, 40))
+            f = max(0.0, min(1.0, float(frac)))
+            if f > 0:
+                fill = QPainterPath()
+                fill.addRoundedRect(x0, y + 2, max(bar_h, (x1 - x0) * f), bar_h, bar_h / 2, bar_h / 2)
+                p.fillPath(fill, QColor(d.get("progress_color") or accent.lighter(130)))
+            y += bar_h + max(4, int(h * 0.04))
+
+        # Zeilen
+        rows = d.get("rows") or []
+        line_h = max(14, min(22, int(h * 0.12)))
+        bars = d.get("bars") or []
+        bars_room = int(h * 0.22) if bars and not small else 0
+        avail = h - pad - y - bars_room
+        n = max(0, min(len(rows), avail // line_h))
+        if small:
+            n = min(n, 2)
+        lf, vf = self._font(line_h * 0.72, False), self._font(line_h * 0.76)
+        for i in range(n):
+            row = rows[i]
+            label, value = str(row[0]), str(row[1])
+            color = row[2] if len(row) > 2 and row[2] else None
+            r = QRect(x0, y + i * line_h, x1 - x0, line_h)
+            p.setFont(vf)
+            vw = min(QFontMetrics(vf).horizontalAdvance(value), int((x1 - x0) * (0.7 if label else 1.0)))
+            p.setPen(QColor(color or "white"))
+            p.drawText(r, right if label else left, QFontMetrics(vf).elidedText(value, ELIDE_RIGHT, vw + 2))
+            if label:
+                p.setFont(lf)
+                p.setPen(QColor(255, 255, 255, 150))
+                lw = x1 - x0 - vw - 8
+                p.drawText(QRect(x0, r.y(), lw, line_h), left, QFontMetrics(lf).elidedText(label, ELIDE_RIGHT, lw))
+        y += n * line_h
+
+        # kleine Balken unten (z. B. letzte Tage)
+        if bars and bars_room:
+            top = max(y + 4, h - pad - bars_room)
+            bh_total = h - pad - top
+            vals = [max(0.0, _num(v, 0.0) or 0.0) for v in bars][-24:]
+            vmax = max(vals) if vals and max(vals) > 0 else 1.0
+            gap = 3
+            bw2 = (x1 - x0 - gap * (len(vals) - 1)) / max(1, len(vals))
+            col = QColor(d.get("bar_color") or accent.lighter(120))
+            for i, v in enumerate(vals):
+                bh = max(2.0, bh_total * v / vmax)
+                c = QColor(col)
+                c.setAlpha(255 if i == len(vals) - 1 else 170)
+                bar = QPainterPath()
+                bar.addRoundedRect(x0 + i * (bw2 + gap), top + bh_total - bh, bw2, bh, 2, 2)
+                p.fillPath(bar, c)
+        p.end()
+
+
+# -- Strom (Shelly / Tasmota) -------------------------------------------------
+
+def parse_power_target(target):
+    """„192.168.2.70 0,32“ → {"url": …, "kind": "auto"|"shelly"|"tasmota", "price": 0.32}."""
+    kind, host, price = "auto", "", None
+    for part in (target or "").replace(";", " ").split():
+        low = part.lower()
+        if low in ("shelly", "tasmota"):
+            kind = low
+            continue
+        clean = low.replace("€", "").replace("eur", "").replace("/kwh", "").replace("ct", "")
+        if re.fullmatch(r"\d+([.,]\d+)?", clean):
+            v = _num(clean)
+            if v is not None and v > 0:
+                price = v / 100 if v >= 5 else v          # 32 → 0,32 €
+            continue
+        host = part
+    if not host:
+        return None
+    url = host.rstrip("/")
+    if "://" not in url:
+        url = "http://" + url
+    q = QUrl(url)
+    if q.scheme() not in ("http", "https") or not is_local_host(q.host()):
+        return None
+    return {"url": url, "kind": kind, "price": price if price is not None else DEFAULT_PRICE,
+            "price_set": price is not None}
+
+
+def parse_power_reading(kind, js):
+    """Antwort der Steckdose → {"w", "total_wh", "today_kwh", "yesterday_kwh", "on"} oder None."""
+    if not isinstance(js, dict):
+        return None
+    try:
+        if kind == "shelly2":
+            if "apower" not in js:
+                return None
+            energy = js.get("aenergy") if isinstance(js.get("aenergy"), dict) else {}
+            return {"w": _num(js.get("apower"), 0.0), "total_wh": _num(energy.get("total")),
+                    "today_kwh": None, "yesterday_kwh": None, "on": js.get("output"),
+                    "volt": _num(js.get("voltage"))}
+        if kind == "shelly1":
+            meters = js.get("meters")
+            if not isinstance(meters, list) or not meters or not isinstance(meters[0], dict):
+                return None
+            m = meters[0]
+            relays = js.get("relays") if isinstance(js.get("relays"), list) else []
+            total = _num(m.get("total"))
+            return {"w": _num(m.get("power"), 0.0), "total_wh": total / 60 if total is not None else None,
+                    "today_kwh": None, "yesterday_kwh": None,
+                    "on": relays[0].get("ison") if relays and isinstance(relays[0], dict) else None,
+                    "volt": None}
+        if kind == "tasmota":
+            e = ((js.get("StatusSNS") or {}).get("ENERGY")) if isinstance(js.get("StatusSNS"), dict) else None
+            if not isinstance(e, dict) or "Power" not in e:
+                return None
+            power = e.get("Power")
+            w = sum(_num(x, 0.0) for x in power) if isinstance(power, list) else _num(power, 0.0)
+            total = _num(e.get("Total"))
+            return {"w": w, "total_wh": total * 1000 if total is not None else None,
+                    "today_kwh": _num(e.get("Today")), "yesterday_kwh": _num(e.get("Yesterday")),
+                    "on": None, "volt": _num(e.get("Voltage"))}
+    except (AttributeError, TypeError):
+        return None
+    return None
+
+
+POWER_PATHS = {"shelly2": "/rpc/Switch.GetStatus?id=0", "shelly1": "/status", "tasmota": "/cm?cmnd=Status%208"}
+POWER_NAMES = {"shelly2": "Shelly (Plus/Gen2)", "shelly1": "Shelly (Gen1)", "tasmota": "Tasmota"}
+
+
+def parse_mining_target(target):
+    """„duco:NAME dgb:ADRESSE unm:COIN:ADRESSE docker:ssh://root@server“ (jeder Teil optional)."""
+    out = {"duco": None, "dgb": None, "unm": None, "docker": []}
+    for tok in (target or "").split():
+        low = tok.lower()
+        if low.startswith("duco:") and _DUCO_USER_RE.match(tok[5:]):
+            out["duco"] = tok[5:]
+        elif low.startswith("dgb:") and _DGB_RE.match(tok[4:]):
+            out["dgb"] = tok[4:]
+        elif low.startswith("unm:"):
+            a, _, b = tok[4:].partition(":")
+            coin, addr = (a, b) if len(a) <= 12 else (b, a)
+            addr = addr.split(".", 1)[0].split("#", 1)[0]
+            if _UNM_COIN_RE.match(coin or "") and _UNM_ADDR_RE.match(addr or ""):
+                out["unm"] = (coin.upper(), addr)
+        elif low.startswith("docker:"):
+            t = tok[7:]
+            if t.startswith(("ssh://", "tcp://", "unix://")) and t not in out["docker"]:
+                out["docker"].append(t)
+    return out if (out["duco"] or out["dgb"] or out["unm"]) else None
+
+
+def parse_proxmox_target(target):
+    """„https://192.168.2.10:8006 touchdeck@pve!td=GEHEIMNIS“ → (Adresse, Token-Kopf)."""
+    parts = (target or "").split()
+    if len(parts) != 2:
+        return None
+    url, tok = parts
+    if "://" not in url:
+        url = "https://" + url
+    q = QUrl(url)
+    if q.scheme() != "https" or not q.host() or not is_local_host(q.host()):
+        return None                                   # Token nie ins Internet schicken
+    if q.port() < 0:
+        q.setPort(8006)
+    if not _PVE_TOKEN_RE.match(tok):
+        return None
+    return q.toString().rstrip("/"), "PVEAPIToken=" + tok
+
+
+def fan_settings():
+    s = {"gpio": 14, "mode": "auto", "on": 60.0, "off": 50.0, "invert": False}
+    data = _read_json(FAN_CFG_FILE, {})
+    gpio = safe_int(data.get("gpio"), 14)
+    s["gpio"] = gpio if 2 <= gpio <= 27 else 14
+    if data.get("mode") in ("auto", "on", "off"):
+        s["mode"] = data["mode"]
+    on = _num(data.get("on"), 60.0)
+    off = _num(data.get("off"), 50.0)
+    s["on"] = max(40.0, min(80.0, on))
+    s["off"] = max(30.0, min(s["on"] - 2.0, off))
+    s["invert"] = bool(data.get("invert"))
+    return s
+
+
+def save_fan_settings(s):
+    return _write_json(FAN_CFG_FILE, {k: s[k] for k in ("gpio", "mode", "on", "off", "invert")})
+
+
+def cpu_temperature():
+    try:
+        with open("/sys/class/thermal/thermal_zone0/temp", encoding="ascii") as f:
+            return int(f.read().strip()) / 1000.0
+    except (OSError, ValueError):
+        return None
+
+
+def kernel_fan():
+    """True, wenn schon der Kernel den Lüfter regelt (dtoverlay=gpio-fan / raspi-config)."""
+    for d in glob.glob("/sys/class/thermal/cooling_device*"):
+        try:
+            with open(os.path.join(d, "type"), encoding="ascii") as f:
+                if f.read().strip() in ("gpio-fan", "pwm-fan"):
+                    return True
+        except OSError:
+            continue
+    return False
+
+
+def fan_decide(temp, running, s):
+    """Soll der Lüfter laufen? Automatik mit Abstand zwischen Ein- und Ausschalten (kein Flattern)."""
+    if s["mode"] == "on":
+        return True
+    if s["mode"] == "off" or temp is None:
+        return False if s["mode"] == "off" else running
+    if running:
+        return temp > s["off"]
+    return temp >= s["on"]
+
+
+def gpio_command(gpio, high):
+    level = "dh" if high else "dl"
+    for prog in ("pinctrl", "raspi-gpio"):
+        if shutil.which(prog):
+            return [prog, "set", str(gpio), "op", level]
+    return None
+
+
+def fan_service():
+    """Eigenständige Lüftersteuerung (python3 touchdeck.py --fan), z. B. als systemd-Dienst.
+    Liest die Einstellungen, die TouchDeck schreibt, und meldet den Zustand zurück."""
+    running = None
+    print("TouchDeck-Lüftersteuerung läuft (Strg+C beendet).", flush=True)
+
+    def stop(*_a):
+        raise KeyboardInterrupt
+    try:
+        import signal
+        signal.signal(signal.SIGTERM, stop)
+    except (ImportError, ValueError):
+        pass
+    try:
+        while True:
+            s = fan_settings()
+            temp = cpu_temperature()
+            if kernel_fan():
+                _write_json(FAN_STATUS_FILE, {"temp": temp, "on": None, "mode": s["mode"], "ts": time.time(),
+                                              "by": "kernel", "gpio": s["gpio"]})
+                time.sleep(10)
+                continue
+            want = fan_decide(temp, bool(running), s)
+            if want != running:
+                cmd = gpio_command(s["gpio"], want != s["invert"])
+                ok = False
+                if cmd:
+                    try:
+                        ok = subprocess.run(cmd, timeout=5, capture_output=True).returncode == 0
+                    except (OSError, subprocess.SubprocessError):
+                        ok = False
+                if ok:
+                    running = want
+                else:
+                    print("GPIO lässt sich nicht schalten (pinctrl fehlt oder keine Rechte – Gruppe gpio?)",
+                          flush=True)
+            _write_json(FAN_STATUS_FILE, {"temp": temp, "on": running, "mode": s["mode"], "ts": time.time(),
+                                          "by": "dienst", "gpio": s["gpio"], "pid": os.getpid()})
+            time.sleep(5)
+    except KeyboardInterrupt:
+        s = fan_settings()
+        cmd = gpio_command(s["gpio"], (s["mode"] != "off") != s["invert"])
+        if cmd and not kernel_fan():
+            try:
+                subprocess.run(cmd, timeout=5, capture_output=True)   # beim Beenden lieber an als aus
+            except (OSError, subprocess.SubprocessError):
+                pass
+        return 0
+
+
+class ExtraHub(QObject):
+    """Live-Daten der Widgets aus Version 5: Strom, Mining, Lüfter, Proxmox, Speicher."""
+    changed = pyqtSignal(str)              # Typ, dessen Daten sich geändert haben (für offene Seiten)
+    disk_result = pyqtSignal(str, object)   # aus dem Hintergrund-Thread
+
+    def __init__(self, win, hub):
+        super().__init__(win)
+        self.win, self.hub = win, hub
+        self.fetch = JsonFetcher(self)
+        self.power, self.power_kind = {}, {}
+        self.pstate = _read_json(POWER_FILE, {})
+        self._psave = 0.0
+        self.mining = {}
+        self.known = _read_json(MINING_FILE, {})
+        self.offline_count = {}
+        self.proxmox = {}
+        self.disk = {}
+        self.fan = {"temp": None, "on": None, "by": "", "ts": 0}
+        self._fan_running = None
+        self._fan_busy = False
+        self.last = {}
+        self._busy = set()
+        self.disk_result.connect(self._disk_done)
+        self.timer = QTimer(self)
+        self.timer.timeout.connect(self.tick)
+        self.timer.start(5000)
+        QTimer.singleShot(1500, lambda: self.tick(force=True))
+
+    def buttons(self, typ):
+        return self.hub.buttons(typ)
+
+    def _due(self, key, seconds, force=False):
+        now = time.time()
+        if force or now - self.last.get(key, 0) >= seconds:
+            self.last[key] = now
+            return True
+        return False
+
+    def tick(self, force=False):
+        if not UI_READY[0]:
+            self.fan_tick()                           # Lüfter sofort, alles andere nach der Startanimation
+            return
+        vis = self.hub.visible and not self.win.sleeping
+        for btn in self.buttons("power"):
+            if self._due("power:" + btn["id"], 10 if vis else 60, force):
+                self.refresh_power(btn)
+        for btn in self.buttons("mining"):
+            self.refresh_mining(btn, vis, force)
+        for btn in self.buttons("proxmox"):
+            if (vis or self.win.stack.currentWidget() is getattr(self.win, "proxmox_page", None)) \
+                    and self._due("pve:" + btn["id"], 30, force):
+                self.refresh_proxmox(btn)
+            elif not vis and self._due("pve-bg:" + btn["id"], 120, force):
+                self.refresh_proxmox(btn)               # selten im Hintergrund (für Meldungen)
+        for btn in self.buttons("disk"):
+            if self._due("disk:" + btn["id"], 60 if vis else 300, force):
+                self.refresh_disk(btn)
+        self.fan_tick()
+
+    def publish(self, bid, data, main="", sub="", alert=False):
+        self.hub.rich[bid] = data
+        self.hub.set(bid, main or data.get("big", ""), sub, alert=alert)
+
+    # -- Strom -------------------------------------------------------------
+
+    def refresh_power(self, btn):
+        bid = btn["id"]
+        cfg = parse_power_target(btn.get("target"))
+        if not cfg:
+            self.hub.set(bid, btn.get("name", "Strom"), "Ziel: IP-Adresse der Steckdose (Heimnetz), z. B. "
+                         "192.168.2.70 0,35", alert=True)
+            return
+        if bid in self._busy:
+            return
+        self._busy.add(bid)
+        kinds = ["shelly2", "shelly1", "tasmota"]
+        if cfg["kind"] == "tasmota":
+            kinds = ["tasmota"]
+        elif cfg["kind"] == "shelly":
+            kinds = ["shelly2", "shelly1"]
+        known = self.power_kind.get(bid)
+        if known in kinds:
+            kinds.remove(known)
+            kinds.insert(0, known)
+        self._power_try(btn, cfg, kinds)
+
+    def _power_try(self, btn, cfg, kinds):
+        bid = btn["id"]
+        if not kinds:
+            self._busy.discard(bid)
+            old = self.power.get(bid) or {}
+            self.power[bid] = dict(old, ok=False, error="Steckdose antwortet nicht")
+            self._show_power(btn, cfg)
+            return
+        kind = kinds[0]
+
+        def done(status, js, _err):
+            vals = parse_power_reading(kind, js) if status == 200 else None
+            if vals is None:
+                self._power_try(btn, cfg, kinds[1:])
+                return
+            self._busy.discard(bid)
+            self.power_kind[bid] = kind
+            self._power_account(bid, vals)
+            self.power[bid] = dict(vals, ok=True, error="", kind=kind, time=time.time())
+            self._show_power(btn, cfg)
+            self.changed.emit("power")
+        self.fetch.request(cfg["url"] + POWER_PATHS[kind], done, timeout=4000)
+
+    def _power_account(self, bid, vals):
+        """Verbrauch je Tag mitschreiben (Zählerstand am Tagesanfang merken)."""
+        st = self.pstate.setdefault(bid, {})
+        days = st.setdefault("days", {})
+        today = datetime.now().strftime("%Y-%m-%d")
+        if vals.get("today_kwh") is not None:                # Tasmota zählt selbst
+            days[today] = round(vals["today_kwh"], 4)
+            yday = (datetime.now() - timedelta(days=1)).strftime("%Y-%m-%d")
+            if vals.get("yesterday_kwh") is not None and yday not in days:
+                days[yday] = round(vals["yesterday_kwh"], 4)
+            st.pop("partial", None)
+        elif vals.get("total_wh") is not None:
+            total = vals["total_wh"]
+            if st.get("day") != today:
+                if st.get("day") and st.get("start") is not None and st.get("last") is not None:
+                    days[st["day"]] = round(max(0.0, st["last"] - st["start"]) / 1000, 4)
+                st["start"] = st["last"] if (st.get("last") is not None and st.get("day")) else total
+                st["partial"] = None if st.get("day") else datetime.now().strftime("%H:%M")
+                st["day"] = today
+            if st.get("start") is None or total < st["start"] - 1:
+                st["start"] = total                          # Zähler wurde zurückgesetzt
+            st["last"] = total
+            days[today] = round(max(0.0, total - st["start"]) / 1000, 4)
+        for k in sorted(days)[:-62]:
+            del days[k]
+        if time.time() - self._psave > 300 or st.get("saved_day") != today:
+            st["saved_day"] = today
+            self._psave = time.time()
+            _write_json(POWER_FILE, self.pstate)
+
+    def power_days(self, bid):
+        return dict((self.pstate.get(bid) or {}).get("days") or {})
+
+    def earn_data(self):
+        """Zahlen aus einem EarnWatch-Widget (falls vorhanden)."""
+        for btn in self.buttons("earnwatch"):
+            d = self.hub.earn.get(btn.get("id"))
+            if isinstance(d, dict):
+                return d
+        return None
+
+    def power_summary(self, bid, cfg):
+        info = self.power.get(bid) or {}
+        days = self.power_days(bid)
+        today = datetime.now().strftime("%Y-%m-%d")
+        kwh = days.get(today, 0.0)
+        price = cfg["price"] if cfg else DEFAULT_PRICE
+        cost = kwh * price
+        recent = [days[k] for k in sorted(days)[-8:-1]]
+        avg = sum(recent) / len(recent) if recent else (kwh if kwh else None)
+        earn = self.earn_data()
+        out = {"w": info.get("w"), "kwh": kwh, "cost": cost, "price": price, "ok": info.get("ok", False),
+               "error": info.get("error", ""), "kind": info.get("kind", ""), "month": (avg * price * 30) if avg else None,
+               "partial": (self.pstate.get(bid) or {}).get("partial"), "earn": None, "net": None, "cur": "€"}
+        if earn is not None and _num(earn.get("today")) is not None:
+            cur = CURRENCY_SIGNS.get(str(earn.get("currency") or "EUR").upper(), str(earn.get("currency") or ""))
+            out.update(earn=_num(earn.get("today")), net=_num(earn.get("today")) - cost, cur=cur)
+        return out
+
+    def _show_power(self, btn, cfg):
+        bid = btn["id"]
+        s = self.power_summary(bid, cfg)
+        if not s["ok"] and s["w"] is None:
+            self.hub.set(bid, btn.get("name", "Strom"), "✗ " + (s["error"] or "keine Verbindung"), alert=True)
+            return
+        rows = [("Heute", f"{_de(s['kwh'], 2)} kWh · {fmt_money(s['cost'])}")]
+        if s["earn"] is not None:
+            rows.append(("Einnahmen heute", fmt_money(s["earn"], s["cur"], sign=True), "#86efac"))
+            rows.append(("Gewinn heute", fmt_money(s["net"], s["cur"], sign=True),
+                         "#4ade80" if s["net"] >= 0 else "#f87171"))
+        elif s["month"] is not None:
+            rows.append(("Monat (hochgerechnet)", f"~ {fmt_money(s['month'])}"))
+        data = {"title": btn.get("name") or "Strom", "icon": "⚡", "accent": "#d97706",
+                "big": f"{s['w']:.0f} W" if s["w"] is not None else "–", "big_sub": "gerade",
+                "pill": "offline" if not s["ok"] else "", "pill_alert": not s["ok"], "alert": not s["ok"],
+                "rows": rows}
+        self.publish(bid, data, sub=rows[0][1], alert=not s["ok"])
+
+    # -- Mining ------------------------------------------------------------
+
+    def refresh_mining(self, btn, visible, force=False):
+        bid = btn["id"]
+        cfg = parse_mining_target(btn.get("target"))
+        if not cfg:
+            self.hub.set(bid, btn.get("name", "Mining"),
+                         "Ziel: duco:NAME dgb:ADRESSE unm:COIN:ADRESSE (was du nutzt)", alert=True)
+            return
+        state = self.mining.setdefault(bid, {"platforms": {}, "time": 0})
+        if cfg["duco"] and self._due(f"duco:{bid}", 60 if visible else 180, force):
+            self._fetch_duco(btn, cfg["duco"])
+        if cfg["dgb"] and self._due(f"dgb:{bid}", 60 if visible else 180, force):
+            self._fetch_dgb(btn, cfg["dgb"])
+        if cfg["unm"] and self._due(f"unm:{bid}", 300, force):
+            self._fetch_unm(btn, *cfg["unm"])
+        for plat in list(state["platforms"]):
+            if not cfg.get(plat):
+                del state["platforms"][plat]
+
+    def _plat_done(self, btn, plat, data):
+        bid = btn["id"]
+        state = self.mining.setdefault(bid, {"platforms": {}, "time": 0})
+        old = state["platforms"].get(plat) or {}
+        if not data.get("ok") and old.get("rigs"):
+            data = dict(old, ok=False, error=data.get("error", ""))     # alte Werte zeigen, als „veraltet“
+        state["platforms"][plat] = data
+        state["time"] = time.time()
+        if data.get("ok"):
+            self._mining_notify(btn, plat, data)
+        self._show_mining(btn)
+        self.changed.emit("mining")
+
+    def _known_rigs(self, bid, plat, rigs):
+        """Duino-Coin meldet nur laufende Miner – verschwundene als offline weiterzeigen (7 Tage)."""
+        now = time.time()
+        known = self.known.setdefault(bid, {}).setdefault(plat, {})
+        for r in rigs:
+            known[r["name"]] = now
+        names = {r["name"] for r in rigs}
+        for name, seen in list(known.items()):
+            if now - seen > 7 * 86400:
+                del known[name]
+            elif name not in names:
+                rigs.append({"name": name, "hashrate": 0.0, "online": False, "last": seen})
+        _write_json(MINING_FILE, self.known)
+        return rigs
+
+    def _fetch_duco(self, btn, user):
+        def done(status, js, err):
+            if status != 200 or not isinstance(js, dict) or not js.get("success"):
+                self._plat_done(btn, "duco", {"ok": False, "error": "Duino-Coin: " + (
+                    "Benutzer unbekannt" if status == 200 else (err or f"HTTP {status}"))[:80]})
+                return
+            res = js.get("result") if isinstance(js.get("result"), dict) else {}
+            groups = {}
+            for m in (res.get("miners") or [])[:300]:
+                if not isinstance(m, dict):
+                    continue
+                name = str(m.get("identifier") or m.get("software") or "Miner")[:24]
+                g = groups.setdefault(name, {"name": name, "hashrate": 0.0, "online": True, "threads": 0,
+                                             "last": time.time()})
+                g["hashrate"] += _num(m.get("hashrate"), 0.0) or 0.0
+                g["threads"] += 1
+            rigs = self._known_rigs(btn["id"], "duco", list(groups.values()))
+            bal = (res.get("balance") or {}).get("balance") if isinstance(res.get("balance"), dict) else None
+            self._plat_done(btn, "duco", {"ok": True, "name": "Duino-Coin", "unit": "DUCO", "rigs": rigs,
+                                          "balance": _num(bal), "time": time.time()})
+        self.fetch.request(f"{DUCO_API}/users/{QUrl.toPercentEncoding(user).data().decode()}", done)
+
+    def _fetch_dgb(self, btn, addr):
+        def done(status, js, err):
+            if status != 200 or not isinstance(js, dict):
+                self._plat_done(btn, "dgb", {"ok": False, "error": "DigiByte-Pool: " + (
+                    "Adresse unbekannt – läuft der Miner?" if status == 404 else (err or f"HTTP {status}"))[:80]})
+                return
+            rigs = []
+            for w in (js.get("workers") or [])[:60]:
+                if not isinstance(w, dict):
+                    continue
+                hr = _num(w.get("hashrate"), 0.0) or 0.0
+                online = w.get("active") is True or (w.get("active") is None and hr > 0)
+                rigs.append({"name": str(w.get("name") or "Miner")[:24], "hashrate": hr, "online": online,
+                             "last": safe_int(w.get("last_share")) or None})
+            bal = (_num(js.get("pending_balance"), 0.0) or 0.0) + (_num(js.get("immature_balance"), 0.0) or 0.0)
+            if bal > 1e7:
+                bal /= 1e8
+            self._plat_done(btn, "dgb", {"ok": True, "name": "DigiByte", "unit": "DGB", "rigs": rigs,
+                                         "balance": bal, "pool_hashrate": _num(js.get("current_hashrate")),
+                                         "time": time.time()})
+        self.fetch.request(HMPOOL_API + QUrl.toPercentEncoding(addr).data().decode(), done)
+
+    def _fetch_unm(self, btn, coin, addr):
+        def fail(text):
+            self._plat_done(btn, "unm", {"ok": False, "error": "unMineable: " + text[:80]})
+
+        def got_addr(status, js, err):
+            if status == 429:
+                fail("bremst gerade (zu viele Abrufe)")
+                return
+            data = js.get("data") if isinstance(js, dict) and js.get("success") else None
+            if not isinstance(data, dict):
+                fail("Adresse/Coin prüfen" if status == 200 else (err or f"HTTP {status}"))
+                return
+            uuid_ = str(data.get("uuid") or "")
+            if not re.fullmatch(r"[A-Za-z0-9-]{8,64}", uuid_):
+                fail("noch keine Daten – läuft der Miner mit COIN:ADRESSE?")
+                return
+            bal = _num(data.get("balance"))
+
+            def got_workers(st2, js2, err2):
+                wdata = js2.get("data") if isinstance(js2, dict) and js2.get("success") else None
+                if not isinstance(wdata, dict):
+                    fail("Miner-Liste nicht abrufbar" if st2 == 200 else (err2 or f"HTTP {st2}"))
+                    return
+                rigs = []
+                for algo, grp in wdata.items():
+                    for x in ((grp or {}).get("workers") or [])[:40] if isinstance(grp, dict) else []:
+                        if not isinstance(x, dict):
+                            continue
+                        hr = _num(x.get("chr") or x.get("rhr"), 0.0) or 0.0
+                        if str(algo).lower() in _UNM_MHS and 0 < hr < 1e5:
+                            hr *= 1e6
+                        rigs.append({"name": str(x.get("name") or "Miner")[:24], "hashrate": hr,
+                                     "online": bool(x.get("online")), "last": None})
+                self._plat_done(btn, "unm", {"ok": True, "name": f"unMineable ({coin})", "unit": coin,
+                                             "rigs": rigs, "balance": bal, "time": time.time()})
+            self.fetch.request(f"{UNM_API}/account/{uuid_}/workers", got_workers)
+        self.fetch.request(f"{UNM_API}/address/{QUrl.toPercentEncoding(addr).data().decode()}?coin={coin}",
+                           got_addr)
+
+    def _mining_notify(self, btn, plat, data):
+        bid = btn["id"]
+        for r in data.get("rigs", []):
+            key = (bid, plat, r["name"])
+            if r.get("online"):
+                self.offline_count[key] = 0
+                continue
+            if key not in self.offline_count:
+                continue                                   # war seit dem Start noch nie online: nicht melden
+            n = self.offline_count[key] + 1
+            self.offline_count[key] = n
+            if n == 2:                                     # zweimal hintereinander weg: melden
+                self.win.notifier.notify(
+                    "mining", "⛏️", "Miner offline",
+                    f"{r['name']} ({data.get('name', plat)}) liefert gerade nichts mehr.",
+                    color="#f59e0b", key=f"mining|{plat}|{r['name']}")
+
+    def mining_summary(self, bid):
+        state = self.mining.get(bid) or {}
+        plats = state.get("platforms") or {}
+        total = sum(len(p.get("rigs", [])) for p in plats.values())
+        online = sum(1 for p in plats.values() for r in p.get("rigs", []) if r.get("online"))
+        errors = [p.get("error") for p in plats.values() if not p.get("ok") and p.get("error")]
+        return plats, online, total, errors
+
+    def _show_mining(self, btn):
+        bid = btn["id"]
+        plats, online, total, errors = self.mining_summary(bid)
+        rows = []
+        for key in ("duco", "dgb", "unm"):
+            p = plats.get(key)
+            if not p:
+                continue
+            rigs = p.get("rigs", [])
+            on = sum(1 for r in rigs if r.get("online"))
+            hr = sum(r.get("hashrate", 0) for r in rigs if r.get("online"))
+            label = {"duco": "Duino-Coin", "dgb": "DigiByte", "unm": "unMineable"}[key]
+            if p.get("ok") or rigs:
+                color = "#f87171" if on < len(rigs) else None
+                rows.append((label, f"{on}/{len(rigs)} · {fmt_hashrate(hr)}", color))
+            else:
+                rows.append((label, "✗ " + (p.get("error") or "Fehler").split(": ", 1)[-1], "#f87171"))
+        missing = total - online
+        data = {"title": btn.get("name") or "Mining", "icon": "⛏️", "accent": "#b45309",
+                "big": f"{online} / {total}" if total else "–", "big_sub": "Miner online",
+                "pill": f"⚠ {missing} offline" if missing else ("Fehler" if errors else "alle online"),
+                "pill_alert": bool(missing or errors), "alert": bool(missing), "rows": rows}
+        self.publish(bid, data, sub=f"{online}/{total} online", alert=bool(missing))
+
+    # -- Proxmox -------------------------------------------------------------
+
+    def refresh_proxmox(self, btn, callback=None):
+        bid = btn["id"]
+        parsed = parse_proxmox_target(btn.get("target"))
+        if not parsed:
+            self.hub.set(bid, btn.get("name", "Proxmox"), "Ziel: https://IP:8006 BENUTZER@pve!NAME=GEHEIMNIS",
+                         alert=True)
+            return
+        key = "pve:" + bid
+        if key in self._busy:
+            return
+        self._busy.add(key)
+        base, auth = parsed
+
+        def done(status, js, err):
+            self._busy.discard(key)
+            old = self.proxmox.get(bid) or {}
+            if status == 401:
+                self.proxmox[bid] = dict(old, ok=False, error="Token ungültig oder ohne Rechte")
+            elif status != 200 or not isinstance(js, dict) or not isinstance(js.get("data"), list):
+                self.proxmox[bid] = dict(old, ok=False, error=(err or f"HTTP {status}")[:80])
+            else:
+                nodes, guests, storage = [], [], []
+                for r in js["data"]:
+                    if not isinstance(r, dict):
+                        continue
+                    t = r.get("type")
+                    if t == "node":
+                        nodes.append({"node": str(r.get("node") or "?"), "online": r.get("status") == "online",
+                                      "cpu": _num(r.get("cpu"), 0.0), "maxcpu": safe_int(r.get("maxcpu")),
+                                      "mem": _num(r.get("mem"), 0.0), "maxmem": _num(r.get("maxmem"), 0.0),
+                                      "uptime": safe_int(r.get("uptime"))})
+                    elif t in ("qemu", "lxc") and not r.get("template"):
+                        guests.append({"vmid": safe_int(r.get("vmid")), "name": str(r.get("name") or "")[:40],
+                                       "type": t, "node": str(r.get("node") or ""),
+                                       "running": r.get("status") == "running",
+                                       "cpu": _num(r.get("cpu"), 0.0), "mem": _num(r.get("mem"), 0.0),
+                                       "maxmem": _num(r.get("maxmem"), 0.0), "uptime": safe_int(r.get("uptime"))})
+                    elif t == "storage":
+                        storage.append({"name": str(r.get("storage") or "?"), "node": str(r.get("node") or ""),
+                                        "used": _num(r.get("disk"), 0.0), "total": _num(r.get("maxdisk"), 0.0),
+                                        "active": r.get("status") == "available",
+                                        "kind": str(r.get("plugintype") or "")})
+                guests.sort(key=lambda g: (not g["running"], g["vmid"]))
+                self._proxmox_notify(btn, old.get("guests") or [], guests)
+                self.proxmox[bid] = {"ok": True, "error": "", "nodes": nodes, "guests": guests,
+                                     "storage": storage, "time": time.time(), "base": base}
+            self._show_proxmox(btn)
+            self.changed.emit("proxmox")
+            if callback:
+                callback(self.proxmox[bid])
+        self.fetch.request(base + "/api2/json/cluster/resources", done, headers={"Authorization": auth})
+
+    def _proxmox_notify(self, btn, old, new):
+        before = {g["vmid"]: g for g in old}
+        for g in new:
+            prev = before.get(g["vmid"])
+            if prev and prev["running"] and not g["running"] and not self.win.pve_expected.get(g["vmid"]):
+                self.win.notifier.notify("proxmox", "🖥️", "Proxmox-Gast aus",
+                                         f"{g['name'] or g['vmid']} ({g['vmid']}) läuft nicht mehr.",
+                                         color="#ea580c", key=f"pve|{g['vmid']}")
+
+    def proxmox_action(self, btn, guest, action, done=None):
+        parsed = parse_proxmox_target(btn.get("target"))
+        if not parsed:
+            return
+        base, auth = parsed
+        url = f"{base}/api2/json/nodes/{guest['node']}/{guest['type']}/{guest['vmid']}/status/{action}"
+        if action in ("shutdown", "stop", "reboot"):
+            self.win.pve_expected[guest["vmid"]] = time.time()
+
+        def finished(status, _js, err):
+            ok = status == 200
+            words = {"start": "startet", "shutdown": "fährt herunter", "stop": "wird gestoppt",
+                     "reboot": "startet neu"}
+            name = guest["name"] or str(guest["vmid"])
+            self.win.toast(f"✓ {name} {words.get(action, action)}" if ok else
+                           f"✗ {name}: {'keine Berechtigung' if status in (401, 403) else (err or status)}")
+            QTimer.singleShot(2500, lambda: self.refresh_proxmox(btn, done))
+        self.fetch.request(url, finished, headers={"Authorization": auth}, method="POST", timeout=15000)
+
+    def _show_proxmox(self, btn):
+        bid = btn["id"]
+        d = self.proxmox.get(bid) or {}
+        if not d.get("nodes"):
+            self.hub.set(bid, btn.get("name", "Proxmox"), "✗ " + (d.get("error") or "keine Verbindung"),
+                         alert=True)
+            return
+        node = d["nodes"][0]
+        cpu = sum(n["cpu"] * max(1, n["maxcpu"]) for n in d["nodes"]) / max(1, sum(max(1, n["maxcpu"]) for n in d["nodes"]))
+        mem = sum(n["mem"] for n in d["nodes"])
+        maxmem = sum(n["maxmem"] for n in d["nodes"]) or 1
+        running = sum(1 for g in d["guests"] if g["running"])
+        stor = [s for s in d["storage"] if s["active"] and s["total"] > 0]
+        rows = [("RAM", f"{fmt_bytes(mem)} / {fmt_bytes(maxmem)}"),
+                ("VMs & Container", f"{running} / {len(d['guests'])} laufen")]
+        if stor:
+            fullest = max(stor, key=lambda s: s["used"] / s["total"])
+            pct = 100 * fullest["used"] / fullest["total"]
+            rows.append((f"Speicher {fullest['name']}", f"{pct:.0f} %", "#f87171" if pct >= 90 else None))
+        offline = [n for n in d["nodes"] if not n["online"]]
+        title = btn.get("name") or "Proxmox"
+        data = {"title": title, "icon": "🖥️", "accent": "#ea580c", "big": f"{cpu * 100:.0f} %",
+                "big_sub": "CPU" + (f" · {node['node']}" if len(d["nodes"]) == 1 else ""),
+                "pill": "veraltet" if not d.get("ok") else (f"⚠ {len(offline)} Knoten aus" if offline else "online"),
+                "pill_alert": bool(offline or not d.get("ok")), "alert": bool(offline), "rows": rows,
+                "progress": mem / maxmem, "progress_color": "#fb923c"}
+        self.publish(bid, data, sub=rows[1][1], alert=bool(offline))
+
+    # -- Speicher (Ordner auf dem Pi oder Proxmox-Speicher) ---------------------------
+
+    def refresh_disk(self, btn):
+        bid = btn["id"]
+        target = (btn.get("target") or "").strip()
+        if target.lower().startswith("proxmox:"):
+            want = target.split(":", 1)[1].strip().lower()
+            for pbtn in self.buttons("proxmox"):
+                d = self.proxmox.get(pbtn["id"]) or {}
+                for s in d.get("storage", []):
+                    if s["name"].lower() == want and s["total"] > 0:
+                        self._disk_show(btn, s["used"], s["total"], s["kind"] or "Proxmox")
+                        return
+            msg = ("Speicher nicht gefunden – Name wie in Proxmox" if self.buttons("proxmox")
+                   else "braucht ein Proxmox-Widget")
+            self.hub.set(bid, btn.get("name", "Speicher"), msg, alert=True)
+            return
+        if not target.startswith("/"):
+            self.hub.set(bid, btn.get("name", "Speicher"), "Ziel: Ordner (z. B. /mnt/nas) oder proxmox:NAME",
+                         alert=True)
+            return
+        key = "disk:" + bid
+        if key in self._busy:
+            return
+        self._busy.add(key)
+
+        def work():
+            try:
+                st = os.statvfs(target)
+                res = (st.f_blocks - st.f_bfree) * st.f_frsize, st.f_blocks * st.f_frsize
+            except OSError as exc:
+                res = str(exc.strerror or exc)
+            try:
+                self.disk_result.emit(bid, res)
+            except RuntimeError:
+                pass
+        threading.Thread(target=work, name="td-speicher", daemon=True).start()   # Netzlaufwerk kann hängen
+        QTimer.singleShot(8000, lambda: key in self._busy and self._disk_done(bid, "antwortet nicht"))
+
+    def _disk_done(self, bid, res):
+        if "disk:" + bid not in self._busy:
+            return
+        self._busy.discard("disk:" + bid)
+        btn = next((b for b in self.buttons("disk") if b.get("id") == bid), None)
+        if btn is None:
+            return
+        if isinstance(res, tuple):
+            self._disk_show(btn, res[0], res[1], "Ordner")
+        else:
+            self.hub.set(bid, btn.get("name", "Speicher"), f"✗ {res}", alert=True)
+
+    def _disk_show(self, btn, used, total, kind):
+        pct = 100 * used / total if total else 0
+        self.disk[btn["id"]] = {"used": used, "total": total, "kind": kind}
+        data = {"title": btn.get("name") or "Speicher", "icon": "💾", "accent": "#0d9488",
+                "big": f"{pct:.0f} %", "big_sub": "belegt", "progress": pct / 100,
+                "progress_color": "#f87171" if pct >= 90 else "#2dd4bf",
+                "rows": [("frei", fmt_bytes(total - used)), ("gesamt", fmt_bytes(total))],
+                "alert": pct >= 90, "pill": "fast voll" if pct >= 90 else "", "pill_alert": pct >= 90}
+        self.publish(btn["id"], data, sub=f"{fmt_bytes(total - used)} frei", alert=pct >= 90)
+
+    # -- Lüfter ------------------------------------------------------------------
+
+    def fan_tick(self):
+        btns = self.buttons("fan")
+        if not btns:
+            return                                   # kein Lüfter-Widget: nichts lesen, nichts regeln
+        status = _read_json(FAN_STATUS_FILE, {})
+        fresh = time.time() - (_num(status.get("ts"), 0.0) or 0.0) < 20
+        s = fan_settings()
+        if fresh and status.get("by") in ("dienst", "kernel") and status.get("pid") != os.getpid():
+            self.fan = {"temp": status.get("temp"), "on": status.get("on"), "by": status.get("by"),
+                        "ts": status.get("ts"), "mode": s["mode"]}
+        elif btns:
+            # kein Dienst: TouchDeck regelt selbst, solange es läuft
+            temp = cpu_temperature()
+            want = fan_decide(temp, bool(self._fan_running), s)
+            if want != self._fan_running and not self._fan_busy:
+                cmd = gpio_command(s["gpio"], want != s["invert"])
+                if cmd:
+                    self._fan_busy = True
+                    proc = QProcess(self)
+
+                    def finished(*_a, p=proc, w=want):
+                        self._fan_busy = False
+                        if p.exitStatus() == NORMAL_EXIT and p.exitCode() == 0:
+                            self._fan_running = w
+                            self.fan["on"] = w
+                            for b in self.buttons("fan"):
+                                self._show_fan(b, fan_settings())
+                            self.changed.emit("fan")
+                        p.deleteLater()
+                    proc.finished.connect(finished)
+                    proc.errorOccurred.connect(lambda _e, p=proc: (setattr(self, "_fan_busy", False),
+                                                                   p.deleteLater()))
+                    proc.start(cmd[0], cmd[1:])
+            self.fan = {"temp": temp, "on": self._fan_running, "by": "touchdeck" if gpio_command(14, True) else "",
+                        "ts": time.time(), "mode": s["mode"]}
+            _write_json(FAN_STATUS_FILE, dict(self.fan, gpio=s["gpio"], pid=os.getpid()))
+        for btn in btns:
+            self._show_fan(btn, s)
+        self.changed.emit("fan")
+
+    def _show_fan(self, btn, s):
+        f = self.fan
+        temp = f.get("temp")
+        mode = {"auto": "Automatik", "on": "Immer an", "off": "Aus"}[s["mode"]]
+        if f.get("by") == "kernel":
+            state, pill = "vom System geregelt", "System"
+        elif not f.get("by"):
+            state, pill = "pinctrl fehlt", "Fehler"
+        else:
+            state = "läuft" if f.get("on") else "steht"
+            pill = mode
+        hot = temp is not None and temp >= 75
+        data = {"title": btn.get("name") or "Lüfter", "icon": "🌀", "accent": "#0891b2",
+                "big": f"{temp:.0f} °C" if temp is not None else "–", "big_sub": "CPU",
+                "pill": pill, "pill_alert": not f.get("by"), "alert": hot,
+                "rows": [("Lüfter", state, "#67e8f9" if f.get("on") else None),
+                         ("an / aus", f"{s['on']:.0f}° / {s['off']:.0f}°")]}
+        self.publish(btn["id"], data, sub=state, alert=hot)
+
+# -- Seiten der neuen Widgets ---------------------------------------------------
+
+def card_frame(name="card"):
+    fr = QFrame()
+    fr.setObjectName(name)
+    fr.setStyleSheet(f"#{name} {{ background: #1e293b; border-radius: 14px; }}")
+    return fr
+
+
+def scroll_page(title):
+    """Unterseite mit Kopfleiste und scrollbarer Liste: (Seite, Leiste-Layout, Zurück, Titel, Liste)."""
+    page = QWidget()
+    v = QVBoxLayout(page)
+    v.setContentsMargins(0, 0, 0, 0)
+    v.setSpacing(4)
+    bar, h, back, lbl = page_bar(title)
+    v.addWidget(bar)
+    area = QScrollArea()
+    area.setWidgetResizable(True)
+    area.setFrameShape(NO_FRAME)
+    area.setHorizontalScrollBarPolicy(SCROLLBAR_OFF)
+    inner = QWidget()
+    lst = QVBoxLayout(inner)
+    lst.setContentsMargins(8, 4, 8, 8)
+    lst.setSpacing(8)
+    lst.addStretch(1)
+    area.setWidget(inner)
+    QScroller.grabGesture(area.viewport(), SCROLL_GESTURE)
+    v.addWidget(area, 1)
+    return page, h, back, lbl, lst
+
+
+def clear_list(lst):
+    while lst.count() > 1:
+        item = lst.takeAt(0)
+        w = item.widget()
+        if w is not None:
+            w.hide()
+            w.deleteLater()
+        elif item.layout() is not None:
+            while item.layout().count():
+                sub = item.layout().takeAt(0)
+                if sub.widget():
+                    sub.widget().deleteLater()
+
+
+class BarRowMeter(QWidget):
+    """Waagerechter Füllstand mit Beschriftung (z. B. RAM, Speicher)."""
+
+    def __init__(self, label, frac, text, color="#38bdf8", parent=None):
+        super().__init__(parent)
+        self.label, self.frac, self.text, self.color = label, max(0.0, min(1.0, frac)), text, color
+        self.setMinimumHeight(40)
+
+    def paintEvent(self, _e):
+        p = QPainter(self)
+        p.setRenderHint(ANTIALIAS)
+        w = self.width()
+        f = QFont()
+        f.setPixelSize(15)
+        p.setFont(f)
+        p.setPen(QColor("#cbd5e1"))
+        p.drawText(QRect(0, 0, w, 20), _enum(Qt, "AlignmentFlag", "AlignLeft"), self.label)
+        p.setPen(QColor("white"))
+        p.drawText(QRect(0, 0, w, 20), _enum(Qt, "AlignmentFlag", "AlignRight"), self.text)
+        track = QPainterPath()
+        track.addRoundedRect(0, 24, w, 10, 5, 5)
+        p.fillPath(track, QColor(255, 255, 255, 30))
+        if self.frac > 0:
+            fill = QPainterPath()
+            fill.addRoundedRect(0, 24, max(10, w * self.frac), 10, 5, 5)
+            p.fillPath(fill, QColor(self.color))
+        p.end()
+
+
+class DayBars(QWidget):
+    """Tagessäulen: Stromkosten (orange) und – falls vorhanden – Einnahmen (grün) nebeneinander."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.days = []            # [(Beschriftung, Kosten, Einnahmen oder None)]
+        self.cur = "€"
+        self.setMinimumHeight(150)
+
+    def set_days(self, days, cur="€"):
+        self.days, self.cur = days, cur
+        self.update()
+
+    def paintEvent(self, _e):
+        p = QPainter(self)
+        p.setRenderHint(ANTIALIAS)
+        w, h = self.width(), self.height()
+        if not self.days:
+            p.setPen(QColor("#94a3b8"))
+            p.drawText(self.rect(), ALIGN_CENTER, "Noch keine Tageswerte – kommen mit der Zeit")
+            p.end()
+            return
+        vmax = max([c or 0 for _, c, _ in self.days] + [e or 0 for _, _, e in self.days] + [0.01])
+        base = h - 20
+        n = len(self.days)
+        slot = w / n
+        pair = any(e is not None for _, _, e in self.days)
+        f = QFont()
+        f.setPixelSize(11)
+        p.setFont(f)
+        for i, (label, cost, earn) in enumerate(self.days):
+            x = i * slot + slot * 0.15
+            bw = slot * 0.7 / (2 if pair else 1)
+            for j, (v, col) in enumerate(((cost, "#f59e0b"), (earn, "#4ade80"))):
+                if v is None or (j == 1 and not pair):
+                    continue
+                bh = max(2.0, (base - 8) * v / vmax)
+                bar = QPainterPath()
+                bar.addRoundedRect(x + j * bw, base - bh, bw - 2, bh, 3, 3)
+                p.fillPath(bar, QColor(col))
+            p.setPen(QColor("#94a3b8"))
+            p.drawText(QRect(int(i * slot), base + 3, int(slot), 16), ALIGN_CENTER, label)
+        p.end()
+
+
+class PowerPage(QWidget):
+    """Strom: Leistung jetzt, Verbrauch und Kosten, mit EarnWatch der Gewinn je Tag."""
+    home_requested = pyqtSignal()
+
+    def __init__(self, extra, parent=None):
+        super().__init__(parent)
+        self.extra, self.btn = extra, None
+        v = QVBoxLayout(self)
+        v.setContentsMargins(0, 0, 0, 0)
+        page, h, back, self.title, self.lst = scroll_page("⚡ Strom")
+        back.clicked.connect(self.home_requested.emit)
+        v.addWidget(page)
+        extra.changed.connect(lambda kind: kind == "power" and self.isVisible() and self.show_data())
+        self.timer = QTimer(self)
+        self.timer.timeout.connect(lambda: self.btn and self.extra.refresh_power(self.btn))
+
+    def open(self, btn):
+        self.btn = btn
+        self.title.setText(f"⚡ {btn.get('name') or 'Strom'}")
+        self.show_data()
+        self.extra.refresh_power(btn)
+        self.timer.start(5000)
+
+    def hideEvent(self, e):
+        super().hideEvent(e)
+        self.timer.stop()
+
+    def show_data(self):
+        if not self.btn:
+            return
+        cfg = parse_power_target(self.btn.get("target"))
+        clear_list(self.lst)
+        if not cfg:
+            self.lst.insertWidget(0, plain_label("Ziel fehlt: IP-Adresse der Steckdose, z. B. 192.168.2.70 0,35",
+                                                 "color: #fca5a5; padding: 10px;"))
+            return
+        s = self.extra.power_summary(self.btn["id"], cfg)
+        top = card_frame("pcard")
+        g = QGridLayout(top)
+        g.setContentsMargins(16, 12, 16, 12)
+        big = plain_label(f"{s['w']:.0f} W" if s["w"] is not None else "–", "font-size: 46px; font-weight: 800;")
+        g.addWidget(big, 0, 0, 2, 1)
+        g.addWidget(plain_label("gerade" + ("" if s["ok"] else " (keine Verbindung)"),
+                                "color: #94a3b8; font-size: 14px;"), 2, 0)
+        lines = [("Heute" + (f" (ab {s['partial']})" if s["partial"] else ""),
+                  f"{_de(s['kwh'], 2)} kWh · {fmt_money(s['cost'])}")]
+        if s["month"] is not None:
+            lines.append(("Monat hochgerechnet", f"~ {fmt_money(s['month'])}"))
+        if s["earn"] is not None:
+            lines.append(("Einnahmen heute (EarnWatch)", fmt_money(s["earn"], s["cur"], sign=True)))
+            lines.append(("Gewinn heute", fmt_money(s["net"], s["cur"], sign=True)))
+        for i, (a, b) in enumerate(lines):
+            g.addWidget(plain_label(a, "color: #94a3b8; font-size: 15px;"), i, 1)
+            color = "#4ade80" if a.startswith("Gewinn") and s["net"] >= 0 else \
+                "#f87171" if a.startswith("Gewinn") else "white"
+            g.addWidget(plain_label(b, f"font-size: 17px; font-weight: 700; color: {color};"), i, 2)
+        g.setColumnStretch(0, 1)
+        self.lst.insertWidget(0, top)
+
+        # letzte 14 Tage
+        days = self.extra.power_days(self.btn["id"])
+        earn = self.extra.earn_data() or {}
+        edays = earn.get("days") if isinstance(earn.get("days"), list) else []
+        rows = []
+        today = datetime.now().date()
+        week_cost = week_earn = 0.0
+        has_earn = bool(edays)
+        for back in range(13, -1, -1):
+            d = today - timedelta(days=back)
+            kwh = days.get(d.strftime("%Y-%m-%d"))
+            cost = kwh * s["price"] if kwh is not None else None
+            e = None
+            if has_earn and back < len(edays):
+                e = _num(edays[-1 - back], 0.0)
+            if back < 7:
+                week_cost += cost or 0.0
+                week_earn += e or 0.0
+            rows.append((WEEKDAYS[d.weekday()][:2], cost, e))
+        chart_card = card_frame("ccard")
+        cv = QVBoxLayout(chart_card)
+        cv.setContentsMargins(14, 10, 14, 10)
+        head = "Letzte 14 Tage – Strom" + (" (orange) und Einnahmen (grün)" if has_earn else "kosten")
+        cv.addWidget(plain_label(head, "font-weight: 700;"))
+        chart = DayBars()
+        chart.set_days(rows, s["cur"])
+        cv.addWidget(chart)
+        if has_earn:
+            net = week_earn - week_cost
+            cv.addWidget(plain_label(
+                f"7 Tage: Einnahmen {fmt_money(week_earn, s['cur'])} − Strom {fmt_money(week_cost)} = "
+                f"{fmt_money(net, s['cur'], sign=True)}",
+                f"font-size: 15px; color: {'#4ade80' if net >= 0 else '#f87171'};"))
+        else:
+            cv.addWidget(plain_label("Tipp: Mit einem EarnWatch-Widget siehst du hier auch Einnahmen und Gewinn.",
+                                     "font-size: 13px; color: #94a3b8;"))
+        self.lst.insertWidget(1, chart_card)
+        info = plain_label(
+            f"Steckdose: {POWER_NAMES.get(s['kind'], 'wird erkannt …')} · {QUrl(cfg['url']).host()} · "
+            f"Preis {_de(s['price'], 2)} €/kWh" + ("" if cfg.get("price_set") else " (Standard – im Ziel änderbar)"),
+            "font-size: 13px; color: #94a3b8; padding: 2px 6px;")
+        info.setWordWrap(True)
+        self.lst.insertWidget(2, info)
+
+
+class MiningPage(QWidget):
+    """Alle Miner mit Status und Hashrate; Miner-Container starten und stoppen."""
+    home_requested = pyqtSignal()
+
+    def __init__(self, extra, hub, parent=None):
+        super().__init__(parent)
+        self.extra, self.hub, self.btn = extra, hub, None
+        self.containers = {}
+        v = QVBoxLayout(self)
+        v.setContentsMargins(0, 0, 0, 0)
+        page, h, back, self.title, self.lst = scroll_page("⛏️ Mining")
+        back.clicked.connect(self.home_requested.emit)
+        reload_ = touch_button("↻", 40)
+        reload_.setFixedWidth(52)
+        reload_.clicked.connect(self.refresh)
+        h.addWidget(reload_)
+        v.addWidget(page)
+        extra.changed.connect(lambda kind: kind == "mining" and self.isVisible() and self.show_data())
+
+    def open(self, btn):
+        self.btn = btn
+        self.title.setText(f"⛏️ {btn.get('name') or 'Mining'}")
+        self.show_data()
+        self.refresh()
+
+    def refresh(self):
+        if not self.btn:
+            return
+        self.extra.refresh_mining(self.btn, True, force=True)
+        cfg = parse_mining_target(self.btn.get("target")) or {"docker": []}
+        for target in [""] + cfg["docker"]:
+            self.hub.refresh_docker(target, callback=lambda info, t=target: self._docker(t, info))
+
+    def _docker(self, target, info):
+        conts = []
+        for c in (info or {}).get("containers", []):
+            text = (str(c.get("Names", "")) + " " + str(c.get("Image", ""))).lower()
+            if any(wd in text for wd in MINER_WORDS):
+                conts.append(c)
+        self.containers[target] = conts
+        if self.isVisible():
+            self.show_data()
+
+    def show_data(self):
+        if not self.btn:
+            return
+        clear_list(self.lst)
+        plats, online, total, errors = self.extra.mining_summary(self.btn["id"])
+        pos = 0
+        if not plats:
+            self.lst.insertWidget(pos, plain_label("Wird geladen …", "color: #94a3b8; padding: 10px;"))
+            pos += 1
+        names = {"duco": "Duino-Coin", "dgb": "DigiByte (hmpool)", "unm": "unMineable"}
+        for key in ("duco", "dgb", "unm"):
+            p = plats.get(key)
+            if not p:
+                continue
+            card = card_frame("mcard")
+            cv = QVBoxLayout(card)
+            cv.setContentsMargins(14, 10, 14, 10)
+            cv.setSpacing(4)
+            rigs = sorted(p.get("rigs", []), key=lambda r: (not r.get("online"), r["name"].lower()))
+            on = sum(1 for r in rigs if r.get("online"))
+            hr = sum(r.get("hashrate", 0) for r in rigs if r.get("online"))
+            head = QHBoxLayout()
+            head.addWidget(plain_label(p.get("name") or names[key], "font-size: 18px; font-weight: 700;"), 1)
+            head.addWidget(plain_label(f"{on}/{len(rigs)} online · {fmt_hashrate(hr)}",
+                                       f"font-size: 15px; color: {'#f87171' if on < len(rigs) else '#4ade80'};"))
+            cv.addLayout(head)
+            if p.get("balance") is not None:
+                cv.addWidget(plain_label(f"Guthaben {_de(p['balance'], 4)} {p.get('unit', '')}",
+                                         "font-size: 13px; color: #94a3b8;"))
+            if not p.get("ok"):
+                lbl = plain_label("⚠ " + (p.get("error") or "Abruf fehlgeschlagen") + " – zeige letzte Werte",
+                                  "font-size: 13px; color: #fca5a5;")
+                lbl.setWordWrap(True)
+                cv.addWidget(lbl)
+            for r in rigs[:40]:
+                row = QHBoxLayout()
+                row.addWidget(plain_label("●", f"font-size: 18px; color: {'#22c55e' if r.get('online') else '#ef4444'};"))
+                row.addWidget(plain_label(r["name"], "font-size: 16px;"), 1)
+                if r.get("online"):
+                    extra = f" · {r['threads']} Threads" if r.get("threads", 0) > 1 else ""
+                    row.addWidget(plain_label(fmt_hashrate(r.get("hashrate")) + extra, "font-size: 15px;"))
+                else:
+                    when = f"zuletzt {_fmt_ago(r['last'])}" if r.get("last") else "offline"
+                    row.addWidget(plain_label(when, "font-size: 14px; color: #fca5a5;"))
+                cv.addLayout(row)
+            self.lst.insertWidget(pos, card)
+            pos += 1
+        # Miner-Container (Pi und weitere Docker-Ziele)
+        conts = [(t, c) for t, lst in self.containers.items() for c in lst]
+        if conts:
+            card = card_frame("dcard")
+            cv = QVBoxLayout(card)
+            cv.setContentsMargins(14, 10, 14, 10)
+            cv.addWidget(plain_label("Miner-Container", "font-size: 18px; font-weight: 700;"))
+            for target, c in conts:
+                cv.addWidget(self._cont_row(target, c))
+            self.lst.insertWidget(pos, card)
+        elif self.containers:
+            self.lst.insertWidget(pos, plain_label(
+                "Keine Miner-Container gefunden (auf diesem Pi; weitere mit docker:ssh://… im Ziel).",
+                "font-size: 13px; color: #94a3b8; padding: 4px 8px;"))
+
+    def _cont_row(self, target, c):
+        name = str(c.get("Names", "?"))
+        running = str(c.get("State", "")).lower() == "running"
+        row = QWidget()
+        h = QHBoxLayout(row)
+        h.setContentsMargins(0, 2, 0, 2)
+        h.addWidget(plain_label("●", f"font-size: 18px; color: {'#22c55e' if running else '#ef4444'};"))
+        where = target.replace("ssh://", "") if target else "dieser Pi"
+        col = QVBoxLayout()
+        col.setSpacing(0)
+        col.addWidget(plain_label(name, "font-size: 16px; font-weight: 600;"))
+        col.addWidget(plain_label(f"{c.get('Status', '')} · {where}"[:70], "font-size: 12px; color: #94a3b8;"))
+        h.addLayout(col, 1)
+        b = touch_button("⏹ Stopp" if running else "▶ Start", 44,
+                         "background: #7f1d1d;" if running else "background: #15803d;")
+        b.clicked.connect(lambda _=False: self._toggle(target, name, running))
+        h.addWidget(b)
+        return row
+
+    def _toggle(self, target, name, running):
+        def run():
+            proc = QProcess(self)
+            proc.setProcessEnvironment(self.hub.docker_env(target))
+            proc.setProcessChannelMode(MERGED_CHANNELS)
+
+            def finished(*_a):
+                ok = proc.exitStatus() == NORMAL_EXIT and proc.exitCode() == 0
+                out = bytes(proc.readAll()).decode("utf-8", errors="replace").strip().splitlines()
+                proc.deleteLater()
+                self.window().toast(f"✓ {name} {'gestoppt' if running else 'gestartet'}" if ok else
+                                    f"✗ {name}: {out[-1][:80] if out else 'Fehler'}")
+                QTimer.singleShot(800, self.refresh)
+            proc.finished.connect(finished)
+            if running:
+                self.window().docker_expected[name] = time.time()
+            proc.start("docker", ["stop" if running else "start", name])
+            self.window().toast(f"{name} …")
+        if running:
+            self.window().overlay.ask(f"Miner „{name}“ stoppen?", "Stoppen", run, danger=True)
+        else:
+            run()
+
+
+class FanPage(QWidget):
+    """Lüfter: Temperatur, Betriebsart und Schaltschwellen."""
+    home_requested = pyqtSignal()
+
+    def __init__(self, extra, parent=None):
+        super().__init__(parent)
+        self.extra = extra
+        self.btn = None
+        v = QVBoxLayout(self)
+        v.setContentsMargins(0, 0, 0, 0)
+        v.setSpacing(6)
+        bar, h, back, self.title = page_bar("🌀 Lüfter")
+        back.clicked.connect(self.home_requested.emit)
+        v.addWidget(bar)
+        body = QHBoxLayout()
+        body.setContentsMargins(12, 6, 12, 10)
+        body.setSpacing(14)
+        left = card_frame("fcard")
+        lv = QVBoxLayout(left)
+        lv.setContentsMargins(16, 12, 16, 12)
+        self.temp = plain_label("–", "font-size: 58px; font-weight: 800;")
+        self.state = plain_label("", "font-size: 18px; color: #67e8f9;")
+        self.who = plain_label("", "font-size: 13px; color: #94a3b8;")
+        self.who.setWordWrap(True)
+        lv.addWidget(plain_label("CPU-Temperatur", "color: #94a3b8;"))
+        lv.addWidget(self.temp)
+        lv.addWidget(self.state)
+        lv.addStretch(1)
+        lv.addWidget(self.who)
+        body.addWidget(left, 2)
+        right = card_frame("fcard2")
+        rv = QVBoxLayout(right)
+        rv.setContentsMargins(16, 12, 16, 12)
+        rv.setSpacing(8)
+        modes = QHBoxLayout()
+        self.mode_btns = {}
+        for key, text in (("auto", "Automatik"), ("on", "Immer an"), ("off", "Aus")):
+            b = touch_button(text, 48)
+            b.setCheckable(True)
+            b.clicked.connect(lambda _=False, k=key: self._set("mode", k))
+            self.mode_btns[key] = b
+            modes.addWidget(b)
+        rv.addLayout(modes)
+        self.on_lbl = plain_label("", "font-size: 16px;")
+        self.on_sl = QSlider(HORIZONTAL)
+        self.on_sl.setRange(40, 80)
+        self.off_lbl = plain_label("", "font-size: 16px;")
+        self.off_sl = QSlider(HORIZONTAL)
+        self.off_sl.setRange(30, 78)
+        for sl in (self.on_sl, self.off_sl):
+            sl.setMinimumHeight(40)
+            sl.setStyleSheet("QSlider::groove:horizontal { height: 8px; background: #334155; border-radius: 4px; }"
+                             "QSlider::handle:horizontal { background: #22d3ee; width: 30px; margin: -12px 0;"
+                             " border-radius: 15px; }"
+                             "QSlider::sub-page:horizontal { background: #0891b2; border-radius: 4px; }")
+        self.on_sl.valueChanged.connect(lambda val: self._set("on", float(val)))
+        self.off_sl.valueChanged.connect(lambda val: self._set("off", float(val)))
+        rv.addWidget(self.on_lbl)
+        rv.addWidget(self.on_sl)
+        rv.addWidget(self.off_lbl)
+        rv.addWidget(self.off_sl)
+        self.hint = plain_label("", "font-size: 13px; color: #94a3b8;")
+        self.hint.setWordWrap(True)
+        rv.addStretch(1)
+        rv.addWidget(self.hint)
+        body.addWidget(right, 3)
+        v.addLayout(body, 1)
+        self._loading = False
+        extra.changed.connect(lambda kind: kind == "fan" and self.isVisible() and self.show_data())
+
+    def open(self, btn):
+        self.btn = btn
+        self.title.setText(f"🌀 {btn.get('name') or 'Lüfter'}")
+        self.show_data()
+
+    def _set(self, key, value):
+        if self._loading:
+            return
+        s = fan_settings()
+        s[key] = value
+        if key == "on" and s["off"] > value - 2:
+            s["off"] = value - 2
+        if key == "off" and value > s["on"] - 2:
+            s["off"] = s["on"] - 2
+        save_fan_settings(s)
+        self.extra.fan_tick()
+        self.show_data()
+
+    def show_data(self):
+        s = fan_settings()
+        f = self.extra.fan
+        self._loading = True
+        for key, b in self.mode_btns.items():
+            b.setChecked(key == s["mode"])
+        self.on_sl.setValue(int(s["on"]))
+        self.off_sl.setValue(int(s["off"]))
+        self._loading = False
+        self.on_lbl.setText(f"Einschalten ab {s['on']:.0f} °C")
+        self.off_lbl.setText(f"Ausschalten unter {s['off']:.0f} °C")
+        temp = f.get("temp")
+        self.temp.setText(f"{temp:.1f} °C".replace(".", ",") if temp is not None else "–")
+        if f.get("by") == "kernel":
+            self.state.setText("Lüfter wird vom System geregelt")
+            self.who.setText("In /boot/firmware/config.txt steht eine Lüfter-Zeile (gpio-fan). "
+                             "Dann regelt der Kernel – Einstellungen hier wirken nicht.")
+        else:
+            self.state.setText("Lüfter läuft" if f.get("on") else "Lüfter steht")
+            if f.get("by") == "dienst":
+                self.who.setText(f"Geregelt vom Lüfter-Dienst · GPIO {s['gpio']}")
+            elif f.get("by") == "touchdeck":
+                self.who.setText(f"TouchDeck regelt, solange es läuft · GPIO {s['gpio']}. "
+                                 "Für Dauerbetrieb: bash install.sh --fan")
+            else:
+                self.who.setText("GPIO lässt sich nicht schalten: pinctrl fehlt (Raspberry Pi OS Bookworm "
+                                 "hat es dabei).")
+        self.hint.setText("Automatik: an ab der oberen Schwelle, aus unter der unteren – dazwischen "
+                          "bleibt der Lüfter, wie er ist.")
+
+
+class ProxmoxPage(QWidget):
+    """Proxmox: Knoten, VMs und Container (starten/herunterfahren) und Speicher (auch NAS)."""
+    home_requested = pyqtSignal()
+
+    def __init__(self, extra, parent=None):
+        super().__init__(parent)
+        self.extra, self.btn = extra, None
+        v = QVBoxLayout(self)
+        v.setContentsMargins(0, 0, 0, 0)
+        page, h, back, self.title, self.lst = scroll_page("🖥️ Proxmox")
+        back.clicked.connect(self.home_requested.emit)
+        reload_ = touch_button("↻", 40)
+        reload_.setFixedWidth(52)
+        reload_.clicked.connect(lambda: self.btn and self.extra.refresh_proxmox(self.btn))
+        h.addWidget(reload_)
+        v.addWidget(page)
+        extra.changed.connect(lambda kind: kind == "proxmox" and self.isVisible() and self.show_data())
+
+    def open(self, btn):
+        self.btn = btn
+        self.title.setText(f"🖥️ {btn.get('name') or 'Proxmox'}")
+        self.show_data()
+        self.extra.refresh_proxmox(btn)
+
+    def show_data(self):
+        if not self.btn:
+            return
+        clear_list(self.lst)
+        d = self.extra.proxmox.get(self.btn["id"]) or {}
+        pos = 0
+        if not d.get("nodes"):
+            msg = d.get("error") or "Wird geladen …"
+            if "Token" in msg:
+                msg += " – Rechte: PVEAuditor (lesen) und PVEVMUser (starten/stoppen), siehe README"
+            lbl = plain_label(msg, "color: #fca5a5; padding: 10px; font-size: 15px;")
+            lbl.setWordWrap(True)
+            self.lst.insertWidget(0, lbl)
+            return
+        if not d.get("ok"):
+            self.lst.insertWidget(pos, plain_label("⚠ " + d.get("error", "") + " – zeige letzte Werte",
+                                                   "color: #fca5a5; font-size: 13px;"))
+            pos += 1
+        for n in d["nodes"]:
+            card = card_frame("ncard")
+            cv = QVBoxLayout(card)
+            cv.setContentsMargins(14, 10, 14, 10)
+            head = QHBoxLayout()
+            head.addWidget(plain_label(f"Knoten {n['node']}", "font-size: 18px; font-weight: 700;"), 1)
+            head.addWidget(plain_label("online · seit " + _fmt_duration(n["uptime"]) if n["online"] else "offline",
+                                       f"color: {'#4ade80' if n['online'] else '#f87171'};"))
+            cv.addLayout(head)
+            cv.addWidget(BarRowMeter(f"CPU ({n['maxcpu']} Kerne)", n["cpu"], f"{n['cpu'] * 100:.0f} %", "#fb923c"))
+            mfrac = n["mem"] / n["maxmem"] if n["maxmem"] else 0
+            cv.addWidget(BarRowMeter("RAM", mfrac, f"{fmt_bytes(n['mem'])} / {fmt_bytes(n['maxmem'])}", "#38bdf8"))
+            self.lst.insertWidget(pos, card)
+            pos += 1
+        if d["guests"]:
+            card = card_frame("gcard")
+            cv = QVBoxLayout(card)
+            cv.setContentsMargins(14, 10, 14, 10)
+            running = sum(1 for g in d["guests"] if g["running"])
+            cv.addWidget(plain_label(f"VMs und Container · {running} von {len(d['guests'])} laufen",
+                                     "font-size: 18px; font-weight: 700;"))
+            for g in d["guests"]:
+                cv.addWidget(self._guest_row(g))
+            self.lst.insertWidget(pos, card)
+            pos += 1
+        stor = [s for s in d["storage"] if s["total"] > 0]
+        if stor:
+            card = card_frame("scard")
+            cv = QVBoxLayout(card)
+            cv.setContentsMargins(14, 10, 14, 10)
+            cv.addWidget(plain_label("Speicher", "font-size: 18px; font-weight: 700;"))
+            seen = set()
+            for s in sorted(stor, key=lambda s: s["name"]):
+                if (s["name"], s["used"], s["total"]) in seen:
+                    continue                    # geteilter Speicher (z. B. NAS) nur einmal zeigen
+                seen.add((s["name"], s["used"], s["total"]))
+                frac = s["used"] / s["total"]
+                kind = {"nfs": "NFS", "cifs": "SMB (NAS)", "dir": "Ordner", "lvmthin": "LVM-Thin",
+                        "zfspool": "ZFS", "lvm": "LVM", "pbs": "Backup-Server"}.get(s["kind"], s["kind"])
+                cv.addWidget(BarRowMeter(f"{s['name']} · {kind}" + ("" if s["active"] else " (nicht erreichbar)"),
+                                         frac, f"{fmt_bytes(s['used'])} / {fmt_bytes(s['total'])}",
+                                         "#f87171" if frac >= 0.9 else "#2dd4bf"))
+            self.lst.insertWidget(pos, card)
+
+    def _guest_row(self, g):
+        row = QWidget()
+        h = QHBoxLayout(row)
+        h.setContentsMargins(0, 3, 0, 3)
+        h.addWidget(plain_label("●", f"font-size: 18px; color: {'#22c55e' if g['running'] else '#64748b'};"))
+        col = QVBoxLayout()
+        col.setSpacing(0)
+        kind = "VM" if g["type"] == "qemu" else "Container"
+        col.addWidget(plain_label(f"{g['name'] or kind} ({g['vmid']})", "font-size: 16px; font-weight: 600;"))
+        if g["running"]:
+            info = f"{kind} · CPU {g['cpu'] * 100:.0f} % · RAM {fmt_bytes(g['mem'])}"
+        else:
+            info = f"{kind} · aus"
+        col.addWidget(plain_label(info, "font-size: 12px; color: #94a3b8;"))
+        h.addLayout(col, 1)
+        actions = [("↻", "reboot", "#334155"), ("⏻ Aus", "shutdown", "#7f1d1d")] if g["running"] \
+            else [("▶ Start", "start", "#15803d")]
+        for text, action, color in actions:
+            b = touch_button(text, 44, f"background: {color};")
+            b.clicked.connect(lambda _=False, a=action: self._action(g, a))
+            h.addWidget(b)
+        return row
+
+    def _action(self, g, action):
+        name = g["name"] or str(g["vmid"])
+
+        def run():
+            self.extra.proxmox_action(self.btn, g, action)
+            self.window().toast(f"{name} …")
+        if action == "start":
+            run()
+        else:
+            text = {"shutdown": f"„{name}“ herunterfahren?", "reboot": f"„{name}“ neu starten?"}[action]
+            self.window().overlay.ask(text, "Ja", run, danger=True)
+
+
+# -- Wake-on-LAN --------------------------------------------------------------------
+
+_MAC_RE = re.compile(r"^([0-9A-Fa-f]{2})([:\-]?)([0-9A-Fa-f]{2})(\2[0-9A-Fa-f]{2}){4}$")
+
+
+def parse_wol_target(target):
+    parts = (target or "").split()
+    if not parts or not _MAC_RE.match(parts[0]):
+        return None
+    mac = re.sub(r"[^0-9A-Fa-f]", "", parts[0]).lower()
+    bcast = "255.255.255.255"
+    if len(parts) > 1:
+        try:
+            ip = ipaddress.ip_address(parts[1])
+            if ip.version == 4 and (ip.is_private or str(ip) == "255.255.255.255"):
+                bcast = str(ip)
+        except ValueError:
+            return None
+    return mac, bcast
+
+
+def send_wol(mac_hex, bcast="255.255.255.255"):
+    packet = b"\xff" * 6 + bytes.fromhex(mac_hex) * 16
+    sent = False
+    for port in (9, 7):
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+                s.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+                s.sendto(packet, (bcast, port))
+                sent = True
+        except OSError:
+            continue
+    return sent
+
+
+# -- Mac-Kurzbefehle (per SSH, auf dem Mac nur Kurzbefehle erlaubt) -----------------------
+
+MAC_FILE = os.path.join(CONFIG_DIR, "mac.json")
+MAC_KEY = os.path.join(os.path.expanduser("~"), ".ssh", "touchdeck_mac")
+
+
+def mac_settings():
+    d = _read_json(MAC_FILE, {})
+    user, host = str(d.get("user") or ""), str(d.get("host") or "")
+    if not re.fullmatch(r"[A-Za-z0-9._\-]{1,64}", user) or not re.fullmatch(r"[A-Za-z0-9.\-:]{1,255}", host):
+        return None
+    alt = str(d.get("alt") or "")
+    return {"user": user, "host": host,
+            "alt": alt if re.fullmatch(r"[A-Za-z0-9.\-:]{1,255}", alt) else ""}
+
+
+def mac_call(parent, command, callback, host=None):
+    """Befehl an den Mac schicken (nur „list“ oder „run NAME“) – callback(ok, Ausgabe)."""
+    s = mac_settings()
+    if not s or not os.path.isfile(MAC_KEY):
+        callback(False, "Mac noch nicht verbunden – auf dem Mac mac/install-shortcuts.sh ausführen (README)")
+        return
+    proc = QProcess(parent)
+    proc.setProcessChannelMode(MERGED_CHANNELS)
+    target = f"{s['user']}@{host or s['host']}"
+    args = ["-i", MAC_KEY, "-o", "BatchMode=yes", "-o", "ConnectTimeout=6", "-o", "IdentitiesOnly=yes",
+            "-o", "StrictHostKeyChecking=accept-new", target, command]
+
+    def finished(*_a):
+        out = bytes(proc.readAll()).decode("utf-8", errors="replace").strip()
+        ok = proc.exitStatus() == NORMAL_EXIT and proc.exitCode() == 0
+        code = proc.exitCode()
+        proc.deleteLater()
+        if not ok and code == 255 and not host and s["alt"]:
+            mac_call(parent, command, callback, host=s["alt"])    # zweiter Weg (z. B. Tailscale)
+            return
+        callback(ok, out)
+    proc.finished.connect(finished)
+    proc.errorOccurred.connect(lambda e: e == FAILED_TO_START and (callback(False, "ssh fehlt"),
+                                                                     proc.deleteLater()))
+    proc.start("ssh", args)
+    QTimer.singleShot(30000, lambda: alive(proc) and proc.state() != NOT_RUNNING and proc.kill())
+
+# -- Fernbedienung: Samsung-TV (WebSocket) und Apple TV (pyatv) ---------------------------
+
+TV_TOKENS = os.path.join(CONFIG_DIR, "tv-tokens.json")
+_WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+
+
+def parse_tv_target(target):
+    """„samsung 192.168.2.50 [MAC]“ oder „appletv 192.168.2.51“."""
+    parts = (target or "").split()
+    if len(parts) < 2 or parts[0].lower() not in ("samsung", "appletv", "apple-tv"):
+        return None
+    kind = "samsung" if parts[0].lower() == "samsung" else "appletv"
+    host = parts[1]
+    if not is_local_host(host):
+        return None
+    mac = ""
+    if len(parts) > 2 and _MAC_RE.match(parts[2]):
+        mac = re.sub(r"[^0-9A-Fa-f]", "", parts[2]).lower()
+    return {"kind": kind, "host": host, "mac": mac}
+
+
+class WsClient:
+    """Sehr kleiner WebSocket-Client (nur Text-Nachrichten) für die Samsung-Fernbedienung."""
+
+    def __init__(self, host, port, path, secure, timeout=6.0):
+        raw = socket.create_connection((host, port), timeout=timeout)
+        if secure:
+            ctx = ssl.create_default_context()
+            ctx.check_hostname = False
+            ctx.verify_mode = ssl.CERT_NONE          # Fernseher haben ein selbstsigniertes Zertifikat (nur Heimnetz)
+            raw = ctx.wrap_socket(raw, server_hostname=host)
+        self.sock = raw
+        key = base64.b64encode(os.urandom(16)).decode()
+        req = (f"GET {path} HTTP/1.1\r\nHost: {host}:{port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+               f"Sec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n")
+        self.sock.sendall(req.encode())
+        buf = b""
+        while b"\r\n\r\n" not in buf:
+            chunk = self.sock.recv(4096)
+            if not chunk:
+                raise ConnectionError("Verbindung geschlossen")
+            buf += chunk
+            if len(buf) > 32768:
+                raise ConnectionError("Antwort zu lang")
+        head, self.buf = buf.split(b"\r\n\r\n", 1)
+        lines = head.decode("latin-1").split("\r\n")
+        if " 101 " not in lines[0] + " ":
+            raise ConnectionError(lines[0][:60])
+        accept = base64.b64encode(hashlib.sha1((key + _WS_GUID).encode()).digest()).decode()
+        hdrs = {ln.split(":", 1)[0].strip().lower(): ln.split(":", 1)[1].strip() for ln in lines[1:] if ":" in ln}
+        if hdrs.get("sec-websocket-accept") != accept:
+            raise ConnectionError("WebSocket-Handshake ungültig")
+
+    def send_text(self, text):
+        data = text.encode()
+        head = bytearray([0x81])
+        n = len(data)
+        if n < 126:
+            head.append(0x80 | n)
+        elif n < 65536:
+            head += bytes([0x80 | 126]) + struct.pack(">H", n)
+        else:
+            head += bytes([0x80 | 127]) + struct.pack(">Q", n)
+        mask = os.urandom(4)
+        head += mask
+        self.sock.sendall(bytes(head) + bytes(b ^ mask[i % 4] for i, b in enumerate(data)))
+
+    def _read(self, n):
+        while len(self.buf) < n:
+            chunk = self.sock.recv(65536)
+            if not chunk:
+                raise ConnectionError("Verbindung geschlossen")
+            self.buf += chunk
+        out, self.buf = self.buf[:n], self.buf[n:]
+        return out
+
+    def recv_text(self, timeout):
+        """Nächste Text-Nachricht (oder None bei Zeitablauf). Ping wird beantwortet."""
+        self.sock.settimeout(timeout)
+        try:
+            while True:
+                b1, b2 = self._read(2)
+                op, n = b1 & 0x0F, b2 & 0x7F
+                if n == 126:
+                    n = struct.unpack(">H", self._read(2))[0]
+                elif n == 127:
+                    n = struct.unpack(">Q", self._read(8))[0]
+                if n > 1 << 20:
+                    raise ConnectionError("Nachricht zu groß")
+                mask = self._read(4) if b2 & 0x80 else None
+                data = self._read(n)
+                if mask:
+                    data = bytes(b ^ mask[i % 4] for i, b in enumerate(data))
+                if op == 0x8:
+                    raise ConnectionError("vom Fernseher geschlossen")
+                if op == 0x9:
+                    self.sock.sendall(bytes([0x8A, 0x80 | len(data[:125])]) + b"\0\0\0\0" + data[:125])
+                    continue
+                if op in (0x1, 0x0):
+                    return data.decode("utf-8", errors="replace")
+        except socket.timeout:
+            return None
+
+    def close(self):
+        try:
+            self.sock.close()
+        except OSError:
+            pass
+
+
+class SamsungRemote(QObject):
+    """Tasten an einen Samsung-Fernseher (Tizen, ab 2016) schicken. Beim ersten Mal fragt der
+    Fernseher, ob TouchDeck darf – danach merkt sich TouchDeck den Schlüssel."""
+    status = pyqtSignal(str)
+    KEYS = {"up": "KEY_UP", "down": "KEY_DOWN", "left": "KEY_LEFT", "right": "KEY_RIGHT", "ok": "KEY_ENTER",
+            "back": "KEY_RETURN", "home": "KEY_HOME", "vol_up": "KEY_VOLUP", "vol_down": "KEY_VOLDOWN",
+            "mute": "KEY_MUTE", "power": "KEY_POWER", "play": "KEY_PLAY", "pause": "KEY_PAUSE",
+            "source": "KEY_SOURCE", "ch_up": "KEY_CHUP", "ch_down": "KEY_CHDOWN", "menu": "KEY_MENU"}
+
+    def __init__(self, host, mac="", parent=None):
+        super().__init__(parent)
+        self.host, self.mac = host, mac
+        self.q = queue.Queue()
+        self.thread = None
+        self.stop_flag = False
+
+    def send(self, action):
+        key = self.KEYS.get(action)
+        if not key:
+            return
+        self.q.put(key)
+        if self.thread is None or not self.thread.is_alive():
+            self.thread = threading.Thread(target=self._run, name="td-samsung", daemon=True)
+            self.thread.start()
+
+    def close(self):
+        self.stop_flag = True
+        self.q.put(None)
+
+    def _emit(self, text):
+        try:
+            self.status.emit(text)
+        except RuntimeError:
+            pass
+
+    def _connect(self):
+        tokens = _read_json(TV_TOKENS, {})
+        name = base64.b64encode(b"TouchDeck").decode()
+        tok = tokens.get(self.host, "")
+        last = None
+        for port, secure in ((8002, True), (8001, False)):
+            path = f"/api/v2/channels/samsung.remote.control?name={name}" + (f"&token={tok}" if tok and secure else "")
+            try:
+                ws = WsClient(self.host, port, path, secure)
+            except (OSError, ConnectionError, ssl.SSLError) as exc:
+                last = exc
+                continue
+            self._emit("Verbunden – am Fernseher ggf. „Zulassen“ wählen" if not tok else "Verbunden")
+            msg = ws.recv_text(timeout=35 if not tok else 8)
+            try:
+                js = json.loads(msg) if msg else {}
+            except ValueError:
+                js = {}
+            event = js.get("event", "") if isinstance(js, dict) else ""
+            if event == "ms.channel.unauthorized":
+                ws.close()
+                self._emit("Der Fernseher hat TouchDeck abgelehnt – am TV unter Einstellungen → "
+                           "Verbindung → Geräteverbindungs-Manager erlauben")
+                return None
+            if event == "ms.channel.connect":
+                new = ((js.get("data") or {}).get("token")) if isinstance(js.get("data"), dict) else None
+                if new and new != tok:
+                    tokens[self.host] = str(new)[:64]
+                    _write_json(TV_TOKENS, tokens)
+                self._emit("Verbunden")
+                return ws
+            if msg is None and not tok and secure:
+                ws.close()
+                self._emit("Keine Antwort – am Fernseher „Zulassen“ wählen und nochmal tippen")
+                return None
+            return ws
+        if self.mac:
+            send_wol(self.mac)
+            self._emit("Fernseher ist aus – Einschalt-Signal gesendet (WoL)")
+        else:
+            self._emit(f"Fernseher nicht erreichbar ({type(last).__name__ if last else 'aus?'})")
+        return None
+
+    def _run(self):
+        ws = None
+        while not self.stop_flag:
+            try:
+                key = self.q.get(timeout=60)
+            except queue.Empty:
+                break                                  # 1 Minute nichts gedrückt: Verbindung schließen
+            if key is None:
+                break
+            for attempt in (1, 2):
+                if ws is None:
+                    ws = self._connect()
+                    if ws is None:
+                        break
+                try:
+                    ws.send_text(json.dumps({"method": "ms.remote.control", "params": {
+                        "Cmd": "Click", "DataOfCmd": key, "Option": "false", "TypeOfRemote": "SendRemoteKey"}}))
+                    break
+                except (OSError, ConnectionError):
+                    ws.close()
+                    ws = None                          # neu verbinden und einmal wiederholen
+            if ws is None:
+                while not self.q.empty():
+                    try:
+                        self.q.get_nowait()            # verworfene Tasten nicht später nachschicken
+                    except queue.Empty:
+                        break
+        if ws is not None:
+            ws.close()
+
+
+def atvremote_path():
+    path = shutil.which("atvremote")
+    if path:
+        return path
+    local = os.path.join(os.path.expanduser("~"), ".local", "bin", "atvremote")
+    return local if os.access(local, os.X_OK) else ""
+
+
+class AppleTvRemote(QObject):
+    """Apple TV über pyatv (atvremote). Eine offene „cli“-Sitzung hält die Verbindung,
+    damit Tasten ohne Wartezeit ankommen. Koppeln einmalig mit der PIN vom Fernseher."""
+    status = pyqtSignal(str)
+    pin_needed = pyqtSignal(str)
+    KEYS = {"up": "up", "down": "down", "left": "left", "right": "right", "ok": "select", "back": "menu",
+            "home": "home", "vol_up": "volume_up", "vol_down": "volume_down", "play": "play_pause",
+            "pause": "play_pause", "power": "_power", "menu": "top_menu", "ch_up": "channel_up",
+            "ch_down": "channel_down"}
+
+    def __init__(self, host, parent=None):
+        super().__init__(parent)
+        self.host = host
+        self.proc = None
+        self.ready = False
+        self.pending = []
+        self.out = ""
+        self.pair_proc = None
+        self.pair_steps = []
+        self.power_on = None
+
+    def _base(self):
+        return ["-s", self.host]
+
+    def send(self, action):
+        cmd = self.KEYS.get(action)
+        if not cmd:
+            return
+        if cmd == "_power":
+            cmd = "turn_off" if self.power_on is not False else "turn_on"
+            self.power_on = not (self.power_on is not False)
+        if not atvremote_path():
+            self.status.emit("pyatv fehlt – auf dem Pi: bash install.sh --appletv")
+            return
+        if self.proc is None or self.proc.state() == NOT_RUNNING:
+            self._start()
+        if self.ready:
+            self.proc.write((cmd + "\n").encode())
+        else:
+            self.pending = (self.pending + [cmd])[-5:]
+
+    def _start(self):
+        self.ready = False
+        self.out = ""
+        self.proc = QProcess(self)
+        self.proc.setProcessChannelMode(MERGED_CHANNELS)
+        self.proc.readyRead.connect(self._read)
+        self.proc.finished.connect(self._ended)
+        self.proc.start(atvremote_path(), self._base() + ["cli"])
+        self.status.emit("Verbinde mit Apple TV …")
+        QTimer.singleShot(60000 * 3, self.close)        # nach 3 Minuten Verbindung wieder freigeben
+
+    def _read(self):
+        if self.proc is None:
+            return
+        text = bytes(self.proc.readAll()).decode("utf-8", errors="replace")
+        self.out = (self.out + text)[-4000:]
+        low = text.lower()
+        if "pyatv>" in text and not self.ready:
+            self.ready = True
+            self.status.emit("Verbunden")
+            for cmd in self.pending:
+                self.proc.write((cmd + "\n").encode())
+            self.pending = []
+        if "not paired" in low or "credentials" in low or "authentication" in low or "pairing" in low:
+            self.status.emit("Bitte erst koppeln (Knopf „Koppeln“)")
+        elif "no device found" in low or "could not find" in low:
+            self.status.emit("Apple TV nicht gefunden – IP prüfen, Apple TV an?")
+        elif "error" in low and "pyatv>" not in low:
+            self.status.emit("Fehler: " + text.strip().splitlines()[-1][:80])
+
+    def _ended(self, *_a):
+        self.ready = False
+
+    def close(self):
+        if self.proc is not None and self.proc.state() != NOT_RUNNING:
+            self.proc.write(b"exit\n")
+            QTimer.singleShot(1500, lambda p=self.proc: alive(p) and p.state() != NOT_RUNNING and p.kill())
+
+    # Koppeln: erst AirPlay (Fernbedienung), dann Companion (Ein/Aus, Lautstärke, Apps)
+    def pair(self):
+        if not atvremote_path():
+            self.status.emit("pyatv fehlt – auf dem Pi: bash install.sh --appletv")
+            return
+        self.close()
+        self.pair_steps = ["airplay", "companion"]
+        self._pair_next()
+
+    def _pair_next(self):
+        if not self.pair_steps:
+            self.status.emit("✓ Gekoppelt – die Fernbedienung ist bereit")
+            return
+        proto = self.pair_steps.pop(0)
+        p = QProcess(self)
+        p.setProcessChannelMode(MERGED_CHANNELS)
+        self.pair_proc = p
+        buf = {"text": ""}
+
+        def read():
+            buf["text"] += bytes(p.readAll()).decode("utf-8", errors="replace")
+            if "Enter PIN" in buf["text"] and "asked" not in buf:
+                buf["asked"] = True
+                self.pin_needed.emit("PIN vom Fernseher (" + ("Fernbedienung" if proto == "airplay"
+                                                              else "Ein/Aus und Lautstärke") + ")")
+
+        def finished(*_a):
+            text = buf["text"]
+            p.deleteLater()
+            if "succeeded" in text:
+                self._pair_next()
+            elif "already" in text.lower():
+                self._pair_next()
+            else:
+                last = text.strip().splitlines()[-1][:80] if text.strip() else "abgebrochen"
+                self.status.emit(f"Koppeln hat nicht geklappt ({proto}): {last}")
+        p.readyRead.connect(read)
+        p.finished.connect(finished)
+        p.start(atvremote_path(), self._base() + ["--protocol", proto, "pair"])
+        self.status.emit("Koppeln … am Fernseher erscheint gleich eine PIN")
+
+    def give_pin(self, pin):
+        if self.pair_proc is not None and alive(self.pair_proc) and self.pair_proc.state() != NOT_RUNNING:
+            self.pair_proc.write((re.sub(r"\D", "", pin)[:8] + "\n").encode())
+
+
+class RemotePage(QWidget):
+    """Fernbedienung für Samsung-TV und Apple TV."""
+    home_requested = pyqtSignal()
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.remote = None
+        self.cfg = None
+        self.btn = None
+        v = QVBoxLayout(self)
+        v.setContentsMargins(0, 0, 0, 0)
+        v.setSpacing(4)
+        bar, h, back, self.title = page_bar("📺 Fernbedienung")
+        back.clicked.connect(self.home_requested.emit)
+        self.pair_btn = touch_button("🔗 Koppeln", 40)
+        self.pair_btn.clicked.connect(self._pair)
+        h.addWidget(self.pair_btn)
+        fixed = _enum(QSizePolicy, "Policy", "Fixed")
+        preferred = _enum(QSizePolicy, "Policy", "Preferred")
+        bar.setSizePolicy(preferred, fixed)
+        v.addWidget(bar)
+        self.state = plain_label("", "font-size: 14px; color: #94a3b8; padding: 2px 12px;")
+        self.state.setWordWrap(True)
+        self.state.setSizePolicy(preferred, fixed)
+        v.addWidget(self.state)
+        body = QHBoxLayout()
+        body.setContentsMargins(12, 4, 12, 12)
+        body.setSpacing(18)
+
+        def key(text, action, size=64, style="", repeat=False):
+            b = touch_button(text, size, "font-size: 24px; font-weight: 700; border-radius: 16px;"
+                                         " background: #1e293b;" + style)
+            b.setMinimumWidth(size)
+            if repeat:
+                b.setAutoRepeat(True)
+                b.setAutoRepeatDelay(450)
+                b.setAutoRepeatInterval(160)
+            b.clicked.connect(lambda _=False, a=action: self.press(a))
+            return b
+
+        left = QVBoxLayout()
+        left.setSpacing(10)
+        left.addStretch(1)
+        self.power_btn = key("⏻", "power", style="background: #7f1d1d;")
+        left.addWidget(self.power_btn)
+        left.addWidget(key("⌂", "home"))
+        left.addWidget(key("↩", "back"))
+        self.source_btn = key("⇄", "source")
+        left.addWidget(self.source_btn)
+        left.addStretch(1)
+        body.addLayout(left)
+
+        pad = QGridLayout()
+        pad.setSpacing(8)
+        pad.addWidget(key("▲", "up", 78, repeat=True), 0, 1)
+        pad.addWidget(key("◀", "left", 78, repeat=True), 1, 0)
+        pad.addWidget(key("OK", "ok", 78, "background: #2563eb;"), 1, 1)
+        pad.addWidget(key("▶", "right", 78, repeat=True), 1, 2)
+        pad.addWidget(key("▼", "down", 78, repeat=True), 2, 1)
+        mid = QVBoxLayout()
+        mid.addStretch(1)
+        mid.addLayout(pad)
+        mid.addStretch(1)
+        body.addStretch(1)
+        body.addLayout(mid)
+        body.addStretch(1)
+
+        right = QVBoxLayout()
+        right.setSpacing(10)
+        right.addStretch(1)
+        right.addWidget(key("🔊 +", "vol_up", repeat=True))
+        right.addWidget(key("🔉 −", "vol_down", repeat=True))
+        right.addWidget(key("🔇", "mute"))
+        right.addWidget(key("⏯", "play"))
+        right.addStretch(1)
+        body.addLayout(right)
+        v.addLayout(body, 1)
+
+    def open(self, btn):
+        cfg = parse_tv_target(btn.get("target"))
+        self.btn = btn
+        self.title.setText(f"📺 {btn.get('name') or 'Fernbedienung'}")
+        if cfg != self.cfg:
+            if self.remote is not None:
+                self.remote.close()
+                self.remote.deleteLater()
+            self.remote = None
+            self.cfg = cfg
+            if cfg and cfg["kind"] == "samsung":
+                self.remote = SamsungRemote(cfg["host"], cfg["mac"], self)
+            elif cfg:
+                self.remote = AppleTvRemote(cfg["host"], self)
+                self.remote.pin_needed.connect(self._ask_pin)
+            if self.remote is not None:
+                self.remote.status.connect(self.state.setText)
+        apple = bool(cfg and cfg["kind"] == "appletv")
+        self.pair_btn.setVisible(apple)
+        self.source_btn.setVisible(not apple)
+        if not cfg:
+            self.state.setText("Ziel: „samsung IP [MAC]“ oder „appletv IP“ (Heimnetz)")
+        elif apple:
+            self.state.setText("Apple TV · " + cfg["host"] + ("" if atvremote_path() else
+                                                               " · pyatv fehlt: bash install.sh --appletv"))
+        else:
+            self.state.setText("Samsung-TV · " + cfg["host"] + " · beim ersten Tastendruck am Fernseher "
+                               "„Zulassen“ wählen")
+
+    def press(self, action):
+        if self.remote is None:
+            self.window().toast("Ziel fehlt: „samsung IP“ oder „appletv IP“")
+            return
+        if action == "mute" and isinstance(self.remote, AppleTvRemote):
+            self.window().toast("Stummschalten kann das Apple TV nicht – das macht der Fernseher")
+            return
+        self.remote.send(action)
+
+    def _pair(self):
+        if isinstance(self.remote, AppleTvRemote):
+            self.remote.pair()
+
+    def _ask_pin(self, title):
+        self.window().pinpad.ask(title, lambda pin: self.remote and self.remote.give_pin(pin))
+
+    def hideEvent(self, e):
+        super().hideEvent(e)
+        if self.remote is not None:
+            QTimer.singleShot(60000, lambda: (not self.isVisible()) and self.remote is not None
+                              and self.remote.close())
+
+# -- Helligkeit und Nachtmodus -------------------------------------------------------
+
+def backlight_device():
+    for d in sorted(glob.glob("/sys/class/backlight/*")):
+        br, mx = os.path.join(d, "brightness"), os.path.join(d, "max_brightness")
+        if os.path.exists(br) and os.path.exists(mx) and os.access(br, os.W_OK):
+            return d
+    return None
+
+
+def get_brightness():
+    d = backlight_device()
+    if not d:
+        return None
+    try:
+        with open(os.path.join(d, "brightness")) as f:
+            cur = int(f.read().strip())
+        with open(os.path.join(d, "max_brightness")) as f:
+            mx = int(f.read().strip())
+        return int(round(100 * cur / mx)) if mx > 0 else None
+    except (OSError, ValueError):
+        return None
+
+
+def set_brightness(pct):
+    d = backlight_device()
+    if not d:
+        return False
+    try:
+        with open(os.path.join(d, "max_brightness")) as f:
+            mx = int(f.read().strip())
+        with open(os.path.join(d, "brightness"), "w") as f:
+            f.write(str(max(1, int(round(mx * max(3, min(100, pct)) / 100)))))
+        return True
+    except (OSError, ValueError):
+        return False
+
+
+def night_settings(cfg):
+    n = cfg.get("night") if isinstance(cfg.get("night"), dict) else {}
+    out = {"enabled": bool(n.get("enabled")), "start": "23:00", "end": "07:00",
+           "mode": n.get("mode") if n.get("mode") in ("off", "dim") else "off",
+           "dim": max(3, min(80, safe_int(n.get("dim"), 15)))}
+    for key in ("start", "end"):
+        if re.fullmatch(r"([01]\d|2[0-3]):[0-5]\d", str(n.get(key) or "")):
+            out[key] = n[key]
+    return out
+
+
+def in_night(n, now=None):
+    if not n["enabled"]:
+        return False
+    now = now or datetime.now()
+    cur = now.hour * 60 + now.minute
+    sh, sm = (int(x) for x in n["start"].split(":"))
+    eh, em = (int(x) for x in n["end"].split(":"))
+    start, end = sh * 60 + sm, eh * 60 + em
+    if start == end:
+        return False
+    return start <= cur < end if start < end else (cur >= start or cur < end)
+
+
+def toggle_button(text_on="An", text_off="Aus"):
+    b = touch_button(text_off, 44)
+    b.setCheckable(True)
+    b.setMinimumWidth(96)
+    b.setStyleSheet("QPushButton { background: #334155; font-weight: 700; }"
+                    "QPushButton:checked { background: #16a34a; }")
+    b.toggled.connect(lambda on: b.setText(text_on if on else text_off))
+    return b
+
+
+class SettingsPage(QWidget):
+    """⚙ Einstellungen: Helligkeit, Nachtmodus, Meldungen und Einrichten vom Handy."""
+    home_requested = pyqtSignal()
+
+    def __init__(self, win, parent=None):
+        super().__init__(parent)
+        self.win = win
+        self._loading = False
+        v = QVBoxLayout(self)
+        v.setContentsMargins(0, 0, 0, 0)
+        page, h, back, self.title, self.lst = scroll_page("⚙ Einstellungen")
+        back.clicked.connect(self.home_requested.emit)
+        v.addWidget(page)
+        pos = 0
+
+        def section(title):
+            nonlocal pos
+            card = card_frame("setcard")
+            cv = QVBoxLayout(card)
+            cv.setContentsMargins(16, 12, 16, 12)
+            cv.setSpacing(8)
+            cv.addWidget(plain_label(title, "font-size: 19px; font-weight: 700;"))
+            self.lst.insertWidget(pos, card)
+            pos += 1
+            return cv
+
+        def row(cv, label, widget, hint=""):
+            r = QHBoxLayout()
+            col = QVBoxLayout()
+            col.setSpacing(0)
+            col.addWidget(plain_label(label, "font-size: 16px;"))
+            if hint:
+                hl = plain_label(hint, "font-size: 12px; color: #94a3b8;")
+                hl.setWordWrap(True)
+                col.addWidget(hl)
+            r.addLayout(col, 1)
+            r.addWidget(widget)
+            cv.addLayout(r)
+
+        def slider(lo, hi):
+            sl = QSlider(HORIZONTAL)
+            sl.setRange(lo, hi)
+            sl.setMinimumHeight(40)
+            sl.setMinimumWidth(260)
+            sl.setStyleSheet("QSlider::groove:horizontal { height: 8px; background: #334155; border-radius: 4px; }"
+                             "QSlider::handle:horizontal { background: #fbbf24; width: 30px; margin: -12px 0;"
+                             " border-radius: 15px; }"
+                             "QSlider::sub-page:horizontal { background: #d97706; border-radius: 4px; }"
+                             "QSlider::handle:horizontal:disabled { background: #475569; }"
+                             "QSlider::sub-page:horizontal:disabled { background: #334155; }")
+            return sl
+
+        # Anzeige
+        cv = section("☀️ Anzeige")
+        self.bright = slider(5, 100)
+        self.bright.valueChanged.connect(self._brightness)
+        self.bright_lbl = plain_label("", "font-size: 15px; min-width: 52px;")
+        box = QWidget()
+        bl = QHBoxLayout(box)
+        bl.setContentsMargins(0, 0, 0, 0)
+        bl.addWidget(self.bright)
+        bl.addWidget(self.bright_lbl)
+        row(cv, "Helligkeit", box)
+        self.bright_hint = plain_label("Bei diesem Display lässt sich die Helligkeit nicht einstellen "
+                                       "(geht beim offiziellen Raspberry-Pi-Display).",
+                                       "font-size: 12px; color: #94a3b8;")
+        self.bright_hint.setWordWrap(True)
+        cv.addWidget(self.bright_hint)
+
+        # Nachtmodus
+        cv = section("🌙 Nachtmodus")
+        self.night_on = toggle_button()
+        self.night_on.toggled.connect(lambda on: self._night("enabled", on))
+        row(cv, "Nachts automatisch", self.night_on,
+            "Tippst du nachts auf den Bildschirm, geht er nach 2 Minuten ohne Berührung wieder aus.")
+        times = QHBoxLayout()
+        self.time_lbls = {}
+        for key, text in (("start", "von"), ("end", "bis")):
+            times.addWidget(plain_label(text, "font-size: 16px; color: #94a3b8;"))
+            minus = touch_button("−", 44, "font-size: 22px; padding: 0 14px;")
+            lbl = plain_label("", "font-size: 22px; font-weight: 700; min-width: 76px;")
+            lbl.setAlignment(ALIGN_CENTER)
+            plus = touch_button("+", 44, "font-size: 22px; padding: 0 14px;")
+            minus.setAutoRepeat(True)
+            plus.setAutoRepeat(True)
+            minus.clicked.connect(lambda _=False, k=key: self._shift(k, -15))
+            plus.clicked.connect(lambda _=False, k=key: self._shift(k, 15))
+            self.time_lbls[key] = lbl
+            times.addWidget(minus)
+            times.addWidget(lbl)
+            times.addWidget(plus)
+            times.addSpacing(14)
+        times.addStretch(1)
+        cv.addLayout(times)
+        modes = QHBoxLayout()
+        self.mode_btns = {}
+        for key, text in (("off", "🌑 Bildschirm aus"), ("dim", "🔅 Nur dunkler")):
+            b = touch_button(text, 44)
+            b.setCheckable(True)
+            b.clicked.connect(lambda _=False, k=key: self._night("mode", k))
+            self.mode_btns[key] = b
+            modes.addWidget(b)
+        cv.addLayout(modes)
+        self.dim = slider(3, 60)
+        self.dim.valueChanged.connect(lambda val: self._night("dim", val))
+        self.dim_box = QWidget()
+        dl = QHBoxLayout(self.dim_box)
+        dl.setContentsMargins(0, 0, 0, 0)
+        dl.addWidget(plain_label("Nachts", "font-size: 15px; color: #94a3b8;"))
+        dl.addWidget(self.dim, 1)
+        self.dim_lbl = plain_label("", "font-size: 15px; min-width: 52px;")
+        dl.addWidget(self.dim_lbl)
+        cv.addWidget(self.dim_box)
+
+        # Meldungen
+        cv = section("🔔 Meldungen")
+        self.n_all = toggle_button()
+        self.n_all.toggled.connect(lambda on: self._notify("enabled", on))
+        row(cv, "Meldungen oben einblenden", self.n_all)
+        grid = QGridLayout()
+        grid.setSpacing(6)
+        self.n_kinds = {}
+        for i, (kind, text) in enumerate(NOTIFY_KINDS):
+            b = touch_button(text, 44, "QPushButton { background: #334155; text-align: left; padding-left: 10px; }"
+                                       "QPushButton:checked { background: #1d4ed8; }")
+            b.setCheckable(True)
+            b.toggled.connect(lambda on, k=kind: self._notify(k, on))
+            self.n_kinds[kind] = b
+            grid.addWidget(b, i // 2, i % 2)
+        cv.addLayout(grid)
+        self.n_sound = toggle_button()
+        self.n_sound.toggled.connect(lambda on: self._notify("sound", on))
+        row(cv, "Ton", self.n_sound)
+        self.n_quiet = toggle_button()
+        self.n_quiet.toggled.connect(lambda on: self._notify("quiet_night", on))
+        row(cv, "Nachts ohne Ton", self.n_quiet, "gilt in der Zeit des Nachtmodus")
+        test = touch_button("Test-Meldung zeigen", 44)
+        test.clicked.connect(lambda: self.win.notifier.notify(
+            "test", "🔔", "So sieht eine Meldung aus", "Antippen schließt sie.", key=f"test{time.time()}"))
+        cv.addWidget(test)
+
+        # Vom Handy einrichten
+        cv = section("📱 Vom Handy oder Mac einrichten")
+        self.web_on = toggle_button()
+        self.web_on.toggled.connect(self._web)
+        row(cv, "Einrichtung im Browser erlauben", self.web_on,
+            "Nur im Heimnetz und über Tailscale, nur mit PIN. Über Tailscale ist die Verbindung verschlüsselt.")
+        self.web_info = plain_label("", "font-size: 15px;")
+        self.web_info.setWordWrap(True)
+        self.web_info.setTextInteractionFlags(_enum(Qt, "TextInteractionFlag", "TextSelectableByMouse"))
+        self.qr = QLabel()
+        self.qr.setAlignment(ALIGN_CENTER)
+        info_row = QHBoxLayout()
+        info_row.addWidget(self.web_info, 1)
+        info_row.addWidget(self.qr)
+        cv.addLayout(info_row)
+        self.web_cmds = toggle_button()
+        self.web_cmds.toggled.connect(lambda on: self._web_opt("commands", on))
+        row(cv, "Befehle und Programme auch im Browser ändern", self.web_cmds,
+            "Aus = sicherer: Befehls-Kacheln lassen sich im Browser nur verschieben, nicht ändern.")
+
+    # -- Laden / Speichern --------------------------------------------------------
+
+    def open(self):
+        self._loading = True
+        cfg = self.win.cfg
+        cur = get_brightness()
+        has_bl = cur is not None
+        self.bright.setEnabled(has_bl)
+        self.bright_hint.setVisible(not has_bl)
+        self.bright.setValue(int(cfg.get("brightness") or cur or 100))
+        self.bright_lbl.setText(f"{self.bright.value()} %")
+        n = night_settings(cfg)
+        self.night_on.setChecked(n["enabled"])
+        self.night_on.setText("An" if n["enabled"] else "Aus")
+        for key, lbl in self.time_lbls.items():
+            lbl.setText(n[key])
+        for key, b in self.mode_btns.items():
+            b.setChecked(key == n["mode"])
+        self.dim.setValue(n["dim"])
+        self.dim_lbl.setText(f"{n['dim']} %")
+        self.dim_box.setVisible(n["mode"] == "dim" and has_bl)
+        self.mode_btns["dim"].setEnabled(has_bl)
+        s = self.win.notifier.settings()
+        for b, val in ((self.n_all, s.get("enabled", True)), (self.n_sound, s.get("sound", True)),
+                       (self.n_quiet, s.get("quiet_night", True))):
+            b.setChecked(val)
+            b.setText("An" if val else "Aus")
+        for kind, b in self.n_kinds.items():
+            b.setChecked(s.get(kind, True))
+        w = cfg.get("web_setup") if isinstance(cfg.get("web_setup"), dict) else {}
+        has_pin = bool(cfg.get("pin"))
+        self.web_on.setEnabled(has_pin)
+        self.web_on.setChecked(bool(w.get("enabled")) and has_pin)
+        self.web_on.setText("An" if self.web_on.isChecked() else "Aus")
+        self.web_cmds.setChecked(bool(w.get("commands")))
+        self.web_cmds.setText("An" if self.web_cmds.isChecked() else "Aus")
+        self._loading = False
+        self._web_info()
+
+    def _persist(self):
+        self.win._persist()
+
+    def _brightness(self, val):
+        self.bright_lbl.setText(f"{val} %")
+        if self._loading:
+            return
+        if set_brightness(val):
+            self.win.cfg["brightness"] = int(val)
+            self.win.night_day_brightness = int(val)
+            self._persist()
+
+    def _night(self, key, value):
+        if self._loading:
+            return
+        n = night_settings(self.win.cfg)
+        n[key] = value
+        self.win.cfg["night"] = n
+        self._persist()
+        if key == "dim":
+            self.dim_lbl.setText(f"{value} %")
+            if self.win.night_active and n["mode"] == "dim":
+                set_brightness(value)
+        if key == "mode":
+            for k, b in self.mode_btns.items():
+                b.setChecked(k == value)
+            self.dim_box.setVisible(value == "dim" and backlight_device() is not None)
+        self.win.night_tick()
+
+    def _shift(self, key, minutes):
+        n = night_settings(self.win.cfg)
+        hh, mm = (int(x) for x in n[key].split(":"))
+        total = (hh * 60 + mm + minutes) % (24 * 60)
+        n[key] = f"{total // 60:02d}:{total % 60:02d}"
+        self.time_lbls[key].setText(n[key])
+        self.win.cfg["night"] = n
+        self._persist()
+        self.win.night_tick()
+
+    def _notify(self, key, on):
+        if self._loading:
+            return
+        s = dict(self.win.notifier.settings())
+        s[key] = bool(on)
+        self.win.cfg["notify"] = s
+        self._persist()
+
+    def _web(self, on):
+        if self._loading:
+            return
+        if on and not self.win.cfg.get("pin"):
+            self.web_on.setChecked(False)
+            self.win.toast("Erst eine PIN festlegen (✎ Bearbeiten → 🔒 PIN)")
+            return
+        self._web_opt("enabled", on)
+        self.win.websetup.apply()
+        self._web_info()
+
+    def _web_opt(self, key, on):
+        if self._loading:
+            return
+        w = dict(self.win.cfg.get("web_setup") or {})
+        w[key] = bool(on)
+        self.win.cfg["web_setup"] = w
+        self._persist()
+
+    def _web_info(self):
+        if not self.win.cfg.get("pin"):
+            self.web_info.setText("Braucht eine PIN: ✎ Bearbeiten → 🔒 PIN")
+            self.qr.clear()
+            return
+        if not self.web_on.isChecked():
+            self.web_info.setText("Aus.")
+            self.qr.clear()
+            return
+        urls = self.win.websetup.urls()
+        if not self.win.websetup.listening():
+            self.web_info.setText(f"Port {WEB_SETUP_PORT} ist belegt – Einrichtung im Browser geht gerade nicht.")
+            self.qr.clear()
+            return
+        self.web_info.setText("Im Browser öffnen:\n" + "\n".join(urls) + "\n\nDann die PIN eingeben.")
+        self.qr.clear()
+        if urls and shutil.which("qrencode"):
+            proc = QProcess(self)
+
+            def done(*_a):
+                pm = QPixmap()
+                if pm.loadFromData(bytes(proc.readAllStandardOutput()), "PNG"):
+                    self.qr.setPixmap(pm.scaled(150, 150, KEEP_ASPECT, FAST))
+                proc.deleteLater()
+            proc.finished.connect(done)
+            proc.start("qrencode", ["-t", "PNG", "-s", "5", "-m", "2", "-o", "-", urls[0]])
+
+
+# -- Einrichten vom Handy: kleine Web-Seite (nur Heimnetz/Tailscale, mit PIN) ---------------
+
+WEB_SETUP_PORT = 8792
+
+
+def lan_address():
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.connect(("192.0.2.1", 9))          # es wird nichts gesendet – nur die Absender-Adresse ermittelt
+            ip = s.getsockname()[0]
+            return ip if not ip.startswith("127.") else ""
+    except OSError:
+        return ""
+
+
+def target_problem(typ, target):
+    """Prüft das Ziel einer Kachel; Fehlertext oder None (für Editor und Web-Einrichtung)."""
+    if IP_PLACEHOLDER in target:
+        return "Bitte die IP-Adresse eintragen"
+    if typ == "timer":
+        m = _num(target, 0) or 0
+        return None if 0 < m <= 1440 else "Timer: Minuten eintragen, z. B. 25"
+    if typ == "docker":
+        return None if not target or target.startswith(("ssh://", "tcp://", "unix://")) else \
+            "Docker-Ziel: leer lassen oder z. B. ssh://pi@192.168.2.147"
+    if typ == "printer" and not parse_printer_target(target):
+        return "Drucker: „IP Seriennummer Zugangscode“ eintragen"
+    if typ == "earnwatch" and not parse_earnwatch_target(target):
+        return "EarnWatch: „Adresse Schlüssel“ eintragen (Schlüssel beginnt mit ew_)"
+    if typ == "power" and not parse_power_target(target):
+        return "Strom: IP-Adresse der Steckdose im Heimnetz, optional Preis, z. B. 192.168.2.70 0,35"
+    if typ == "mining" and not parse_mining_target(target):
+        return "Mining: z. B. duco:NAME dgb:ADRESSE unm:DOGE:ADRESSE"
+    if typ == "proxmox" and not parse_proxmox_target(target):
+        return "Proxmox: „https://IP:8006 BENUTZER@pve!TOKENNAME=GEHEIMNIS“"
+    if typ == "disk" and not (target.startswith("/") or target.lower().startswith("proxmox:")):
+        return "Speicher: Ordner (z. B. /mnt/nas) oder proxmox:NAME"
+    if typ == "tv" and not parse_tv_target(target):
+        return "Fernbedienung: „samsung IP“ oder „appletv IP“ (Heimnetz)"
+    if typ == "wol" and not parse_wol_target(target):
+        return "Aufwecken: MAC-Adresse, z. B. AA:BB:CC:DD:EE:FF"
+    if typ == "mac" and (not target or any(ord(c) < 32 for c in target)):
+        return "Mac: Name des Kurzbefehls eintragen"
+    if typ == "fan" and target and not (target.isdigit() and 2 <= int(target) <= 27):
+        return "Lüfter: GPIO-Nummer (2–27) oder leer für GPIO 14"
+    if typ not in ("docker", "fan") and typ not in NO_TARGET_TYPES and not target:
+        return "Bitte ein Ziel eintragen"
+    return None
+
+
+WEB_SETUP_HTML = r"""<!DOCTYPE html>
+<html lang="de"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>TouchDeck einrichten</title>
+<style nonce="__NONCE__">
+*{box-sizing:border-box}[hidden]{display:none!important}body{margin:0;font:16px/1.4 -apple-system,system-ui,sans-serif;background:#0b1220;color:#e2e8f0}
+header{position:sticky;top:0;z-index:5;display:flex;gap:10px;align-items:center;padding:12px 16px;background:#111827;border-bottom:1px solid #1f2937}
+header h1{font-size:18px;margin:0;flex:1}button{font:inherit;border:0;border-radius:10px;padding:9px 14px;background:#1e293b;color:#e2e8f0;cursor:pointer}
+button.pri{background:#2563eb;color:#fff;font-weight:600}button.del{background:#7f1d1d}button:disabled{opacity:.5}
+main{max-width:860px;margin:0 auto;padding:14px}#status{font-size:14px;color:#94a3b8}
+.tile{display:flex;align-items:center;gap:10px;background:#1e293b;border-radius:14px;padding:10px 12px;margin:8px 0;border-left:8px solid #334155}
+.tile.drag{opacity:.4}.grip{cursor:grab;color:#64748b;font-size:20px;padding:0 4px;user-select:none}
+.info{flex:1;min-width:0}.name{font-weight:700}.sub{font-size:13px;color:#94a3b8;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.newpage{font-size:12px;color:#fbbf24}.form{background:#0f172a;border-radius:12px;padding:12px;margin:-2px 0 10px;display:grid;gap:10px}
+label{display:grid;gap:4px;font-size:14px;color:#94a3b8;min-width:0}input,select{font:inherit;padding:9px 10px;border-radius:9px;border:2px solid #334155;background:#1e293b;color:#e2e8f0;width:100%;min-width:0}
+input[type=checkbox]{width:auto}.hint{font-size:13px;color:#94a3b8}
+.row{display:flex;gap:10px;flex-wrap:wrap;align-items:center}.sw{width:30px;height:30px;border-radius:8px;border:2px solid transparent;padding:0}
+.sw.on{border-color:#fff}.chk{display:flex;gap:8px;align-items:center;color:#e2e8f0}.err{color:#fca5a5;font-size:14px}
+#login{max-width:340px;margin:12vh auto;padding:20px;background:#111827;border-radius:18px;display:grid;grid-template-columns:minmax(0,1fr);gap:12px;text-align:center}
+#login input{font-size:26px;text-align:center;letter-spacing:6px}.lock{font-size:13px;color:#94a3b8}
+.big{font-size:40px}.ttl{font-size:20px;font-weight:700}
+</style></head><body>
+<div id="login"><div class="big">🔒</div><div class="ttl">TouchDeck einrichten</div>
+<input id="pin" type="password" inputmode="numeric" autocomplete="current-password" maxlength="8" placeholder="PIN">
+<button class="pri" id="go">Anmelden</button><div class="err" id="lerr"></div>
+<div class="lock">Gleiche PIN wie am Gerät (✎ Bearbeiten).</div></div>
+<div id="app" hidden><header><h1>TouchDeck</h1><span id="status"></span>
+<button id="add">＋ Neu</button><button class="pri" id="save" disabled>Speichern</button></header>
+<main><div class="hint">Reihenfolge per ▲▼ (oder am Computer ziehen). Nach „Speichern“ ist alles sofort auf dem Gerät.</div>
+<div id="list"></div></main></div>
+<script nonce="__NONCE__">
+"use strict";
+let S=null, items=[], open=-1, dirty=false, dragFrom=-1;
+const $=id=>document.getElementById(id);
+function el(tag,cls,text){const e=document.createElement(tag);if(cls)e.className=cls;if(text!==undefined)e.textContent=text;return e}
+async function api(path,body){const r=await fetch(path,{method:body?"POST":"GET",headers:{"X-TouchDeck":"1","Content-Type":"application/json"},body:body?JSON.stringify(body):undefined,credentials:"same-origin"});
+ let j={};try{j=await r.json()}catch(e){}if(r.status===401&&path!=="/api/login"){showLogin();throw new Error("login")}if(!r.ok)throw new Error(j.error||("Fehler "+r.status));return j}
+function showLogin(){$("app").hidden=true;$("login").hidden=false;$("pin").focus()}
+async function login(){ $("lerr").textContent="";try{await api("/api/login",{pin:$("pin").value});$("pin").value="";await load()}catch(e){$("lerr").textContent=e.message}}
+async function load(){S=await api("/api/state");items=S.buttons;$("login").hidden=true;$("app").hidden=false;dirty=false;render()}
+function setDirty(){dirty=true;$("save").disabled=false;$("status").textContent="nicht gespeichert"}
+function typeName(t){const f=S.types.find(x=>x[0]===t);return f?f[1]:t}
+function render(){const L=$("list");L.textContent="";items.forEach((b,i)=>{
+ const t=el("div","tile");t.style.borderLeftColor=b.color||"#334155";t.draggable=true;
+ t.addEventListener("dragstart",()=>{dragFrom=i;t.classList.add("drag")});t.addEventListener("dragend",()=>t.classList.remove("drag"));
+ t.addEventListener("dragover",e=>e.preventDefault());t.addEventListener("drop",e=>{e.preventDefault();if(dragFrom<0||dragFrom===i)return;const[m]=items.splice(dragFrom,1);items.splice(i,0,m);open=-1;dragFrom=-1;setDirty();render()});
+ t.appendChild(el("span","grip","≡"));const info=el("div","info");info.appendChild(el("div","name",(b.icon?b.icon+" ":"")+(b.name||"(ohne Name)")));
+ const locked=b.locked?" · 🔒 nur am Gerät änderbar":"";info.appendChild(el("div","sub",typeName(b.type)+" · "+(b.size||"1x1")+(b.target&&!["spotify","stats","clock","tailscale","claude","sleep"].includes(b.type)?" · "+b.target:"")+locked));
+ if(b.newpage)info.appendChild(el("div","newpage","beginnt eine neue Seite"));t.appendChild(info);
+ const up=el("button","","▲"),dn=el("button","","▼"),ed=el("button","","✎");up.disabled=i===0;dn.disabled=i===items.length-1;
+ up.onclick=()=>{[items[i-1],items[i]]=[items[i],items[i-1]];open=-1;setDirty();render()};dn.onclick=()=>{[items[i+1],items[i]]=[items[i],items[i+1]];open=-1;setDirty();render()};
+ ed.onclick=()=>{open=open===i?-1:i;render()};t.append(up,dn,ed);L.appendChild(t);if(open===i)L.appendChild(form(b,i))})}
+function form(b,i){const f=el("div","form");
+ const name=el("input");name.value=b.name||"";name.maxLength=40;name.oninput=()=>{b.name=name.value;setDirty()};f.appendChild(lab("Name",name));
+ const typ=el("select");S.types.forEach(([k,l])=>{const o=el("option","",l);o.value=k;typ.appendChild(o)});typ.value=b.type;typ.disabled=!!b.locked;
+ const tgt=el("input");tgt.value=b.target||"";tgt.maxLength=500;tgt.placeholder=S.placeholders[b.type]||"";tgt.disabled=!!b.locked||S.no_target.includes(b.type);
+ typ.onchange=()=>{b.type=typ.value;tgt.placeholder=S.placeholders[b.type]||"";tgt.disabled=S.no_target.includes(b.type);if(!S.commands&&["cmd","app"].includes(b.type)){alert("Befehle und Programme lassen sich im Browser nicht anlegen (Einstellung am Gerät).");b.type="web";typ.value="web"}setDirty()};
+ tgt.oninput=()=>{b.target=tgt.value;setDirty()};f.appendChild(lab("Typ",typ));f.appendChild(lab("Ziel",tgt));
+ const size=el("select");S.sizes.forEach(s=>{const o=el("option","",s.replace("x"," × "));o.value=s;size.appendChild(o)});size.value=b.size||"1x1";size.onchange=()=>{b.size=size.value;setDirty()};f.appendChild(lab("Größe (Breite × Höhe)",size));
+ const sw=el("div","row");S.colors.forEach(c=>{const s=el("button","sw"+(b.color===c?" on":""));s.style.background=c;s.title=c;s.onclick=()=>{b.color=c;setDirty();render()};sw.appendChild(s)});f.appendChild(lab("Farbe",sw));
+ const np=chk("Beginnt eine neue Seite",b.newpage,v=>{b.newpage=v;setDirty()});f.appendChild(np);
+ if(b.type==="cmd")f.appendChild(chk("Vor dem Ausführen nachfragen",b.confirm,v=>{b.confirm=v;setDirty()}));
+ if(b.type==="web")f.appendChild(chk("Vollbild (ohne Leiste)",b.kiosk,v=>{b.kiosk=v;setDirty()}));
+ const r=el("div","row");const del=el("button","del","🗑 Löschen");del.onclick=()=>{if(confirm("„"+(b.name||"Kachel")+"“ löschen?")){items.splice(i,1);open=-1;setDirty();render()}};
+ const cl=el("button","","Fertig");cl.onclick=()=>{open=-1;render()};r.append(cl,del);f.appendChild(r);return f}
+function lab(t,inp){const l=el("label","",t);l.appendChild(inp);return l}
+function chk(t,val,cb){const l=el("label","chk");const c=el("input");c.type="checkbox";c.checked=!!val;c.onchange=()=>cb(c.checked);l.append(c,document.createTextNode(t));return l}
+$("go").onclick=login;$("pin").addEventListener("keydown",e=>{if(e.key==="Enter")login()});
+$("add").onclick=()=>{items.push({id:"",name:"Neue Kachel",type:"web",target:"",size:"1x1",color:S.colors[0],icon:"⭐"});open=items.length-1;setDirty();render();window.scrollTo(0,document.body.scrollHeight)};
+$("save").onclick=async()=>{ $("save").disabled=true;$("status").textContent="speichere …";try{const r=await api("/api/save",{buttons:items});items=r.buttons;dirty=false;open=-1;render();$("status").textContent="gespeichert ✓"}catch(e){if(e.message!=="login"){$("status").textContent="✗ "+e.message;$("save").disabled=false}}};
+window.addEventListener("beforeunload",e=>{if(dirty){e.preventDefault();e.returnValue=""}});
+api("/api/state").then(j=>{S=j;items=j.buttons;$("login").hidden=true;$("app").hidden=false;render()}).catch(()=>showLogin());
+</script></body></html>"""
+
+
+SECRET_MASK = "••••••"
+
+
+def mask_secret(typ, target):
+    """Schlüssel im Ziel für die Anzeige im Browser verdecken (EarnWatch, Proxmox, Drucker)."""
+    parts = (target or "").split()
+    if typ == "earnwatch" and len(parts) == 2:
+        return f"{parts[0]} {SECRET_MASK}"
+    if typ == "proxmox" and len(parts) == 2 and "=" in parts[1]:
+        return f"{parts[0]} {parts[1].split('=', 1)[0]}={SECRET_MASK}"
+    if typ == "printer" and len(parts) == 3:
+        return f"{parts[0]} {parts[1]} {SECRET_MASK}"
+    return target
+
+
+class WebSetupServer(QObject):
+    """HTTP-Server für die Einrichtung im Browser. Schutz: nur Heimnetz/Tailscale, PIN, Sitzung
+    als HttpOnly-Cookie, eigener Kopf gegen fremde Seiten, Sperre nach falschen PINs."""
+    MAX_BODY = 256 * 1024
+    MAX_CONNECTIONS = 12
+
+    def __init__(self, win):
+        super().__init__(win)
+        self.win = win
+        self.server = None
+        self.sessions = {}
+        self.fails = 0
+        self.total_fails = 0
+        self.blocked_until = 0.0
+        self.open_socks = []
+
+    def settings(self):
+        w = self.win.cfg.get("web_setup")
+        return w if isinstance(w, dict) else {}
+
+    def listening(self):
+        return self.server is not None and self.server.isListening()
+
+    def apply(self):
+        want = bool(self.settings().get("enabled")) and bool(self.win.cfg.get("pin"))
+        if want and not self.listening():
+            self.server = QTcpServer(self)
+            self.server.newConnection.connect(self._accept)
+            any_addr = getattr(QHostAddress, "SpecialAddress", QHostAddress).Any
+            if not self.server.listen(QHostAddress(any_addr), WEB_SETUP_PORT):
+                self.server.deleteLater()
+                self.server = None
+        elif not want and self.server is not None:
+            self.server.close()
+            self.server.deleteLater()
+            self.server = None
+            self.sessions.clear()
+
+    def urls(self):
+        out = []
+        ts = ((self.win.tailscale.status or {}).get("self") or {})
+        if ts.get("ip"):
+            out.append(f"http://{ts['ip']}:{WEB_SETUP_PORT}")
+        lan = lan_address()
+        if lan:
+            out.append(f"http://{lan}:{WEB_SETUP_PORT}")
+        return out
+
+    def _accept(self):
+        while self.server is not None and self.server.hasPendingConnections():
+            sock = self.server.nextPendingConnection()
+            peer = sock.peerAddress().toString().replace("::ffff:", "")
+            self.open_socks = [s for s in self.open_socks if alive(s) and s.state() != UNCONNECTED]
+            if not is_local_host(peer) or len(self.open_socks) >= self.MAX_CONNECTIONS:
+                sock.abort()
+                sock.deleteLater()
+                continue
+            self.open_socks.append(sock)
+            buf = bytearray()
+            sock.readyRead.connect(lambda s=sock, b=buf: self._read(s, b))
+            sock.disconnected.connect(sock.deleteLater)
+            QTimer.singleShot(15000, lambda s=sock: alive(s) and s.abort())
+
+    def _send(self, sock, code, body, ctype="application/json; charset=utf-8", extra=None):
+        reason = {200: "OK", 400: "Bad Request", 401: "Unauthorized", 403: "Forbidden", 404: "Not Found",
+                  413: "Too Large", 429: "Too Many Requests"}.get(code, "OK")
+        if not isinstance(body, bytes):
+            body = json.dumps(body, ensure_ascii=False).encode()
+        head = [f"HTTP/1.1 {code} {reason}", f"Content-Type: {ctype}", f"Content-Length: {len(body)}",
+                "Cache-Control: no-store", "X-Content-Type-Options: nosniff", "X-Frame-Options: DENY",
+                "Referrer-Policy: no-referrer", "Connection: close"]
+        head += extra or []
+        sock.write(("\r\n".join(head) + "\r\n\r\n").encode() + body)
+        sock.disconnectFromHost()
+
+    def _session(self, headers):
+        cookie = headers.get("cookie", "")
+        tok = ""
+        for part in cookie.split(";"):
+            k, _, v = part.strip().partition("=")
+            if k == "td_session":
+                tok = v.strip()
+        now = time.time()
+        for k in [k for k, exp in self.sessions.items() if exp < now]:
+            del self.sessions[k]
+        if tok and any(hmac.compare_digest(tok, k) for k in self.sessions):
+            self.sessions[tok] = now + 7200                  # 2 Stunden ab der letzten Benutzung
+            return tok
+        return None
+
+    def _read(self, sock, buf):
+        buf += bytes(sock.readAll())
+        if len(buf) > self.MAX_BODY + 16384:
+            self._send(sock, 413, {"error": "zu groß"})
+            return
+        head_end = buf.find(b"\r\n\r\n")
+        if head_end < 0:
+            return
+        lines = buf[:head_end].decode("latin-1", errors="replace").split("\r\n")
+        parts = lines[0].split()
+        headers = {}
+        for line in lines[1:]:
+            k, _, v = line.partition(":")
+            headers[k.strip().lower()] = v.strip()
+        length = safe_int(headers.get("content-length"), 0)
+        if length < 0 or length > self.MAX_BODY:
+            self._send(sock, 413, {"error": "zu groß"})
+            return
+        body = bytes(buf[head_end + 4:])
+        if len(body) < length:
+            return
+        if len(parts) < 2:
+            self._send(sock, 400, {"error": "ungültig"})
+            return
+        method, path = parts[0], parts[1].split("?", 1)[0]
+        try:
+            self._route(sock, method, path, headers, body[:length])
+        except Exception:  # noqa: BLE001
+            log_error("Web-Einrichtung")
+            self._send(sock, 400, {"error": "Fehler"})
+
+    def _route(self, sock, method, path, headers, body):
+        if method == "GET" and path in ("/", "/index.html"):
+            nonce = base64.b64encode(os.urandom(12)).decode()
+            csp = (f"default-src 'none'; style-src 'nonce-{nonce}'; script-src 'nonce-{nonce}';"
+                   " connect-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none';"
+                   " frame-ancestors 'none'")
+            self._send(sock, 200, WEB_SETUP_HTML.replace("__NONCE__", nonce).encode(), "text/html; charset=utf-8",
+                       [f"Content-Security-Policy: {csp}"])
+            return
+        if method == "GET" and path == "/favicon.ico":
+            self._send(sock, 200, b"", "image/x-icon")
+            return
+        if not path.startswith("/api/"):
+            self._send(sock, 404, {"error": "nicht gefunden"})
+            return
+        # Schutz gegen fremde Webseiten: eigener Kopf (geht nur von derselben Seite) und passender Origin
+        origin = headers.get("origin")
+        host = headers.get("host", "")
+        if headers.get("x-touchdeck") != "1" or (origin and urlparse(origin).netloc != host):
+            self._send(sock, 403, {"error": "abgelehnt"})
+            return
+        if method == "POST" and path == "/api/login":
+            self._login(sock, body)
+            return
+        tok = self._session(headers)
+        if not tok:
+            self._send(sock, 401, {"error": "bitte anmelden"})
+            return
+        if method == "GET" and path == "/api/state":
+            self._send(sock, 200, self._state())
+        elif method == "POST" and path == "/api/save":
+            self._save(sock, body)
+        elif method == "POST" and path == "/api/logout":
+            self.sessions.pop(tok, None)
+            self._send(sock, 200, {"ok": True}, extra=["Set-Cookie: td_session=; Max-Age=0; Path=/; HttpOnly; "
+                                                       "SameSite=Strict"])
+        else:
+            self._send(sock, 404, {"error": "nicht gefunden"})
+
+    def _login(self, sock, body):
+        now = time.time()
+        if now < self.blocked_until:
+            self._send(sock, 429, {"error": f"Zu viele Versuche – bitte {int(self.blocked_until - now) + 1} s warten"})
+            return
+        try:
+            pin = str((json.loads(body.decode("utf-8")) or {}).get("pin") or "")
+        except (ValueError, AttributeError):
+            pin = ""
+        if self.win.cfg.get("pin") and re.fullmatch(r"\d{4,8}", pin) and check_pin(pin, self.win.cfg["pin"]):
+            self.fails = 0
+            tok = base64.urlsafe_b64encode(os.urandom(32)).decode().rstrip("=")
+            if len(self.sessions) >= 5:
+                del self.sessions[min(self.sessions, key=self.sessions.get)]
+            self.sessions[tok] = now + 7200
+            self._send(sock, 200, {"ok": True},
+                       extra=[f"Set-Cookie: td_session={tok}; Path=/; HttpOnly; SameSite=Strict; Max-Age=7200"])
+            return
+        self.fails += 1
+        self.total_fails += 1
+        if self.total_fails >= 15:
+            w = dict(self.settings())
+            w["enabled"] = False
+            self.win.cfg["web_setup"] = w
+            self.win._persist()
+            self._send(sock, 403, {"error": "Gesperrt – am Gerät wieder einschalten"})
+            QTimer.singleShot(0, self.apply)
+            self.win.toast("📱 Einrichtung im Browser gesperrt: zu viele falsche PINs")
+            return
+        if self.fails >= 5:
+            self.fails = 0
+            self.blocked_until = now + 60
+        self._send(sock, 401, {"error": "Falsche PIN"})
+
+    def _state(self):
+        allow = bool(self.settings().get("commands"))
+        buttons = []
+        for b in self.win.cfg.get("buttons", []):
+            locked = b.get("type") in ("cmd", "app") and not allow
+            target = "" if locked else mask_secret(b.get("type"), b.get("target", ""))
+            buttons.append({"id": b.get("id"), "name": b.get("name", ""), "type": b.get("type", "web"),
+                            "target": target, "size": b.get("size", "1x1"),
+                            "color": b.get("color", ""), "newpage": bool(b.get("newpage")),
+                            "confirm": bool(b.get("confirm")), "kiosk": bool(b.get("kiosk")),
+                            "icon": b.get("icon", "") if not str(b.get("image", "")) else "", "locked": locked})
+        types = [[k, label] for k, label in TYPES if allow or k not in ("cmd", "app")]
+        return {"buttons": buttons, "types": types, "sizes": SIZES, "colors": COLORS,
+                "placeholders": PLACEHOLDERS, "no_target": sorted(NO_TARGET_TYPES), "commands": allow,
+                "version": __version__}
+
+    def _save(self, sock, body):
+        try:
+            data = json.loads(body.decode("utf-8"))
+            new = data.get("buttons") if isinstance(data, dict) else None
+        except ValueError:
+            new = None
+        if not isinstance(new, list) or len(new) > 300:
+            self._send(sock, 400, {"error": "ungültige Daten"})
+            return
+        allow = bool(self.settings().get("commands"))
+        old = {b.get("id"): b for b in self.win.cfg.get("buttons", [])}
+        out, used = [], set()
+        for item in new:
+            if not isinstance(item, dict):
+                continue
+            bid = str(item.get("id") or "")
+            base = dict(old.get(bid) or {}) if bid not in used else {}
+            typ = str(item.get("type") or "")
+            if typ not in TYPE_NAMES:
+                self._send(sock, 400, {"error": f"Unbekannter Typ: {typ[:20]}"})
+                return
+            name = str(item.get("name") or "").strip()[:40]
+            target = str(item.get("target") or "").strip()[:500]
+            if not allow and (typ in ("cmd", "app") or base.get("type") in ("cmd", "app")):
+                if not base or base.get("type") not in ("cmd", "app"):
+                    self._send(sock, 400, {"error": "Befehle und Programme nur am Gerät anlegen"})
+                    return
+                typ, target = base["type"], base.get("target", "")   # nur verschieben/umbenennen
+            if typ in NO_TARGET_TYPES:
+                target = typ
+            if base and base.get("type") == typ and target == mask_secret(typ, base.get("target", "")):
+                target = base.get("target", "")              # verdeckter Schlüssel unverändert
+            elif SECRET_MASK in target:
+                self._send(sock, 400, {"error": f"„{name}“: bitte den Schlüssel neu eintragen"})
+                return
+            if typ == "web":
+                target = normalize_url(target)
+            if not name:
+                self._send(sock, 400, {"error": "Jede Kachel braucht einen Namen"})
+                return
+            problem = target_problem(typ, target)
+            if problem and not (base and base.get("type") == typ and base.get("target") == target):
+                self._send(sock, 400, {"error": f"„{name}“: {problem}"})
+                return
+            if not base:
+                bid = new_id()
+                base = {"id": bid, "icon": "⭐", "confirm": False,
+                        "image": auto_image({"type": typ, "name": name, "target": target}, self.win.logos.names)}
+            used.add(base["id"])
+            color = str(item.get("color") or "")
+            size = str(item.get("size") or "1x1")
+            base.update(name=name, type=typ, target=target,
+                        size=size if size in SIZES else "1x1",
+                        color=color if re.fullmatch(r"#[0-9a-fA-F]{6}", color) else base.get("color") or COLORS[0])
+            base["newpage"] = bool(item.get("newpage"))
+            if typ == "cmd":
+                base["confirm"] = bool(item.get("confirm"))
+            if typ in ("web", "check"):
+                base["kiosk"] = bool(item.get("kiosk"))
+            out.append(base)
+        self.win.cfg["buttons"] = out
+        self.win._persist()
+        self.win.home.schedule_rebuild()
+        self.win.hub.sync()
+        QTimer.singleShot(300, lambda: self.win.extra.tick(force=True))
+        self.win.toast("📱 Kacheln im Browser geändert")
+        self._send(sock, 200, dict(self._state(), ok=True))
+
+
 class MainWindow(QMainWindow):
     def __init__(self, cfg):
         super().__init__()
@@ -9388,12 +12801,29 @@ class MainWindow(QMainWindow):
         self.spotify_page = SpotifyPage(self.spotify, self.web)
         self.tailscale = TailscaleService(self)
         self.hub = WidgetHub(self)
+        self.extra = ExtraHub(self, self.hub)
+        self.docker_expected = {}
+        self.pve_expected = {}
         self.docker_page = DockerPage(self.hub)
         self.printer_page = PrinterPage(self.hub)
         self.tailscale_page = TailscalePage(self.tailscale)
+        self.power_page = PowerPage(self.extra)
+        self.mining_page = MiningPage(self.extra, self.hub)
+        self.fan_page = FanPage(self.extra)
+        self.proxmox_page = ProxmoxPage(self.extra)
+        self.remote_page = RemotePage()
+        self.settings_page = SettingsPage(self)
         for page in (self.home, self.web, self.editor, self.spotify_page, self.docker_page,
-                     self.printer_page, self.tailscale_page):
+                     self.printer_page, self.tailscale_page, self.power_page, self.mining_page,
+                     self.fan_page, self.proxmox_page, self.remote_page, self.settings_page):
             self.stack.addWidget(page)
+        for page in (self.power_page, self.mining_page, self.fan_page, self.proxmox_page, self.remote_page,
+                     self.settings_page):
+            page.home_requested.connect(self.go_home)
+        self.websetup = WebSetupServer(self)
+        self.night_active = False
+        self.night_dimmed = False
+        self.night_day_brightness = cfg.get("brightness")
         self.docker_page.home_requested.connect(self.go_home)
         self.printer_page.home_requested.connect(self.go_home)
         self.tailscale_page.home_requested.connect(self.go_home)
@@ -9430,6 +12860,7 @@ class MainWindow(QMainWindow):
         self.pinpad = PinPad(central)
         self.prompt = TextPrompt(central)
         self.toast_lbl = Toast(central)
+        self.notifier = Notifier(self)
         self.sleep_cover = SleepOverlay(central)          # liegt über allem
         self.splash = None
         if self.cfg.get("splash", True) and "--no-splash" not in sys.argv:
@@ -9442,6 +12873,7 @@ class MainWindow(QMainWindow):
         self.sleep_cover.wake_requested.connect(self.wake)
         self.sleep_cover.woke.connect(self._after_wake)
         self.home.sleep_requested.connect(self.sleep)
+        self.home.settings_requested.connect(self.open_settings)
 
         # beendete Programme aufräumen (keine Zombie-Prozesse)
         self._reaper = QTimer(self)
@@ -9523,6 +12955,14 @@ class MainWindow(QMainWindow):
         """Was warten kann, kommt erst, wenn die Startseite steht."""
         UI_READY[0] = True
         self.home.pager.prewarm(700)                     # Nachbarseiten fürs erste Wischen vorbereiten
+        if self.cfg.get("brightness"):
+            set_brightness(safe_int(self.cfg.get("brightness"), 100))
+        self.websetup.apply()
+        QTimer.singleShot(400, lambda: self.extra.tick(force=True))
+        self._night_timer = QTimer(self)
+        self._night_timer.timeout.connect(self.night_tick)
+        self._night_timer.start(30000)
+        QTimer.singleShot(3000, self.night_tick)
         QTimer.singleShot(2500, self._fetch_missing_logos)
         if not self.cfg.get("auto_images_done"):
             QTimer.singleShot(1500, self.logos.ensure_index)
@@ -9783,7 +13223,55 @@ class MainWindow(QMainWindow):
         self.display.on()
         self.sleep_cover.hint.hide()
 
+    def wake_now(self):
+        """Ohne Tippen aufwecken (z. B. morgens nach dem Nachtmodus)."""
+        if self.sleeping:
+            self.wake()
+            self._after_wake()
+
+    def night_window(self):
+        return in_night(night_settings(self.cfg))
+
+    def night_tick(self):
+        """Nachtmodus: zur eingestellten Zeit aus bzw. dunkler, morgens wieder normal."""
+        n = night_settings(self.cfg)
+        inside = in_night(n)
+        if inside and not self.night_active:
+            self.night_active = True
+            if n["mode"] == "dim" and backlight_device():
+                self.night_day_brightness = get_brightness() or self.cfg.get("brightness") or 100
+                set_brightness(n["dim"])
+                self.night_dimmed = True
+        elif not inside and self.night_active:
+            self.night_active = False
+            if self.night_dimmed:
+                set_brightness(safe_int(self.cfg.get("brightness") or self.night_day_brightness, 100))
+                self.night_dimmed = False
+            if self.sleeping:
+                self.wake_now()
+        elif inside and n["mode"] == "dim" and not self.night_dimmed and backlight_device():
+            set_brightness(n["dim"])
+            self.night_dimmed = True
+        elif inside and n["mode"] == "off" and self.night_dimmed:
+            set_brightness(safe_int(self.cfg.get("brightness") or self.night_day_brightness, 100))
+            self.night_dimmed = False
+        idle = time.monotonic() - LAST_INPUT[0]
+        if (inside and n["mode"] == "off" and not self.sleeping and idle > 120 and self._startup_done
+                and self.stack.currentWidget() not in (self.editor, self.settings_page)):
+            self.sleep()                                  # nachts: nach 2 Minuten ohne Berührung wieder aus
+
+    def open_settings(self):
+        self.settings_page.open()
+        self.stack.setCurrentWidget(self.settings_page)
+
+    def save_settings(self):
+        try:
+            save_config(self.cfg)
+        except OSError as exc:
+            self.toast(f"Speichern fehlgeschlagen: {exc}")
+
     def _after_wake(self):
+        self.notifier.on_wake()
         self.sleep_cover.hide()
         self._media_timer.start(1000)
         self._page_changed(None)          # Abfragen wieder wie vorher starten
@@ -9891,6 +13379,8 @@ class MainWindow(QMainWindow):
             splash.setGeometry(self.centralWidget().rect())
         if self.sleep_cover.isVisible():
             self.sleep_cover.setGeometry(self.centralWidget().rect())
+        if hasattr(self, "notifier"):
+            self.notifier.relayout()
         if self.overlay.isVisible():
             self.overlay.sync()
         if self.pinpad.isVisible():
@@ -9934,6 +13424,10 @@ class MainWindow(QMainWindow):
         self.hub.shutdown()
         self.media.stop()
         self.web.drop_all()
+        if self.remote_page.remote is not None:
+            self.remote_page.remote.close()
+        if self.websetup.server is not None:
+            self.websetup.server.close()
 
     # -- Buttons ausführen -------------------------------------------------
 
@@ -9981,6 +13475,32 @@ class MainWindow(QMainWindow):
             self.toast(self.hub.claude_text())
         elif typ == "sleep":
             self.sleep()
+        elif typ in ("power", "mining", "fan", "proxmox", "tv"):
+            page = {"power": self.power_page, "mining": self.mining_page, "fan": self.fan_page,
+                    "proxmox": self.proxmox_page, "tv": self.remote_page}[typ]
+            page.open(btn)
+            self.stack.setCurrentWidget(page)
+        elif typ == "disk":
+            d = self.extra.disk.get(btn.get("id"))
+            if d and d["total"]:
+                self.toast(f"💾 {btn.get('name', '')}: {fmt_bytes(d['used'])} von {fmt_bytes(d['total'])} belegt, "
+                           f"{fmt_bytes(d['total'] - d['used'])} frei ({d['kind']})")
+            else:
+                self.toast("💾 Wird geladen …")
+            self.extra.refresh_disk(btn)
+        elif typ == "wol":
+            parsed = parse_wol_target(btn.get("target"))
+            if not parsed:
+                self.toast("Aufwecken: MAC-Adresse fehlt (lange drücken zum Bearbeiten)")
+            elif send_wol(*parsed):
+                self.toast(f"⏰ Weckruf an {btn.get('name', '')} gesendet – das Gerät braucht oft ein paar Sekunden")
+            else:
+                self.toast("✗ Weckruf ließ sich nicht senden (Netzwerk?)")
+        elif typ == "mac":
+            name = btn.get("target", "")
+            self.toast(f"🍎 {btn.get('name', '')} …")
+            mac_call(self, "run " + name, lambda ok, out, n=btn.get("name", ""): self.toast(
+                f"✓ {n} läuft auf dem Mac" if ok else f"✗ {n}: {(out.splitlines() or ['Fehler'])[-1][:90]}"))
         elif typ == "app":
             self.launch_app(btn)
         elif typ == "cmd":
@@ -10228,6 +13748,8 @@ def install_error_log():
 
 
 def main():
+    if "--fan" in sys.argv:
+        sys.exit(fan_service())          # nur Lüfter, ohne Oberfläche und ohne Browser
     if hasattr(os, "geteuid") and os.geteuid() == 0 and "--allow-root" not in sys.argv:
         sys.stderr.write("TouchDeck bitte als normaler Benutzer starten, nicht als root/mit sudo.\n"
                          "(Als root wäre der Schutz des eingebauten Browsers abgeschaltet.)\n")

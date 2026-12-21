@@ -3,16 +3,22 @@
 #   bash install.sh             → als App im Menü und auf dem Desktop
 #   bash install.sh --autostart → zusätzlich beim Hochfahren automatisch starten
 #   bash install.sh --tailscale → zusätzlich Tailscale installieren (Fernzugriff)
-#   (beides zusammen geht auch: bash install.sh --autostart --tailscale)
+#   bash install.sh --fan       → Lüftersteuerung als Dienst (läuft auch ohne TouchDeck)
+#   bash install.sh --appletv   → pyatv für die Apple-TV-Fernbedienung
+#   (mehrere zusammen geht auch: bash install.sh --autostart --tailscale --fan)
 set -e
 
 AUTOSTART=0
 TAILSCALE=0
+FAN=0
+APPLETV=0
 for arg in "$@"; do
     case "$arg" in
         --autostart) AUTOSTART=1 ;;
         --tailscale) TAILSCALE=1 ;;
-        *) echo "Unbekannte Option: $arg (möglich: --autostart, --tailscale)"; exit 1 ;;
+        --fan) FAN=1 ;;
+        --appletv) APPLETV=1 ;;
+        *) echo "Unbekannte Option: $arg (möglich: --autostart, --tailscale, --fan, --appletv)"; exit 1 ;;
     esac
 done
 
@@ -91,6 +97,39 @@ if ! id -nG "$USER" | grep -qw video; then
     sudo usermod -aG video "$USER"
 fi
 sudo apt install -y wlopm >/dev/null 2>&1 || true   # Bildschirm aus bei HDMI-Displays unter Wayland
+
+# Lüfter: als eigener Dienst, damit er auch geregelt wird, wenn TouchDeck nicht läuft
+if [ "$FAN" = 1 ]; then
+    echo "==> Lüftersteuerung als Dienst einrichten (GPIO, Einstellungen in TouchDeck) …"
+    if getent group gpio >/dev/null && ! id -nG "$USER" | grep -qw gpio; then
+        sudo usermod -aG gpio "$USER" || true
+    fi
+    mkdir -p "$HOME/.config/systemd/user"
+    cat > "$HOME/.config/systemd/user/touchdeck-fan.service" <<UNIT
+[Unit]
+Description=TouchDeck Lüftersteuerung
+
+[Service]
+ExecStart=/usr/bin/python3 $APP_DIR/touchdeck.py --fan
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=default.target
+UNIT
+    sudo loginctl enable-linger "$USER" || true          # läuft auch ohne Anmeldung
+    systemctl --user daemon-reload && systemctl --user enable --now touchdeck-fan.service && \
+        echo "    ✓ Lüfter-Dienst läuft (Status: systemctl --user status touchdeck-fan)" || \
+        echo "    Ging gerade nicht – nach dem Neustart: systemctl --user enable --now touchdeck-fan"
+fi
+
+# Apple TV: pyatv (atvremote) in einer eigenen Umgebung über pipx
+if [ "$APPLETV" = 1 ]; then
+    echo "==> pyatv für die Apple-TV-Fernbedienung installieren …"
+    sudo apt install -y pipx && pipx install pyatv && \
+        echo "    ✓ pyatv installiert – in TouchDeck auf der Fernbedienung „Koppeln“ tippen" || \
+        echo "    pyatv ließ sich nicht installieren (Internet?)"
+fi
 
 echo
 echo "Fertig! TouchDeck findest du im Menü unter Zubehör und auf dem Desktop."

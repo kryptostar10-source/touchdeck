@@ -34,6 +34,15 @@ Die Startseite zeigt wie [PhoneBox](https://github.com/ersinkoc/phonebox) Uhr, W
 | 🔗 **Tailscale** | wie viele deiner Geräte online sind und die Tailscale-IP des Pi – rot, wenn getrennt | Tailscale-Seite (siehe unten) |
 | 📈 **EarnWatch** | EarnWatch im Kleinformat: Guthaben gesamt, Einnahmen heute, Geräte online und die Tagessäulen der letzten Wochen – Hinweis bei Fehlern | öffnet EarnWatch in TouchDeck (siehe unten) |
 | ✳️ **Claude** | dein Claude-Verbrauch: 5-Stunden- und Wochenlimit als Balken (grün/gelb/rot, 🔥 bei zu schnellem Verbrauch), wann es zurückgesetzt wird, und ob Claude Code gerade arbeitet, auf dich wartet oder fertig ist | alle Werte |
+| ⚡ **Strom & Gewinn** | Leistung gerade (Watt), Verbrauch und Kosten heute – mit EarnWatch-Widget auch Einnahmen und **Gewinn heute** | Strom-Seite mit den letzten 14 Tagen: Kosten gegen Einnahmen |
+| ⛏️ **Mining** | wie viele Miner laufen (Duino-Coin, DigiByte-Pool, unMineable), Hashrate je Plattform – rot, wenn einer ausfällt | Mining-Seite: jeder Miner mit Hashrate, Miner-Container starten/stoppen |
+| 🌀 **Lüfter** | CPU-Temperatur, ob der Lüfter läuft, Schaltschwellen | Lüfter-Seite: Automatik / immer an / aus, Schwellen per Regler |
+| 🖥️ **Proxmox** | CPU, RAM, wie viele VMs und Container laufen, vollster Speicher | Proxmox-Seite: VMs und Container starten, herunterfahren, neu starten; alle Speicher (auch NAS) |
+| 💾 **Speicher** | Füllstand eines Proxmox-Speichers (z. B. das NAS) oder eines Ordners auf dem Pi | belegt / frei |
+
+Dazu gibt es drei neue Arten von Knöpfen: **🍎 Mac-Kurzbefehl** (startet einen Kurzbefehl auf dem Mac), **📺 Fernbedienung** (Samsung-TV und Apple TV) und **⏰ Aufwecken** (Wake-on-LAN für PC oder Server). Alles dazu weiter unten.
+
+![Neue Widgets](docs/widgets5.png)
 
 Kacheln gibt es in vier Größen: **1×1, 2×1, 1×2, 2×2**. Neue Widgets findest du im Editor unter „📋 Vorlagen“ → „🧩 Widgets“.
 
@@ -90,7 +99,7 @@ cd touchdeck
 git pull
 bash install.sh
 ```
-Mit `--tailscale` (siehe unten) wird zusätzlich Tailscale eingerichtet, mit `--autostart` startet TouchDeck beim Hochfahren. Beides lässt sich kombinieren.
+Mit `--tailscale` (siehe unten) wird zusätzlich Tailscale eingerichtet, mit `--autostart` startet TouchDeck beim Hochfahren, `--fan` richtet die Lüftersteuerung als Dienst ein und `--appletv` installiert pyatv für die Apple-TV-Fernbedienung. Alles lässt sich kombinieren, z. B. `bash install.sh --autostart --fan`.
 
 ## PhoneBox (das Original) in TouchDeck
 
@@ -205,6 +214,100 @@ TouchDeck sieht dein Spotify-Passwort nicht. Die Anmeldung läuft direkt bei Spo
 
 **Tipp:** Mit [Raspotify](https://github.com/dtcooper/raspotify) wird der Pi selbst zum Spotify-Lautsprecher. Du wählst ihn dann auf der Spotify-Seite oben bei 🔊 als Gerät aus.
 
+## Strom & Gewinn
+
+Du brauchst eine WLAN-Steckdose mit Strommessung, zum Beispiel einen **Shelly Plug** (alle Generationen) oder eine Steckdose mit **Tasmota**. Steck das Rack (Pi, Server, Miner) dort ein, gib der Steckdose im Router eine feste IP und trag sie im Widget ein: **IP-Adresse und Strompreis pro kWh**, z. B. `192.168.2.70 0,35`. Ohne Preis rechnet TouchDeck mit 0,35 €. Welche Steckdose es ist, erkennt TouchDeck selbst; sie muss im Heimnetz sein, ein Konto ist nicht nötig.
+
+![Strom-Seite](docs/strom.png)
+
+Das Widget zeigt die Leistung gerade, den Verbrauch heute und was das kostet. Gibt es auf TouchDeck auch ein **EarnWatch-Widget**, kommen die Einnahmen von heute dazu und daraus der **Gewinn heute** (grün = Plus, rot = Minus). Die Strom-Seite zeigt die letzten 14 Tage als Säulen (Strom orange, Einnahmen grün) und die Rechnung für 7 Tage. Den Verbrauch je Tag merkt sich TouchDeck selbst; am ersten Tag zählt er ab dem Einrichten.
+
+## Mining-Übersicht
+
+Ins Ziel kommt, was du nutzt – nicht genutzte Teile einfach weglassen:
+
+```
+duco:BENUTZERNAME dgb:DIGIBYTE-ADRESSE unm:DOGE:WALLET-ADRESSE
+```
+
+- **Duino-Coin** (`duco:`) – dein Benutzername, die Werte kommen von server.duinocoin.com. Duino-Coin meldet nur laufende Miner. Damit ein ausgefallener ESP32 nicht einfach verschwindet, merkt sich TouchDeck alle Miner der letzten 7 Tage und zeigt fehlende rot an.
+- **DigiByte** (`dgb:`) – deine Adresse beim Pool digi.hmpool.io.
+- **unMineable** (`unm:COIN:ADRESSE`) – Coin und Wallet-Adresse wie im Miner. unMineable wird nur alle 5 Minuten abgefragt (dort gibt es eine Abfrage-Grenze).
+
+Fällt ein Miner aus, der vorher lief, kommt nach zwei Abfragen hintereinander eine **Meldung**. Unten auf der Mining-Seite stehen die **Miner-Container** dieses Pi (z. B. `crypto-miner`) mit Start/Stopp. Container auf einem anderen Server kommen mit dazu, wenn du `docker:ssh://root@192.168.2.10` ins Ziel schreibst (wie beim Docker-Widget).
+
+## Lüfter
+
+Für einen Lüfter, der über einen Transistor an **GPIO 14 (Pin 8)** hängt. Im Widget-Ziel steht die GPIO-Nummer (leer = 14). Auf der Lüfter-Seite wählst du **Automatik**, **Immer an** oder **Aus** und stellst mit zwei Reglern ein, ab welcher Temperatur der Lüfter anläuft und unter welcher er wieder ausgeht. Der Abstand dazwischen verhindert ständiges An und Aus.
+
+Solange TouchDeck läuft, regelt TouchDeck selbst. Damit der Lüfter auch ohne TouchDeck geregelt wird (zum Beispiel nach einem Absturz), richte ihn einmal als Dienst ein: `bash install.sh --fan`. Der Dienst übernimmt dann die Einstellungen aus TouchDeck. Wird er beendet, schaltet er den Lüfter vorsichtshalber an. Steht in `/boot/firmware/config.txt` schon eine Lüfter-Zeile (`dtoverlay=gpio-fan`, z. B. über raspi-config), regelt der Kernel – dann zeigt TouchDeck das nur an. Geschaltet wird mit `pinctrl` (gehört zu Raspberry Pi OS Bookworm).
+
+## Proxmox-Widget und Speicher (NAS)
+
+TouchDeck fragt Proxmox über die offizielle Schnittstelle mit einem eigenen **API-Token** ab – kein Passwort:
+
+1. Proxmox-Oberfläche → **Rechenzentrum → Berechtigungen → Benutzer → Hinzufügen**: Benutzer `touchdeck`, Realm „Proxmox VE authentication server“.
+2. **Berechtigungen → API-Token → Hinzufügen**: Benutzer `touchdeck@pve`, Token-ID `td`. Das angezeigte Geheimnis kopieren (es erscheint nur einmal).
+3. **Berechtigungen → Hinzufügen → Benutzer-Berechtigung** (für Benutzer **und** Token): Pfad `/`, Rolle **PVEAuditor** (nur lesen). Wer VMs und Container von TouchDeck aus starten und herunterfahren will, gibt zusätzlich auf Pfad `/vms` die Rolle **PVEVMUser**.
+4. Im Widget eintragen: `https://192.168.2.10:8006 touchdeck@pve!td=GEHEIMNIS`
+
+Das Zertifikat von Proxmox ist selbstsigniert – TouchDeck akzeptiert es nur im Heimnetz und über Tailscale. Die Proxmox-Seite zeigt CPU und RAM des Servers, alle VMs und Container (▶ Start, ⏻ Herunterfahren, ↻ Neustart – mit Nachfrage) und **alle Speicher mit Füllstand**. Sobald das NAS in Proxmox als Speicher eingebunden ist (Rechenzentrum → Storage → SMB/CIFS oder NFS), taucht es dort auf. Fährt eine VM unerwartet herunter, kommt eine Meldung.
+
+Das **Speicher-Widget** zeigt einen einzelnen Speicher groß: `proxmox:NAS` (Name wie in Proxmox, braucht ein Proxmox-Widget) oder einen Ordner auf dem Pi, z. B. `/mnt/nas`. Ab 90 % wird es rot.
+
+## Mac-Kurzbefehle
+
+Kacheln auf dem Pi starten **Kurzbefehle** auf dem Mac – wie die Tasten eines Stream Deck. Alles, was die App „Kurzbefehle“ kann (Mikro stumm, Fokus an, Apps öffnen, Licht schalten …), wird so zu einer Kachel.
+
+Einmal einrichten:
+
+1. Auf dem Mac: **Systemeinstellungen → Allgemein → Teilen → Entfernte Anmeldung** einschalten (Zugriff nur für dich).
+2. Im Terminal des Macs (die Pi-Adresse anpassen):
+   ```bash
+   curl -fsSL https://raw.githubusercontent.com/kryptostar10-source/touchdeck/main/mac/install-shortcuts.sh | bash -s -- pi@raspberrypi
+   ```
+3. In TouchDeck: **✎ Bearbeiten → ＋ Neu → 📋 Vorlagen → 🍎 Mac** – dort stehen alle Kurzbefehle des Macs. Antippen, speichern, fertig.
+
+**Sicherheit:** Der Pi bekommt einen eigenen Schlüssel, der auf dem Mac **nur** ein kleines Skript ausführen darf: Kurzbefehle auflisten und Kurzbefehle mit genau diesem Namen starten. Ein Terminal, Dateizugriff oder Weiterleitungen sind mit diesem Schlüssel nicht möglich. Rückgängig: die Zeile mit „touchdeck“ aus `~/.ssh/authorized_keys` löschen.
+
+## Fernbedienung (Samsung-TV und Apple TV)
+
+Der Knopf öffnet eine Fernbedienung mit Steuerkreuz, OK, Zurück, Home, Lautstärke, Stumm, Play/Pause und Ein/Aus.
+
+![Fernbedienung](docs/fernbedienung.png)
+
+- **Samsung-TV** (Tizen, ab 2016): Ziel `samsung 192.168.2.50`. Beim ersten Tastendruck fragt der Fernseher, ob TouchDeck darf – mit der TV-Fernbedienung „Zulassen“ wählen. Danach merkt sich TouchDeck den Schlüssel. Damit der Fernseher auch **eingeschaltet** werden kann, die MAC-Adresse dazuschreiben (`samsung 192.168.2.50 AA:BB:CC:DD:EE:FF`) und am TV „Über das Netzwerk einschalten“ aktivieren.
+- **Apple TV**: Ziel `appletv 192.168.2.51`. Einmal auf dem Pi `bash install.sh --appletv` (installiert pyatv), dann auf der Fernbedienung **🔗 Koppeln** tippen und die beiden PINs eingeben, die nacheinander am Fernseher erscheinen.
+
+## Aufwecken (Wake-on-LAN)
+
+Schaltet einen PC oder Server übers Netzwerk ein. Ziel: die MAC-Adresse, z. B. `AA:BB:CC:DD:EE:FF` (steht in den Netzwerk-Einstellungen des Geräts). Am Gerät muss Wake-on-LAN im BIOS bzw. in der Netzwerkkarte eingeschaltet sein.
+
+## Meldungen
+
+Oben erscheint ein Hinweis mit kurzem Ton, wenn
+- der **Bambu-Druck fertig** ist oder abgebrochen wurde,
+- ein **Docker-Container ausfällt** oder „unhealthy“ meldet,
+- ein **Miner offline** geht,
+- ein Gerät mit **Erreichbar?**-Widget nicht mehr antwortet,
+- eine **Proxmox-VM** unerwartet aus ist.
+
+Antippen schließt den Hinweis. Was du selbst stoppst, meldet TouchDeck nicht. Ist der Bildschirm aus, wartet die Meldung, bis du ihn antippst. Einstellen unter **✎ Bearbeiten → ⚙ → Meldungen** (jede Art einzeln, Ton, nachts ohne Ton).
+
+## Nachtmodus und Helligkeit
+
+Unter **✎ Bearbeiten → ⚙** stellst du die **Helligkeit** ein (beim offiziellen Raspberry-Pi-Display) und den **Nachtmodus**: von wann bis wann, und ob der Bildschirm dann ganz ausgeht oder nur dunkler wird. Tippst du nachts auf den Bildschirm, geht er nach 2 Minuten ohne Berührung wieder aus. Morgens ist er von selbst wieder an.
+
+## Einrichten vom Handy oder Mac
+
+Statt auf dem 7-Zoll-Display kannst du die Kacheln auch im Browser des Handys oder Macs einrichten: anlegen, umbenennen, Typ und Ziel ändern, Größe und Farbe wählen, sortieren (▲▼ oder am Computer ziehen) und löschen. Nach „Speichern“ ist alles sofort auf dem Gerät.
+
+![Einrichten vom Handy](docs/handy.png)
+
+Einschalten unter **✎ Bearbeiten → ⚙ → Vom Handy oder Mac einrichten**. Dort stehen die Adresse (z. B. `http://100.x.y.z:8792`) und ein QR-Code zum Scannen. Angemeldet wird mit derselben PIN wie am Gerät – **ohne PIN geht es nicht**.
+
+**Sicherheit:** Die Seite ist nur aus dem Heimnetz und über Tailscale erreichbar. Über Tailscale ist die Verbindung verschlüsselt; im Heimnetz geht die PIN unverschlüsselt durchs WLAN, nimm also besser die Tailscale-Adresse. Nach 5 falschen PINs ist 60 Sekunden Pause, nach 15 schaltet sich die Einrichtung im Browser ganz ab (am Gerät wieder einschalten). Kacheln mit **Befehlen und Programmen** lassen sich im Browser nur verschieben und umbenennen, nicht anlegen oder ändern – außer du erlaubst es ausdrücklich in den Einstellungen.
+
 ## Flüssige Übergänge
 
 Wischen zwischen den Seiten, Seiten öffnen und schließen, die Playlist-Ablage und der Wechsel zu den Songs einer Playlist laufen seit Version 4.2 wie auf dem Handy: Während der Bewegung werden nur fertige Bilder der Seiten verschoben, die echten Seiten erscheinen erst am Ende wieder. Das schont den Pi und ruckelt nicht. Die Nachbarseiten werden im Leerlauf schon vorbereitet. Ein Tipp während einer Animation bringt sie sofort ans Ziel. Bei Webseiten wird der Browser-Inhalt nur beim Verlassen abfotografiert; beim Öffnen zeigt die Animation das zuletzt gesehene Bild der Seite (bei einer neu geöffneten eine leere Fläche, bis sie geladen ist).
@@ -243,6 +346,10 @@ Die Datei `~/.config/touchdeck/config.json` kannst du auch von Hand bearbeiten:
 | `media_bar` | Musik-Leiste anzeigen (`true`/`false`) |
 | `dashboard` | Startseite: `{"enabled": true, "city": "Rostock"}` – mit `false` gibt es nur die App-Seiten |
 | `columns`, `rows` | Raster festlegen, `0` = automatisch |
+| `brightness` | Helligkeit in Prozent (offizielles Display) |
+| `night` | Nachtmodus: `{"enabled": true, "start": "23:00", "end": "07:00", "mode": "off"}` (`"dim"` = nur dunkler, Stärke in `"dim"`) |
+| `notify` | Meldungen: `{"enabled": true, "sound": true, "quiet_night": true, "printer": true, …}` |
+| `web_setup` | Einrichten im Browser: `{"enabled": false, "commands": false}` |
 
 **Eigene Bilder:** PNG- oder SVG-Dateien nach `~/.config/touchdeck/icons/` kopieren. Sie erscheinen dann im Editor unter „🖼 Eigene Bilder“.
 
@@ -250,7 +357,8 @@ Die Datei `~/.config/touchdeck/config.json` kannst du auch von Hand bearbeiten:
 
 TouchDeck ist so gebaut, dass es kaum Angriffsfläche ins Netz öffnet und deine Daten bei dir bleiben:
 
-- **Höchstens ein offener Port:** Ohne Claude-Widget lauscht TouchDeck auf keinem Netzwerk-Port. Mit Claude-Widget nimmt es auf Port 8791 Meldungen an – nur aus dem Heimnetz und dem Tailscale-Netz, nur mit dem geheimen Schlüssel, höchstens 8 Verbindungen gleichzeitig und höchstens 64 KB pro Meldung. Unsinnige Werte werden verworfen.
+- **Nur geöffnete Ports, die du einschaltest:** Ohne Claude-Widget und ohne Einrichtung im Browser lauscht TouchDeck auf keinem Netzwerk-Port. Mit Claude-Widget nimmt es auf Port 8791 Meldungen an – nur aus dem Heimnetz und dem Tailscale-Netz, nur mit dem geheimen Schlüssel, höchstens 8 Verbindungen gleichzeitig und höchstens 64 KB pro Meldung. Die Einrichtung im Browser (Port 8792) ist aus, bis du sie einschaltest, und braucht dann die PIN (siehe „Einrichten vom Handy oder Mac“). Unsinnige Werte werden verworfen.
+- **Schlüssel bleiben im Heimnetz:** Die Zugangsdaten für EarnWatch, Proxmox, Steckdose und Fernseher gehen nur an Adressen im Heimnetz oder im Tailscale-Netz. Der Proxmox-Token kann nur lesen und VMs ein- und ausschalten, wenn du ihm nicht mehr Rechte gibst.
 - **PIN-Schutz:** Unter „✎ Bearbeiten“ → „🔒 PIN“ legst du eine PIN fest. Dann kann niemand ohne PIN Buttons ändern, eigene Befehle einschleusen oder die App beenden. Nach 5 falschen Versuchen ist 60 Sekunden Pause. Die PIN wird nur als sicherer Hash gespeichert (PBKDF2).
 - **Einstellungen privat:** `config.json`, eigene Bilder und die Browserdaten sind nur für deinen Benutzer lesbar (Rechte 600/700).
 - **Abgeschotteter Browser:** Webseiten in TouchDeck dürfen keine lokalen Dateien öffnen (`file://`) und haben keinen Zugriff auf Kamera, Mikrofon, Standort, Bildschirm oder Zwischenablage. Downloads sind gesperrt, Plugins aus. Oben siehst du 🔒 (verschlüsselt) oder 🔓 (unverschlüsselt) und die Adresse, wenn eine Seite dich woanders hinleitet.
