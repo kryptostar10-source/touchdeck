@@ -37,11 +37,12 @@ import shutil
 import subprocess
 import sys
 import time
+import traceback
 import uuid
 from datetime import datetime, timedelta, timezone
 from urllib.parse import parse_qs, urlencode, urlparse
 
-__version__ = "3.5.0"
+__version__ = "3.6.0"
 
 # Touch-Gesten (Wischen/Zoomen) in Webseiten erlauben
 _flags = os.environ.get("QTWEBENGINE_CHROMIUM_FLAGS", "")
@@ -64,6 +65,10 @@ try:
         QSlider, QProgressBar, QAbstractButton, QGraphicsOpacityEffect,
     )
     from PyQt6.QtNetwork import QNetworkAccessManager, QNetworkRequest, QNetworkReply, QTcpSocket
+    try:
+        from PyQt6 import sip
+    except ImportError:
+        import sip
     QT6 = True
 except ImportError:
     try:
@@ -79,6 +84,10 @@ except ImportError:
             QSlider, QProgressBar, QAbstractButton, QGraphicsOpacityEffect,
         )
         from PyQt5.QtNetwork import QNetworkAccessManager, QNetworkRequest, QNetworkReply, QTcpSocket
+        try:
+            from PyQt5 import sip
+        except ImportError:
+            import sip
         QT6 = False
     except ImportError:
         sys.stderr.write(
@@ -92,6 +101,14 @@ except ImportError:
 # ---------------------------------------------------------------------------
 # Kleine Helfer, damit der Code mit PyQt5 und PyQt6 läuft
 # ---------------------------------------------------------------------------
+
+def alive(obj):
+    """True, solange das Qt-Objekt hinter dem Python-Objekt noch existiert."""
+    try:
+        return obj is not None and not sip.isdeleted(obj)
+    except (TypeError, RuntimeError):
+        return False
+
 
 def _enum(owner, scope, name):
     group = getattr(owner, scope, None)
@@ -2554,8 +2571,11 @@ class CoverArt(QWidget):
         path.addRoundedRect(x, y, side, side, side * 0.07, side * 0.07)
         p.setClipPath(path)
         if self.pm is not None and not self.pm.isNull():
-            scaled = self.pm.scaled(int(side), int(side), KEEP_ASPECT_EXPAND, SMOOTH)
-            p.drawPixmap(int(x), int(y), scaled)
+            key = (int(side), self.pm.cacheKey())
+            if getattr(self, "_scaled_key", None) != key:
+                self._scaled = self.pm.scaled(int(side), int(side), KEEP_ASPECT_EXPAND, SMOOTH)
+                self._scaled_key = key
+            p.drawPixmap(int(x), int(y), self._scaled)
         else:
             grad = QLinearGradient(x, y, x + side, y + side)
             grad.setColorAt(0, QColor("#2dd4bf"))
@@ -2635,8 +2655,24 @@ class PlaylistCard(QAbstractButton):
         path.addRoundedRect(x, y, side, side, 10, 10)
         p.save()
         p.setClipPath(path)
-        if self.pm is not None and not self.pm.isNull():
-            p.drawPixmap(x, y, self.pm.scaled(side, side, KEEP_ASPECT_EXPAND, SMOOTH))
+        if self.item.get("liked"):
+            grad = QLinearGradient(x, y, x + side, y + side)
+            grad.setColorAt(0, QColor("#4c1d95"))
+            grad.setColorAt(0.55, QColor("#6d5dd3"))
+            grad.setColorAt(1, QColor("#c7d2fe"))
+            p.fillPath(path, QBrush(grad))
+            heart = QPainterPath()
+            cx, cy, r = x + side / 2, y + side / 2 + side * 0.04, side * 0.2
+            heart.moveTo(cx, cy + r * 1.05)
+            heart.cubicTo(cx - r * 2.1, cy - r * 0.2, cx - r * 0.9, cy - r * 1.75, cx, cy - r * 0.55)
+            heart.cubicTo(cx + r * 0.9, cy - r * 1.75, cx + r * 2.1, cy - r * 0.2, cx, cy + r * 1.05)
+            p.fillPath(heart, QColor("white"))
+        elif self.pm is not None and not self.pm.isNull():
+            key = (side, self.pm.cacheKey())
+            if getattr(self, "_scaled_key", None) != key:
+                self._scaled = self.pm.scaled(side, side, KEEP_ASPECT_EXPAND, SMOOTH)
+                self._scaled_key = key
+            p.drawPixmap(x, y, self._scaled)
         else:
             grad = QLinearGradient(x, y, x + side, y + side)
             grad.setColorAt(0, QColor("#1db954"))
@@ -2668,8 +2704,11 @@ class PlaylistCard(QAbstractButton):
                        int(_ival(ALIGN_CENTER)), "▶")
         name = str(self.item.get("name") or "")
         f = QFont(self.font())
-        f.setPixelSize(13)
         f.setBold(True)
+        for px in (13, 12, 11):
+            f.setPixelSize(px)
+            if QFontMetrics(f).horizontalAdvance(name) <= side:
+                break
         p.setFont(f)
         p.setPen(QColor("#1db954") if self.current else QColor("white"))
         fm = QFontMetrics(f)
@@ -2753,7 +2792,7 @@ class PlaylistShelf(QFrame):
             tracks = pl.get("tracks") if isinstance(pl.get("tracks"), dict) else pl.get("items")
             total = tracks.get("total") if isinstance(tracks, dict) else None
             out.append({"uri": pl["uri"], "name": pl.get("name", ""), "total": total,
-                        "image": _best_image(pl.get("images"), 160)})
+                        "image": _best_image(pl.get("images"), 160), "liked": bool(pl.get("liked"))})
         self.items = out
         self.count.setText(f"· {len(out)}" if out else "")
         self._rebuild()
@@ -3215,19 +3254,28 @@ class DashboardPage(QWidget):
         self.accent = color
         self.update()
 
-    def paintEvent(self, _event):
-        p = QPainter(self)
-        p.setRenderHint(ANTIALIAS)
-        p.fillRect(self.rect(), QColor("#05080c"))
+    def paintEvent(self, event):
+        # Der Farbschimmer wird nur neu berechnet, wenn sich Größe oder Farbe ändern –
+        # beim Wischen wird dann nur noch ein fertiges Bild kopiert (viel flüssiger).
         center = self.media.geometry().center()
-        glow = QRadialGradient(center.x(), center.y(), max(self.width(), self.height()) * 0.55)
-        c = QColor(self.accent)
-        c.setAlpha(70)
-        glow.setColorAt(0, c)
-        c2 = QColor(self.accent)
-        c2.setAlpha(0)
-        glow.setColorAt(1, c2)
-        p.fillRect(self.rect(), QBrush(glow))
+        key = (self.width(), self.height(), QColor(self.accent).rgba(), center.x(), center.y())
+        if getattr(self, "_bg_key", None) != key:
+            pm = QPixmap(max(1, self.width()), max(1, self.height()))
+            pm.fill(QColor("#05080c"))
+            bp = QPainter(pm)
+            glow = QRadialGradient(center.x(), center.y(), max(self.width(), self.height()) * 0.55)
+            c = QColor(self.accent)
+            c.setAlpha(70)
+            glow.setColorAt(0, c)
+            c2 = QColor(self.accent)
+            c2.setAlpha(0)
+            glow.setColorAt(1, c2)
+            bp.fillRect(pm.rect(), QBrush(glow))
+            bp.end()
+            self._bg, self._bg_key = pm, key
+        p = QPainter(self)
+        r = event.rect()
+        p.drawPixmap(r, self._bg, r)
         p.end()
 
     def resizeEvent(self, event):
@@ -3477,6 +3525,8 @@ class SwipePager(QWidget):
 
     def _cancel_press(self):
         target = self._target
+        if not alive(target):
+            return
         if isinstance(target, QAbstractButton):
             target.setDown(False)
             timer = getattr(target, "_timer", None)
@@ -3681,7 +3731,7 @@ class TileDragger(QObject):
             return
         tile, bid = self.cand
         self.cand = None
-        if not tile.isVisible():
+        if not alive(tile) or not tile.isVisible() or self.home.tiles.get(bid) is not tile:
             return
         tile.setDown(False)
         tile._timer.stop()
@@ -3732,16 +3782,21 @@ class TileDragger(QObject):
         page = self._page()
         self.target = None
         rect = None
-        if page is not None and page in self.home.app_pages:
+        if page is not None and page is self.home.extra_page:
+            self.target = ("newpage",)
+            if alive(self.home.extra_hint):
+                hint = self.home.extra_hint
+                rect = QRect(hint.mapToGlobal(QPoint(0, 0)), hint.size())
+        elif page is not None and page in self.home.app_pages:
             for bid, tile in self.home.tiles.items():
-                if bid == self.drag or not page.isAncestorOf(tile):
+                if bid == self.drag or not alive(tile) or not page.isAncestorOf(tile):
                     continue
                 g = QRect(tile.mapToGlobal(QPoint(0, 0)), tile.size())
                 if g.contains(pos):
                     self.target, rect = ("tile", bid), g
                     break
             add = getattr(self.home, "add_tile", None)
-            if self.target is None and add is not None and page.isAncestorOf(add):
+            if self.target is None and alive(add) and page.isAncestorOf(add):
                 g = QRect(add.mapToGlobal(QPoint(0, 0)), add.size())
                 if g.contains(pos):
                     self.target, rect = ("add",), g
@@ -3777,9 +3832,13 @@ class TileDragger(QObject):
         self.cancel()
         if bid is None or target is None:
             return
-        ids = [b.get("id") for b in self.home.cfg.get("buttons", [])]
+        buttons = self.home.cfg.get("buttons", [])
+        ids = [b.get("id") for b in buttons]
+        btns = {b.get("id"): b for b in buttons}
         if bid not in ids:
             return
+        flags = {i: bool(btns[i].get("newpage")) for i in ids}   # True = Kachel beginnt eine Seite
+        before = [(i, flags[i]) for i in ids]
         old = ids.index(bid)
         rest = [i for i in ids if i != bid]
         if target[0] == "tile":
@@ -3787,29 +3846,43 @@ class TileDragger(QObject):
                 return
             t_old = ids.index(target[1])
             pos = rest.index(target[1]) + (1 if old < t_old else 0)
-        elif target[0] == "add":
+        elif target[0] in ("add", "newpage"):
             pos = len(rest)
         else:
-            on_page = [b for b, t in self.home.tiles.items() if b != bid and target[1].isAncestorOf(t)]
+            on_page = [b for b, t in self.home.tiles.items()
+                       if b != bid and alive(t) and target[1].isAncestorOf(t)]
             if not on_page:
                 return
             pos = max(rest.index(b) for b in on_page if b in rest) + 1
+        # Beginnt die gezogene Kachel eine Seite, übernimmt die nächste diese Rolle
+        if flags[bid]:
+            flags[bid] = False
+            if old + 1 < len(ids):
+                flags[ids[old + 1]] = True
+        if target[0] == "tile" and old > ids.index(target[1]) and flags[target[1]]:
+            flags[target[1]] = False                     # sie nimmt den Platz am Seitenanfang ein
+            flags[bid] = True
+        if target[0] == "newpage":
+            flags[bid] = True
         new = rest[:pos] + [bid] + rest[pos:]
-        if new != ids:
-            self.home.reorder_requested.emit(new)
+        if [(i, flags[i]) for i in new] == before:
+            return
+        for i, on in flags.items():
+            if on:
+                btns[i]["newpage"] = True
+            else:
+                btns[i].pop("newpage", None)
+        self.home.reorder_requested.emit(new)
 
     def cancel(self):
         self.lift.stop()
         self.edge.stop()
         self.edge_dir = 0
         self.cand = None
-        if self.tile is not None:
-            try:
-                self.tile.setGraphicsEffect(None)
-            except RuntimeError:
-                pass
+        if alive(self.tile):
+            self.tile.setGraphicsEffect(None)
         for w in (self.ghost, self.marker):
-            if w is not None:
+            if alive(w):
                 w.hide()
                 w.deleteLater()
         self.ghost = self.marker = self.tile = None
@@ -3893,6 +3966,7 @@ class HomePage(QWidget):
         self._clock_timer.start(1000)
         self._tick()
         self.add_tile = None
+        self.extra_page = self.extra_hint = None
         self.dragger = TileDragger(self)
 
     # -- Allgemein -----------------------------------------------------------
@@ -4009,6 +4083,8 @@ class HomePage(QWidget):
 
         new_page()
         for item in items:
+            if item != "ADD" and item.get("newpage") and pages[-1]:
+                new_page()                 # diese Kachel beginnt eine eigene Seite
             size = "1x1" if item == "ADD" else str(item.get("size") or "1x1")
             try:
                 iw, ih = (int(x) for x in size.lower().split("x"))
@@ -4019,9 +4095,12 @@ class HomePage(QWidget):
                 new_page()
                 place(item, iw, ih)
 
+        if self.edit_mode and buttons:
+            pages.append([])               # leere Seite zum Hinziehen
         self.dragger.cancel()
         self.tiles = {}
         self.add_tile = None
+        self.extra_page = self.extra_hint = None
         widgets = []
         for placed in pages:
             page = QWidget()
@@ -4045,6 +4124,14 @@ class HomePage(QWidget):
                     tile.held.connect(lambda b=item: self.tile_held.emit(b))
                     self.tiles[item.get("id")] = tile
                 grid.addWidget(tile, r, c, ih, iw)
+            if not placed:
+                hint = plain_label("＋  Neue Seite\nKachel hierher ziehen",
+                                   "font-size: 20px; font-weight: 600; color: rgba(255,255,255,140);"
+                                   " border: 3px dashed rgba(255,255,255,70); border-radius: 18px;")
+                hint.setAlignment(ALIGN_CENTER)
+                grid.addWidget(hint, 0, 0, rows, cols)
+                used = [[True] * cols for _ in range(rows)]
+                self.extra_page, self.extra_hint = page, hint
             for r in range(rows):
                 for c in range(cols):
                     if not used[r][c]:
@@ -4750,8 +4837,17 @@ class SpotifyClient(QObject):
         self.api("PUT", "/me/player", body={"device_ids": [device_id], "play": True}, callback=self._soon)
 
     def load_playlists(self):
-        """Alle eigenen und gefolgten Playlists holen (seitenweise, höchstens 200)."""
+        """Lieblingssongs + alle eigenen und gefolgten Playlists (seitenweise, höchstens 200)."""
         collected = []
+
+        def emit():
+            items = list(collected)
+            uid = getattr(self, "user_id", "")
+            if uid:
+                # „Lieblingssongs“ sind bei Spotify keine Playlist, lassen sich aber so abspielen
+                items.insert(0, {"uri": f"spotify:user:{uid}:collection", "name": "Lieblingssongs",
+                                 "liked": True, "images": []})
+            self.playlists_changed.emit(items)
 
         def got(js):
             js = js if isinstance(js, dict) else {}
@@ -4760,9 +4856,17 @@ class SpotifyClient(QObject):
             if nxt.startswith(SPOTIFY_API + "/") and len(collected) < 200:
                 self.api("GET", nxt[len(SPOTIFY_API):], None, callback=got)
             else:
-                self.playlists_changed.emit(collected)
+                emit()
 
-        self.api("GET", "/me/playlists", {"limit": 50}, callback=got)
+        def start(_js=None):
+            if isinstance(_js, dict) and _js.get("id"):
+                self.user_id = str(_js["id"])
+            self.api("GET", "/me/playlists", {"limit": 50}, callback=got)
+
+        if getattr(self, "user_id", ""):
+            start()
+        else:
+            self.api("GET", "/me", None, callback=start)
 
     def play_context(self, uri):
         params = None
@@ -6392,8 +6496,11 @@ class WidgetHub(QObject):
         proc.finished.connect(finished)
         proc.errorOccurred.connect(failed)
         proc.start("docker", ["ps", "-a", "--format", "{{json .}}"])
-        QTimer.singleShot(20000, lambda: key in self._busy and proc.state() != NOT_RUNNING
-                          and proc.kill())
+        # Zeitlimit hängt am Prozess: wird er gelöscht, verschwindet auch das Zeitlimit
+        limit = QTimer(proc)
+        limit.setSingleShot(True)
+        limit.timeout.connect(lambda: alive(proc) and proc.state() != NOT_RUNNING and proc.kill())
+        limit.start(20000)
 
     def _show_docker(self, target):
         info = self.docker.get(target, {})
@@ -8125,11 +8232,43 @@ def _wipe_and_protect_web_data():
                 pass
 
 
+ERROR_LOG = os.path.join(CACHE_DIR, "fehler.log")
+CRASH_LOG = os.path.join(CACHE_DIR, "absturz.log")
+
+
+def install_error_log():
+    """Unerwartete Fehler aufschreiben statt die App zu beenden (PyQt beendet sonst sofort)."""
+    try:
+        private_dir(CACHE_DIR)
+    except OSError:
+        pass
+    try:
+        import faulthandler
+        crash = open(CRASH_LOG, "a", encoding="utf-8")    # bleibt offen: für harte Abstürze
+        faulthandler.enable(crash)
+    except (OSError, ImportError, RuntimeError):
+        pass
+
+    def hook(etype, value, tb):
+        text = "".join(traceback.format_exception(etype, value, tb))
+        sys.stderr.write(text)
+        try:
+            if os.path.isfile(ERROR_LOG) and os.path.getsize(ERROR_LOG) > 512 * 1024:
+                os.replace(ERROR_LOG, ERROR_LOG + ".alt")
+            with open(ERROR_LOG, "a", encoding="utf-8") as f:
+                f.write(f"--- {datetime.now():%Y-%m-%d %H:%M:%S} · TouchDeck {__version__}\n{text}\n")
+        except OSError:
+            pass
+
+    sys.excepthook = hook
+
+
 def main():
     if hasattr(os, "geteuid") and os.geteuid() == 0 and "--allow-root" not in sys.argv:
         sys.stderr.write("TouchDeck bitte als normaler Benutzer starten, nicht als root/mit sudo.\n"
                          "(Als root wäre der Schutz des eingebauten Browsers abgeschaltet.)\n")
         sys.exit(1)
+    install_error_log()
     windowed = "--windowed" in sys.argv
     QApplication.setAttribute(AA_SHARE_GL)
     app = QApplication(sys.argv)

@@ -36,11 +36,11 @@ Die Startseite zeigt wie [PhoneBox](https://github.com/ersinkoc/phonebox) Uhr, W
 
 Kacheln gibt es in vier Größen: **1×1, 2×1, 1×2, 2×2**. Neue Widgets findest du im Editor unter „📋 Vorlagen“ → „🧩 Widgets“.
 
-**Kacheln verschieben:** Oben auf **✎ Bearbeiten** tippen, dann eine Kachel **kurz halten** – sie hebt sich an – und an die neue Stelle **ziehen**. Das blaue Feld zeigt, wo sie landet. Zum Umblättern die Kachel kurz an den linken oder rechten Rand halten. Auf einer freien Fläche losgelassen, kommt sie ans Ende dieser Seite. Kurz antippen öffnet wie bisher den Editor.
+**Kacheln verschieben:** Oben auf **✎ Bearbeiten** tippen, dann eine Kachel **kurz halten** – sie hebt sich an – und an die neue Stelle **ziehen**. Das blaue Feld zeigt, wo sie landet. Zum Umblättern die Kachel kurz an den linken oder rechten Rand halten. Auf einer freien Fläche losgelassen, kommt sie ans Ende dieser Seite. Im Bearbeiten-Modus gibt es hinten immer eine **leere Seite** – zieh eine Kachel dorthin, und es entsteht eine neue Seite, die auch bleibt. Kurz antippen öffnet wie bisher den Editor.
 
 - **🌐 Webseiten in der App:** Portainer, Proxmox, Home Assistant, NAS und so weiter öffnen sich im Vollbild in TouchDeck. Oben gibt es Start, Zurück, Vor und Neu laden. Logins bleiben gespeichert, bis zu 4 Seiten bleiben im Hintergrund offen.
 - **🚀 Programme:** startet Programme auf dem Pi, zum Beispiel Terminal, Dateimanager oder VLC.
-- **🎵 Spotify-Seite:** großes Albumcover, Hintergrund in der Farbe des Covers, Titel, Fortschritt, ⏮ ⏯ ⏭, Zufall, Wiederholen (grün, wenn an), Lautstärke und die Wahl des Wiedergabegeräts (z. B. Raspotify, Handy, PC). Unten klappt **„Meine Playlists“** alle deine Playlists mit Cover auf (bis zu 200, die laufende ist grün markiert). Läuft über die offizielle Spotify-Schnittstelle und braucht Premium (siehe unten).
+- **🎵 Spotify-Seite:** großes Albumcover, Hintergrund in der Farbe des Covers, Titel, Fortschritt, ⏮ ⏯ ⏭, Zufall, Wiederholen (grün, wenn an), Lautstärke und die Wahl des Wiedergabegeräts (z. B. Raspotify, Handy, PC). Unten klappt **„Meine Playlists“** deine **Lieblingssongs** und alle Playlists mit Cover auf (bis zu 200, die laufende ist grün markiert). Läuft über die offizielle Spotify-Schnittstelle und braucht Premium (siehe unten).
 - **🎶 Musik-Leiste:** Solange Musik läuft (Spotify, YouTube, VLC …), zeigen die App-Seiten unten Interpret und Titel mit ⏮ ⏯ ⏭ an.
 - **⚡ Befehle:** führt Befehle aus, zum Beispiel `docker restart portainer`, und zeigt das Ergebnis kurz an. Auf Wunsch kommt vorher eine Sicherheitsabfrage.
 - **📋 Vorlagen:**
@@ -127,6 +127,10 @@ Für die Tagessäulen braucht EarnWatch den Stand vom 21.12.2026 oder neuer (`su
 Das neue Widget landet als 2×1-Kachel **oben auf der ersten App-Seite** (ein Wisch von der Startseite). Es fragt jede Minute neu ab, solange TouchDeck zu sehen ist. **Antippen öffnet EarnWatch selbst** im Vollbild in TouchDeck (nur die Adresse, ohne Schlüssel). Beim ersten Mal meldest du dich mit Benutzer, Passwort und 2FA-Code an – die Anmeldung bleibt gespeichert. Lange drücken bearbeitet das Widget.
 
 **Sicherheit:** Der Schlüssel geht nur an Adressen im Heimnetz oder im Tailscale-Netz, nie ins Internet. Das eigene Zertifikat von EarnWatch wird nur dort akzeptiert.
+
+## Wenn etwas hakt
+
+Unerwartete Fehler beenden TouchDeck nicht mehr, sondern landen in `~/.cache/touchdeck/fehler.log`. Stürzt TouchDeck trotzdem einmal ganz ab, steht der Grund in `~/.cache/touchdeck/absturz.log`. Beide Dateien helfen bei der Fehlersuche.
 
 ## Tailscale
 
