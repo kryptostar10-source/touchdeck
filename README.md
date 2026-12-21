@@ -32,6 +32,7 @@ Die Startseite zeigt wie [PhoneBox](https://github.com/ersinkoc/phonebox) Uhr, W
 | ⏱ **Timer** | Countdown, z. B. Pomodoro 25 min | starten / stoppen |
 | 🖨️ **Bambu-Drucker** | Fortschritt, Restzeit, Düse und Bett | Druckerseite mit Pause, Abbrechen, Licht |
 | 🔗 **Tailscale** | wie viele deiner Geräte online sind und die Tailscale-IP des Pi – rot, wenn getrennt | Tailscale-Seite (siehe unten) |
+| 📈 **EarnWatch** | EarnWatch im Kleinformat: Guthaben gesamt, Einnahmen heute, Geräte online und die Tagessäulen der letzten Wochen – Hinweis bei Fehlern | öffnet EarnWatch in TouchDeck (siehe unten) |
 
 Kacheln gibt es in vier Größen: **1×1, 2×1, 1×2, 2×2**. Neue Widgets findest du im Editor unter „📋 Vorlagen“ → „🧩 Widgets“.
 
@@ -107,6 +108,21 @@ Danach zeigt der Button immer direkt dein PhoneBox. Das Layout, die Widgets und 
 **Einen anderen Rechner zeigen** (z. B. deinen Windows-PC): PhoneBox dort installieren, Browser panel einschalten, in TouchDeck einen neuen Button mit der Adresse `https://<PC-Adresse>:8766/panel/` und Haken bei **Vollbild** anlegen, dann wie oben koppeln.
 
 **Sicherheit:** Das Browser-Panel nutzt den Port 8766 im Heimnetz. Nur Geräte, die du mit einem Code gekoppelt hast, kommen an die Daten. Unter **Revoke** in den PhoneBox-Einstellungen entfernst du ein Gerät wieder.
+
+## EarnWatch
+
+Das Widget sieht aus wie die hellgrüne Guthaben-Karte aus [EarnWatch](https://github.com/kryptostar10-source/earnwatch): Guthaben gesamt in groß, daneben die Einnahmen von heute und darunter die Tagessäulen (heute ganz rechts). Es liest nur, über die Widget-Schnittstelle von EarnWatch (dieselbe wie fürs iPhone-Widget). TouchDeck bekommt dabei nur zusammengefasste Zahlen, keine Zugangsdaten.
+
+1. In EarnWatch: **Einstellungen → iPhone-Widget → Widget einrichten** und den Schlüssel (`ew_…`) kopieren.
+   ⚠️ EarnWatch kennt **einen** Widget-Schlüssel. Hast du das iPhone-Widget schon, nimm dessen Schlüssel – ein neuer Schlüssel schaltet den alten ab.
+2. In TouchDeck: **✏️ → ＋ → 📋 Vorlagen → 🧩 Widgets → EarnWatch**.
+3. Als Ziel `Adresse Schlüssel` eintragen, am besten mit der **Tailscale-Adresse** von EarnWatch, zum Beispiel `https://earnwatch.tail1234.ts.net ew_…` (die zeigt das EarnWatch-Installationsskript am Ende an). Die Adresse im Heimnetz geht auch, z. B. `https://192.168.2.147 ew_…`.
+
+Für die Tagessäulen braucht EarnWatch den Stand vom 21.12.2026 oder neuer (`sudo bash /opt/earnwatch/update.sh`). Ältere Versionen zeigen die Zahlen ohne Säulen.
+
+Das neue Widget landet als 2×1-Kachel **oben auf der ersten App-Seite** (ein Wisch von der Startseite). Es fragt jede Minute neu ab, solange TouchDeck zu sehen ist. **Antippen öffnet EarnWatch selbst** im Vollbild in TouchDeck (nur die Adresse, ohne Schlüssel). Beim ersten Mal meldest du dich mit Benutzer, Passwort und 2FA-Code an – die Anmeldung bleibt gespeichert. Lange drücken bearbeitet das Widget.
+
+**Sicherheit:** Der Schlüssel geht nur an Adressen im Heimnetz oder im Tailscale-Netz, nie ins Internet. Das eigene Zertifikat von EarnWatch wird nur dort akzeptiert.
 
 ## Tailscale
 

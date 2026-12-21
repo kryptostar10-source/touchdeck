@@ -41,7 +41,7 @@ import uuid
 from datetime import datetime, timezone
 from urllib.parse import parse_qs, urlencode, urlparse
 
-__version__ = "3.1.0"
+__version__ = "3.2.0"
 
 # Touch-Gesten (Wischen/Zoomen) in Webseiten erlauben
 _flags = os.environ.get("QTWEBENGINE_CHROMIUM_FLAGS", "")
@@ -242,15 +242,17 @@ TYPE_IMAGES = {"web": "builtin:web", "app": "builtin:application", "cmd": "built
                "spotify": "logo-spotify.png", "stats": "builtin:chip", "clock": "",
                "weather": "", "check": "builtin:server", "docker": "logo-docker.png",
                "timer": "builtin:clock-outline", "printer": "logo-bambu-lab.png",
-               "tailscale": "logo-tailscale-light.png"}
+               "tailscale": "logo-tailscale-light.png", "earnwatch": "builtin:earnwatch"}
 
 TYPES = [("web", "🌐 Webseite"), ("app", "🚀 Programm"), ("cmd", "⚡ Befehl"),
          ("spotify", "🎵 Spotify"), ("stats", "📊 Pi-Status"), ("clock", "🕒 Uhr"),
          ("weather", "🌤 Wetter"), ("check", "🟢 Erreichbar?"), ("docker", "🐳 Docker"),
-         ("timer", "⏱ Timer"), ("printer", "🖨️ Bambu-Drucker"), ("tailscale", "🔗 Tailscale")]
+         ("timer", "⏱ Timer"), ("printer", "🖨️ Bambu-Drucker"), ("tailscale", "🔗 Tailscale"),
+         ("earnwatch", "📈 EarnWatch")]
 TYPE_NAMES = dict(TYPES)
 NO_TARGET_TYPES = {"spotify", "stats", "clock", "tailscale"}      # brauchen kein Ziel
-WIDGET_TYPES = {"stats", "clock", "weather", "check", "docker", "timer", "printer", "tailscale"}
+WIDGET_TYPES = {"stats", "clock", "weather", "check", "docker", "timer", "printer", "tailscale",
+                "earnwatch"}
 SIZES = ["1x1", "2x1", "1x2", "2x2"]
 WEATHER_GEO = os.environ.get("TOUCHDECK_WEATHER_GEO", "https://geocoding-api.open-meteo.com/v1/search")
 WEATHER_API = os.environ.get("TOUCHDECK_WEATHER_API", "https://api.open-meteo.com/v1/forecast")
@@ -279,6 +281,7 @@ PLACEHOLDERS = {
     "timer": "Minuten, z. B. 25",
     "printer": "IP Seriennummer Zugangscode, z. B. 192.168.2.60 03919C123456789 12345678",
     "tailscale": "– nicht nötig, zeigt deine Tailscale-Geräte –",
+    "earnwatch": "Adresse Schlüssel, z. B. https://earnwatch.tail1234.ts.net ew_…",
     "web": "Adresse, z. B. http://192.168.2.147:9003",
     "app": "Programm, z. B. lxterminal",
     "cmd": "Befehl, z. B. docker restart portainer",
@@ -1045,6 +1048,184 @@ class Tile(QPushButton):
             self.tapped.emit()
 
 
+class EarnTile(Tile):
+    """EarnWatch im Kleinformat: die hellgrüne Guthaben-Karte mit Gesamtguthaben und Tagessäulen."""
+
+    INK = QColor(10, 13, 17)
+
+    def __init__(self, icon, name, color, image="", edit_mode=False, parent=None):
+        super().__init__(icon, name, color, image, edit_mode, parent)
+        for lbl in (self.icon_lbl, self.name_lbl, self.sub_lbl):
+            lbl.hide()
+        self.data = None
+        self.status = ""
+
+    def _restyle(self):
+        self.setStyleSheet("QPushButton { background: transparent; border: none; }")
+        self.update()
+
+    def set_live(self, main, sub="", alert=None, icon_text=None):
+        self.live = True
+        self.status = sub
+        if alert is not None:
+            self.alert = alert
+        self.update()
+
+    def set_earn(self, data):
+        self.data = data
+        self.update()
+
+    def resizeEvent(self, event):
+        QPushButton.resizeEvent(self, event)
+
+    def _font(self, px, weight=700):
+        f = QFont(self.font())
+        f.setPixelSize(max(9, int(px)))
+        f.setBold(weight >= 600)
+        try:
+            f.setLetterSpacing(_enum(QFont, "SpacingType", "PercentageSpacing"), 97 if px > 24 else 100)
+        except (AttributeError, TypeError):
+            pass
+        return f
+
+    def paintEvent(self, _event):
+        p = QPainter(self)
+        p.setRenderHint(ANTIALIAS)
+        w, h = self.width(), self.height()
+        path = QPainterPath()
+        path.addRoundedRect(1, 1, w - 2, h - 2, 16, 16)
+        grad = QLinearGradient(0, 0, w, h)
+        grad.setColorAt(0.0, QColor(220, 255, 140))
+        grad.setColorAt(0.45, QColor(200, 245, 90))
+        grad.setColorAt(1.0, QColor(150, 220, 60))
+        p.fillPath(path, QBrush(grad))
+        shine = QLinearGradient(0, 0, 0, h * 0.4)
+        shine.setColorAt(0, QColor(255, 255, 255, 110))
+        shine.setColorAt(1, QColor(255, 255, 255, 0))
+        p.fillPath(path, QBrush(shine))
+        if self.isDown():
+            p.fillPath(path, QColor(0, 0, 0, 40))
+        if self.edit_mode:
+            pen = QPen(QColor(255, 255, 255, 220))
+            pen.setWidth(3)
+            pen.setStyle(_enum(Qt, "PenStyle", "DashLine"))
+            p.setPen(pen)
+            p.drawPath(path)
+
+        pad = max(10, int(min(w, h) * 0.09))
+        x0, x1 = pad, w - pad
+        left = _enum(Qt, "AlignmentFlag", "AlignLeft") | _enum(Qt, "AlignmentFlag", "AlignVCenter")
+        right = _enum(Qt, "AlignmentFlag", "AlignRight") | _enum(Qt, "AlignmentFlag", "AlignVCenter")
+        d = self.data or {}
+
+        # Kopfzeile: „Guthaben gesamt“ links, Hinweis-Pille rechts
+        top_h = max(14, min(26, int(h * 0.13)))
+        elide = _enum(Qt, "TextElideMode", "ElideRight")
+        if self.alert and self.status:
+            tag = self.status.split(" · ")[-1] if d else "offline"
+        elif d.get("devices_total"):
+            tag = f"{d.get('devices_online', 0)} / {d['devices_total']} online"
+        else:
+            tag = ""
+        tw = 0
+        if tag:
+            tf = self._font(top_h * 0.7, 600)
+            p.setFont(tf)
+            tw = min(QFontMetrics(tf).horizontalAdvance(tag) + top_h, int((x1 - x0) * 0.55))
+            rect = QRect(x1 - tw, pad, tw, top_h)
+            pill = QPainterPath()
+            pill.addRoundedRect(rect.x(), rect.y(), rect.width(), rect.height(), top_h / 2, top_h / 2)
+            p.fillPath(pill, QColor(185, 28, 28, 230) if self.alert else QColor(10, 13, 17, 28))
+            p.setPen(QColor("white") if self.alert else self.INK)
+            p.drawText(rect, ALIGN_CENTER, QFontMetrics(tf).elidedText(tag, elide, tw - top_h // 2))
+        # EarnWatch-Logo (grünes Quadrat mit Pfeil) – auf der hellgrünen Karte dunkel
+        ls = top_h
+        logo = QPainterPath()
+        logo.addRoundedRect(x0, pad, ls, ls, ls * 0.27, ls * 0.27)
+        p.fillPath(logo, self.INK)
+        arrow = QPainterPath()
+        pts = [(7, 21), (13, 15), (17, 19), (25, 10)]
+        for i, (ax, ay) in enumerate(pts):
+            px, py = x0 + ls * ax / 32, pad + ls * ay / 32
+            arrow.moveTo(px, py) if i == 0 else arrow.lineTo(px, py)
+        apen = QPen(QColor(200, 245, 90))
+        apen.setWidthF(max(1.5, ls * 3 / 32))
+        apen.setCapStyle(_enum(Qt, "PenCapStyle", "RoundCap"))
+        apen.setJoinStyle(_enum(Qt, "PenJoinStyle", "RoundJoin"))
+        p.setPen(apen)
+        p.drawPath(arrow)
+        x_title = x0 + ls + max(5, int(ls * 0.35))
+
+        hf = self._font(top_h * 0.8, 600)
+        room = x1 - x_title - tw - (8 if tw else 0)
+        fm = QFontMetrics(hf)
+        title = next((t for t in ("Guthaben gesamt", "Guthaben") if fm.horizontalAdvance(t) <= room), "")
+        p.setFont(hf)
+        p.setPen(self.INK)
+        p.drawText(QRect(x_title, pad, room, top_h), left, fm.elidedText(title, elide, room))
+
+        # Große Zahl (Gesamtguthaben) + heute
+        big_y = pad + top_h + max(2, int(h * 0.03))
+        big_h = max(22, int(h * (0.30 if h < 220 else 0.22)))
+        if d:
+            big = str(d.get("balance_fmt", "–"))
+            week = f"+{d.get('today_fmt', '–')} heute"
+        else:
+            big, week = "–", ""
+        p.setPen(self.INK)
+        bf = self._font(big_h)
+        while QFontMetrics(bf).horizontalAdvance(big) > (x1 - x0) * (0.62 if week and w > 1.6 * h else 1.0) \
+                and bf.pixelSize() > 14:
+            bf.setPixelSize(bf.pixelSize() - 2)
+        p.setFont(bf)
+        p.drawText(QRect(x0, big_y, x1 - x0, big_h), left, big)
+        if week and w > 1.6 * h:
+            p.setFont(self._font(big_h * 0.36, 600))
+            ink = QColor(self.INK)
+            ink.setAlpha(170)
+            p.setPen(ink)
+            p.drawText(QRect(x0, big_y, x1 - x0, big_h), right, week)
+
+        line_h = 0
+        if week and w <= 1.6 * h and h >= 200:
+            line_h = max(14, int(big_h * 0.4))
+            p.setFont(self._font(line_h * 0.9, 600))
+            ink = QColor(self.INK)
+            ink.setAlpha(170)
+            p.setPen(ink)
+            lf = self._font(line_h * 0.75, 600)
+            p.setFont(lf)
+            p.drawText(QRect(x0, big_y + big_h, x1 - x0, line_h), left, QFontMetrics(lf).elidedText(
+                f"{week} · Woche {d.get('week_fmt', '–')}", elide, x1 - x0))
+
+        # Tagessäulen (letzte Tage, heute rechts)
+        chart_top = big_y + big_h + line_h + max(4, int(h * 0.05))
+        chart_h = h - pad - chart_top
+        days = [float(v or 0) for v in (d.get("days") or []) if isinstance(v, (int, float))]
+        if chart_h >= 10:
+            if days:
+                gap = 3 if w > 200 else 2
+                n = max(7, min(len(days), int((x1 - x0 + gap) / (5 + gap))))
+                vals = days[-n:]
+                vmax = max(vals) if max(vals) > 0 else 1
+                bw = (x1 - x0 - gap * (len(vals) - 1)) / len(vals)
+                for i, v in enumerate(vals):
+                    bh = max(3.0, chart_h * v / vmax)
+                    col = QColor(10, 13, 17, 200 if i < len(vals) - 1 else 255)
+                    bar = QPainterPath()
+                    bar.addRoundedRect(x0 + i * (bw + gap), chart_top + chart_h - bh, bw, bh, 2, 2)
+                    p.fillPath(bar, col)
+            else:
+                p.setFont(self._font(max(11, chart_h * 0.3), 500))
+                ink = QColor(self.INK)
+                ink.setAlpha(150)
+                p.setPen(ink)
+                msg = self.status if (self.alert or not d) else "Graph: EarnWatch aktualisieren"
+                p.drawText(QRect(x0, chart_top, x1 - x0, chart_h), left | _enum(Qt, "TextFlag", "TextWordWrap"),
+                           msg or "lädt …")
+        p.end()
+
+
 # ---------------------------------------------------------------------------
 # Bildschirmtastatur
 # ---------------------------------------------------------------------------
@@ -1611,6 +1792,8 @@ class EditorPage(QWidget):
         ("Pomodoro 25 min", "timer", "25", "1x1", "#be123c", "builtin:clock-outline"),
         ("Bambu Lab A1", "printer", "IP-ADRESSE SERIENNUMMER ZUGANGSCODE", "2x1", "#0f766e",
          "logo-bambu-lab.png"),
+        ("EarnWatch", "earnwatch", "https://earnwatch.DEIN-TAILNET.ts.net SCHLÜSSEL", "2x1", "#15803d",
+         "builtin:earnwatch"),
     ]
 
     def _choose_widget(self, index):
@@ -1638,6 +1821,9 @@ class EditorPage(QWidget):
             if typ == "printer":
                 self.target_edit.setSelection(0, len(target))
                 self.window().toast("IP, Seriennummer und Zugangscode des Druckers eintragen")
+            if typ == "earnwatch":
+                self.target_edit.setSelection(0, len(target))
+                self.window().toast("Tailscale-Adresse von EarnWatch und den Widget-Schlüssel (ew_…) eintragen")
         else:
             self.kb.target = self.name_edit
 
@@ -1843,6 +2029,10 @@ class EditorPage(QWidget):
             return
         if self.typ == "printer" and not parse_printer_target(target):
             self.window().toast("Drucker: „IP Seriennummer Zugangscode“ (IP aus dem Heimnetz) eintragen")
+            return
+        if self.typ == "earnwatch" and IP_PLACEHOLDER not in target and not parse_earnwatch_target(target):
+            self.window().toast("EarnWatch: „Adresse Schlüssel“ eintragen – Adresse aus dem Heimnetz "
+                                "oder Tailscale, Schlüssel beginnt mit ew_")
             return
         if self.typ == "docker" and not target:
             target = ""
@@ -3132,8 +3322,9 @@ class HomePage(QWidget):
                     tile = Tile("＋", "Neu", "#334155", edit_mode=True)
                     tile.tapped.connect(self.add_requested.emit)
                 else:
-                    tile = Tile(item.get("icon"), item.get("name", ""), item.get("color"),
-                                image=item.get("image", ""), edit_mode=self.edit_mode)
+                    cls = EarnTile if item.get("type") == "earnwatch" else Tile
+                    tile = cls(item.get("icon"), item.get("name", ""), item.get("color"),
+                               image=item.get("image", ""), edit_mode=self.edit_mode)
                     tile.tapped.connect(lambda b=item: self.tile_tapped.emit(b))
                     tile.held.connect(lambda b=item: self.tile_held.emit(b))
                     self.tiles[item.get("id")] = tile
@@ -4634,6 +4825,25 @@ def parse_printer_target(target):
     return ip, serial.upper(), code
 
 
+def parse_earnwatch_target(target):
+    """„Adresse Widget-Schlüssel“ zerlegen und prüfen. Gibt (Basis-URL, Schlüssel) oder None."""
+    parts = (target or "").split()
+    if len(parts) != 2:
+        return None
+    addr, key = parts
+    if "://" not in addr:
+        addr = "https://" + addr
+    url = QUrl(addr)
+    if url.scheme() not in ("http", "https") or not url.host():
+        return None
+    if not is_local_host(url.host()):
+        return None   # Schlüssel niemals ins Internet schicken
+    if not re.fullmatch(r"ew_[A-Za-z0-9_-]{20,120}", key):
+        return None
+    base = f"{url.scheme()}://{url.authority()}"
+    return base, key
+
+
 class BambuPrinter(QObject):
     """Verbindung zu einem Bambu-Lab-Drucker im Heimnetz (lokaler MQTT, Port 8883)."""
     changed = pyqtSignal()
@@ -5095,6 +5305,8 @@ class WidgetHub(QObject):
         self.printers = {}
         self.docker = {}
         self.weather_time = {}
+        self.earn_time = {}
+        self.earn = {}
         self.geo = {}
         self.visible = False
         self._busy = set()
@@ -5122,6 +5334,8 @@ class WidgetHub(QObject):
         tile = self.win.home.tiles.get(bid)
         if tile is not None:
             tile.set_live(main, sub, alert, icon)
+            if hasattr(tile, "set_earn"):
+                tile.set_earn(self.earn.get(bid))
 
     def reapply(self):
         for btn in self.win.cfg.get("buttons", []):
@@ -5135,6 +5349,8 @@ class WidgetHub(QObject):
                 tile.set_live(btn.get("name", ""), "…")
             else:
                 tile.set_live(*value)
+            if hasattr(tile, "set_earn"):
+                tile.set_earn(self.earn.get(btn.get("id")))
         self._tick_fast(force=True)
 
     def set_visible(self, on):
@@ -5175,6 +5391,7 @@ class WidgetHub(QObject):
             if bid not in known:
                 del self.values[bid]
         self.weather_time.clear()
+        self.earn_time.clear()
         if self.buttons("tailscale"):
             self._show_tailscale(self.win.tailscale.status)
         if self.visible:
@@ -5208,6 +5425,9 @@ class WidgetHub(QObject):
         for btn in self.buttons("weather"):
             if time.time() - self.weather_time.get(btn["id"], 0) > 600:
                 self.refresh_weather(btn)
+        for btn in self.buttons("earnwatch"):
+            if time.time() - self.earn_time.get(btn["id"], 0) > 55:
+                self.refresh_earnwatch(btn)
 
     # -- Tailscale ---------------------------------------------------------
 
@@ -5524,6 +5744,86 @@ class WidgetHub(QObject):
                 self.win.toast(f"{icon} {place}: {temp:.0f}°, {text}" +
                                (" · " + " · ".join(extra) if extra else ""))
         reply.finished.connect(done)
+
+    # -- EarnWatch -----------------------------------------------------------
+
+    def refresh_earnwatch(self, btn, announce=False):
+        """Holt die zusammengefassten Zahlen über die Nur-Lese-Schnittstelle /api/widget."""
+        bid = btn["id"]
+        key = "earn:" + bid
+        parsed = parse_earnwatch_target(btn.get("target"))
+        if not parsed:
+            self.set(bid, btn.get("name", "EarnWatch"), "Ziel: Adresse Schlüssel", alert=True)
+            return
+        if key in self._busy:
+            return
+        self._busy.add(key)
+        self.earn_time[bid] = time.time()
+        base, token = parsed
+        req = QNetworkRequest(QUrl(base + "/api/widget"))
+        req.setRawHeader(b"Authorization", b"Bearer " + token.encode())
+        req.setRawHeader(b"Accept", b"application/json")
+        reply = self.nam.get(req)
+        host = QUrl(base).host()
+        # EarnWatch nutzt im Heimnetz ein eigenes Zertifikat (Caddy „tls internal“)
+        reply.sslErrors.connect(lambda _e, r=reply: is_local_host(host) and r.ignoreSslErrors())
+        state = {"done": False}
+
+        def done(r=reply):
+            if state["done"]:
+                return
+            state["done"] = True
+            self._busy.discard(key)
+            status = r.attribute(HTTP_STATUS_ATTR)
+            data = bytes(r.readAll())
+            r.deleteLater()
+            name = btn.get("name", "EarnWatch")
+            if status == 401:
+                self.set(bid, name, "Schlüssel ungültig – neu eintragen", alert=True)
+                return
+            if status == 429:
+                self.set(bid, name, "zu viele Versuche – kurz warten", alert=True)
+                return
+            try:
+                d = json.loads(data.decode("utf-8"))
+                today = str(d["today_fmt"])
+            except (ValueError, KeyError, TypeError, AttributeError):
+                old = self.earn.get(bid)
+                if old:
+                    self.set(bid, old["today_fmt"], "⚠ EarnWatch nicht erreichbar", alert=True)
+                else:
+                    self.set(bid, name, "✗ EarnWatch nicht erreichbar", alert=True)
+                return
+            self.earn[bid] = d
+            parts = [f"Woche {d.get('week_fmt', '–')}", f"Monat {d.get('month_fmt', '–')}"]
+            if d.get("devices_total"):
+                parts.append(f"🖥 {d.get('devices_online', 0)}/{d['devices_total']}")
+            errors = int(d.get("errors") or 0)
+            updated = int(d.get("updated") or 0)
+            stale = updated and time.time() - updated > 3 * 3600
+            if errors:
+                parts.append(f"⚠ {errors} Fehler")
+            elif stale:
+                parts.append("⚠ Daten alt")
+            self.set(bid, f"{today} heute", " · ".join(parts), alert=bool(errors or stale))
+            if announce:
+                self.win.toast(self.earnwatch_text(bid))
+
+        reply.finished.connect(done)
+        QTimer.singleShot(8000, lambda r=reply: (not state["done"]) and r.abort())
+
+    def earnwatch_text(self, bid):
+        d = self.earn.get(bid)
+        if not d:
+            return "📈 EarnWatch: noch keine Daten"
+        text = (f"📈 Heute {d.get('today_fmt')} · Woche {d.get('week_fmt')} · Monat {d.get('month_fmt')}"
+                f" · Guthaben {d.get('balance_fmt')}")
+        top = d.get("top") or []
+        if top:
+            text += " · " + ", ".join(f"{t.get('name')} {t.get('today_fmt')}" for t in top[:3])
+        if d.get("streak"):
+            text += f" · 🔥 {d['streak']} Tage"
+        return text
 
     # -- Timer ---------------------------------------------------------------
 
@@ -6798,6 +7098,8 @@ class MainWindow(QMainWindow):
             self.stack.setCurrentWidget(self.printer_page)
         elif typ == "tailscale":
             self.open_tailscale()
+        elif typ == "earnwatch":
+            self.open_earnwatch(btn)
         elif typ == "app":
             self.launch_app(btn)
         elif typ == "cmd":
@@ -6806,6 +7108,18 @@ class MainWindow(QMainWindow):
                                  lambda b=btn: self.run_cmd(b), danger=True)
             else:
                 self.run_cmd(btn)
+
+    def open_earnwatch(self, btn):
+        """EarnWatch selbst in TouchDeck öffnen – nur die Adresse, der Widget-Schlüssel bleibt draußen."""
+        parsed = parse_earnwatch_target(btn.get("target"))
+        if not parsed:
+            self.toast("EarnWatch: lange drücken und „Adresse Schlüssel“ eintragen")
+            return
+        self.hub.refresh_earnwatch(btn)
+        page = dict(btn, type="web", target=parsed[0] + "/", kiosk=False)
+        self.web.open(page)
+        if self.web.current:
+            self.stack.setCurrentWidget(self.web)
 
     def open_tailscale(self):
         self.tailscale_page.open()
@@ -6935,6 +7249,8 @@ class MainWindow(QMainWindow):
         idx = self._index(data["id"])
         if idx >= 0:
             self.cfg["buttons"][idx] = data
+        elif data.get("type") == "earnwatch":
+            self.cfg["buttons"].insert(0, data)   # neu: oben auf die erste App-Seite (Seite 2)
         else:
             self.cfg["buttons"].append(data)
         self.web.drop(data["id"])  # geänderte Adresse beim nächsten Öffnen neu laden
