@@ -60,8 +60,10 @@
   }
 
   function fromState(st) {
+    const d = st.display || {};
     return {buttons: st.buttons.map((b) => Object.assign({}, b)), theme: Object.assign({}, st.theme),
-            dashboard: Object.assign({}, st.dashboard), settings: JSON.parse(JSON.stringify(st.settings))};
+            dashboard: Object.assign({}, st.dashboard), settings: JSON.parse(JSON.stringify(st.settings)),
+            display: {screen: d.screen || "auto", scale: d.scale || 0, fullscreen: !!d.fullscreen}};
   }
 
   // Änderung mit Rückgängig (ganze Ansicht neu)
@@ -628,7 +630,7 @@
         return h("button", {cls: cur === k ? "on" : "", attrs: {type: "button", title: n}, on: {click: () => change(() => { b.image = k; })}}, imgNode(k, "", "?"));
       })));
     } else if (imgTab === "own") {
-      if (!S.own_images.length) out.push(h("div", {cls: "hint", text: "Noch keine eigenen Bilder. Lege PNG- oder SVG-Dateien am Pi in ~/.config/touchdeck/icons ab."}));
+      if (!S.own_images.length) out.push(h("div", {cls: "hint", text: "Noch keine eigenen Bilder. Lege PNG- oder SVG-Dateien im Ordner „icons“ der TouchDeck-Einstellungen ab."}));
       else out.push(h("div", {cls: "icons"}, S.own_images.map((n) => h("button", {cls: cur === n ? "on" : "", attrs: {type: "button", title: n}, on: {click: () => change(() => { b.image = n; })}}, imgNode(n, "", "?")))));
     } else {
       const em = input(b.icon, {maxlength: "16", placeholder: "Emoji, z. B. 🎮", autocomplete: "off"}, (v) => { b.icon = v; b.image = ""; });
@@ -701,7 +703,7 @@
     out.push(grid);
     out.push(h("div", {cls: "sec", text: "Bewegung"}), seg(MOTION, t.motion, (v) => { t.motion = v; }));
     out.push(seg(EFFECT, t.effect, (v) => { t.effect = v; }));
-    out.push(h("div", {cls: "hint", text: "Bewegung gibt es bei „Aurora“ und mit den Effekten. Sie läuft nur, wenn niemand den Bildschirm berührt, und pausiert beim Wischen und nachts. „Sanft“ schont den Pi."}));
+    out.push(h("div", {cls: "hint", text: "Bewegung gibt es bei „Aurora“ und mit den Effekten. Sie läuft nur, wenn niemand den Bildschirm berührt, und pausiert beim Wischen und nachts. „Sanft“ spart Strom."}));
     out.push(h("div", {cls: "sec", text: "Abdunkeln"}));
     const r = h("input", {attrs: {type: "range", min: "0", max: "80", step: "5"}});
     r.value = String(t.dim);
@@ -710,14 +712,14 @@
     out.push(r);
     out.push(h("div", {cls: "sec", text: "Kacheln"}), seg(STYLE, t.tiles, (v) => { t.tiles = v; }));
     out.push(toggle("Startseite auch mit Hintergrundbild", t.home_wall, (v) => { t.home_wall = v; }));
-    out.push(toggle("Schrift „Inter“", t.font, (v) => { t.font = v; }, "Wenn am Pi installiert (fonts-inter, macht install.sh)."));
+    out.push(toggle("Schrift „Inter“", t.font, (v) => { t.font = v; }, "Wenn die Schrift installiert ist (unter Linux macht das install.sh)."));
     return out;
   }
 
   function panelHome() {
     const d = M.dashboard;
     const out = [h("div", {cls: "sec", text: "Startseite"})];
-    out.push(toggle("Startseite zeigen", d.enabled, (v) => { d.enabled = v; if (v) home = true; }, "Uhr, Wetter, Musik und die Werte des Pi – vor den App-Seiten."));
+    out.push(toggle("Startseite zeigen", d.enabled, (v) => { d.enabled = v; if (v) home = true; }, "Uhr, Wetter, Musik und die Werte des Geräts – vor den App-Seiten."));
     out.push(field("Ort für das Wetter", input(d.city, {maxlength: "60", placeholder: "z. B. Rostock", autocomplete: "off"}, (v) => { d.city = v; })));
     out.push(h("div", {cls: "hint", text: "Das Hintergrundbild stellst du unter „Hintergrund“ ein."}));
     return out;
@@ -725,6 +727,25 @@
 
   function panelDev() {
     const s = M.settings, n = s.night, out = [];
+    // Bildschirm: welcher, wie groß, Vollbild
+    const info = S.display || {screens: [], current: "", auto: 1, used: 1, fixed: false};
+    const D = M.display;
+    out.push(h("div", {cls: "sec", text: "Bildschirm"}));
+    const opts = [["auto", "Automatisch", "größter Bildschirm"]].concat(
+      (info.screens || []).map((x) => [x.id, x.id, `${x.w} × ${x.h}` + (x.label ? " · " + x.label : "")]));
+    out.push(h("div", {cls: "scrs"}, opts.map(([k, a, b]) =>
+      h("button", {cls: "scr" + (k === D.screen ? " on" : ""), attrs: {type: "button"}, on: {click: () => change(() => { D.screen = k; })}},
+        h("b", {text: a}), h("span", {text: b}), k === info.current ? h("i", {text: "● gerade hier"}) : null))));
+    out.push(h("div", {cls: "hint", text: "Automatisch: Steckst du einen größeren Bildschirm an, zieht TouchDeck dorthin um. Ziehst du ihn ab, kommt es zurück."}));
+    out.push(h("div", {cls: "sec", text: "Größe"}));
+    if (info.fixed) {
+      out.push(h("div", {cls: "box", text: `Fest eingestellt: ${Math.round((info.used || 1) * 100)} % (über QT_SCALE_FACTOR)`}));
+    } else {
+      out.push(seg([[0, `Automatisch · ${Math.round((info.auto || 1) * 100)} %`], [1, "100 %"], [1.25, "125 %"], [1.5, "150 %"], [1.75, "175 %"], [2, "200 %"]],
+                   D.scale, (v) => { D.scale = v; }));
+    }
+    out.push(h("div", {cls: "hint", text: "Schrift und Kacheln wachsen mit dem Bildschirm mit. Ändern startet TouchDeck kurz neu."}));
+    out.push(toggle("Vollbild beim Start", D.fullscreen, (v) => { D.fullscreen = v; }, "Ohne Fensterrahmen, füllt den ganzen Bildschirm."));
     if (s.brightness !== null && s.brightness !== undefined) {
       out.push(h("div", {cls: "sec", text: "Helligkeit"}));
       const r = h("input", {attrs: {type: "range", min: "5", max: "100", step: "5"}});
@@ -754,7 +775,7 @@
     out.push(h("div", {cls: "sec", text: "Sicherheit"}));
     out.push(toggle("Einrichtung nur über Tailscale", s.tailscale_only, (v) => { s.tailscale_only = v; },
                     "Empfohlen: Im WLAN geht die PIN sonst unverschlüsselt durch die Luft. Danach erreichst du diese Seite nur noch über die Tailscale-Adresse."));
-    out.push(h("div", {cls: "box"}, `TouchDeck ${S.version} · ${S.device.name} · Raster ${S.device.cols} × ${S.device.rows}`,
+    out.push(h("div", {cls: "box"}, `TouchDeck ${S.version} · ${S.device.name}${S.platform ? " (" + S.platform + ")" : ""} · Raster ${S.device.cols} × ${S.device.rows}`,
                h("br"), S.commands ? "Befehle und Programme dürfen im Browser geändert werden." : "Befehle und Programme lassen sich im Browser nicht ändern (sicherer)."));
     return out;
   }
@@ -801,7 +822,7 @@
     const payload = {
       buttons: M.buttons.map((b) => ({id: String(b.id).startsWith("_n") ? "" : b.id, name: b.name, type: b.type, target: b.target, size: b.size,
                                       color: b.color, newpage: !!b.newpage, confirm: !!b.confirm, kiosk: !!b.kiosk, image: b.image, icon: b.icon})),
-      theme: M.theme, dashboard: M.dashboard, settings: M.settings,
+      theme: M.theme, dashboard: M.dashboard, settings: M.settings, display: M.display,
     };
     try {
       const r = await api("/api/save", payload);

@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-TouchDeck – ein Stream-Deck-artiger Starter für den Raspberry Pi mit Touchscreen.
+TouchDeck – ein Stream-Deck-artiger Starter mit Touch-Bedienung.
+Läuft auf dem Raspberry Pi, auf anderen Linux-Systemen (Ubuntu, Debian, CachyOS/Arch, Fedora),
+auf dem Mac und unter Windows – und passt sich jedem Bildschirm an.
 
 Jeder Button kann
   • eine Weboberfläche direkt in der App öffnen (Portainer, Proxmox, NAS …),
@@ -19,9 +21,12 @@ Bedienung:
 
 Fenster/Vollbild: Knopf „⛶“ oben rechts (oder F11)
 
-Konfiguration: ~/.config/touchdeck/config.json
-Eigene Bilder: ~/.config/touchdeck/icons/
+Konfiguration: Linux ~/.config/touchdeck/config.json
+               Mac ~/Library/Application Support/TouchDeck/config.json
+               Windows %APPDATA%\\TouchDeck\\config.json
+Eigene Bilder: Unterordner icons/ neben der Konfiguration
 Testen am PC:  python3 touchdeck.py --windowed
+Selbsttest:    python3 touchdeck.py --selftest ORDNER  (startet, prüft, macht Bildschirmfotos, endet)
 """
 
 import base64
@@ -50,7 +55,36 @@ import wave
 from datetime import datetime, timedelta, timezone
 from urllib.parse import parse_qs, urlencode, urlparse
 
-__version__ = "6.0.0"
+__version__ = "7.0.0"
+
+# Auf welchem System läuft TouchDeck? (Raspberry Pi, anderes Linux, Mac, Windows)
+IS_WIN = sys.platform.startswith("win")
+IS_MAC = sys.platform == "darwin"
+IS_LINUX = not (IS_WIN or IS_MAC)
+FROZEN = bool(getattr(sys, "frozen", False))      # als fertige App gebaut (Mac-App)
+
+
+def _is_raspberry_pi():
+    try:
+        with open("/proc/device-tree/model", "rb") as f:
+            return b"raspberry pi" in f.read().lower()
+    except OSError:
+        return False
+
+
+IS_PI = IS_LINUX and _is_raspberry_pi()
+DEVICE_WORD = "Pi" if IS_PI else ("Mac" if IS_MAC else "PC")
+# Programmdateien (Bilder, Web-Einrichtung, Hintergründe): neben touchdeck.py bzw. in der fertigen App
+APP_DIR = getattr(sys, "_MEIPASS", None) or os.path.dirname(os.path.abspath(__file__))
+
+try:
+    import psutil            # Systemwerte auf Mac/Windows (unter Linux reicht /proc)
+except ImportError:
+    psutil = None
+
+SCALE = [1.0]          # Vergrößerung der Oberfläche (QT_SCALE_FACTOR), siehe prepare_scale()
+SCALE_OURS = [False]   # True = TouchDeck hat sie gesetzt (sonst kam sie von außen oder gar nicht)
+RESTART = [False]      # nach dem Beenden gleich neu starten (andere Größe nach Bildschirmwechsel)
 
 # Touch-Gesten (Wischen/Zoomen) in Webseiten erlauben
 _flags = os.environ.get("QTWEBENGINE_CHROMIUM_FLAGS", "")
@@ -62,7 +96,7 @@ os.environ["QTWEBENGINE_CHROMIUM_FLAGS"] = _flags.strip()
 
 try:
     from PyQt6.QtCore import (Qt, QUrl, QTimer, QProcess, QProcessEnvironment, QObject, QRect, QBuffer,
-                              QByteArray, QIODevice,
+                              QByteArray, QIODevice, QFileInfo,
                               QSize, QStandardPaths, QEvent, QCoreApplication, QPoint,
                               QPropertyAnimation, QVariantAnimation, QEasingCurve, pyqtSignal, QPointF, QRectF)
     from PyQt6.QtGui import (QColor, QIcon, QPixmap, QKeyEvent, QMouseEvent, QPainter, QPainterPath, QPen, QBrush,
@@ -72,8 +106,9 @@ try:
         QApplication, QMainWindow, QWidget, QStackedWidget, QVBoxLayout,
         QHBoxLayout, QGridLayout, QPushButton, QLabel, QLineEdit, QFrame,
         QSizePolicy, QCheckBox, QButtonGroup, QScrollArea, QScroller, QToolButton,
-        QSlider, QProgressBar, QAbstractButton, QGraphicsOpacityEffect,
+        QSlider, QProgressBar, QAbstractButton, QGraphicsOpacityEffect, QFileIconProvider,
     )
+    from PyQt6.QtGui import QDesktopServices
     from PyQt6.QtNetwork import (QNetworkAccessManager, QNetworkRequest, QNetworkReply, QTcpSocket,
                                  QTcpServer, QHostAddress)
     try:
@@ -84,7 +119,7 @@ try:
 except ImportError:
     try:
         from PyQt5.QtCore import (Qt, QUrl, QTimer, QProcess, QProcessEnvironment, QObject, QRect, QBuffer,
-                                  QByteArray, QIODevice,
+                                  QByteArray, QIODevice, QFileInfo,
                                   QSize, QStandardPaths, QEvent, QCoreApplication, QPoint,
                                   QPropertyAnimation, QVariantAnimation, QEasingCurve, pyqtSignal, QPointF, QRectF)
         from PyQt5.QtGui import (QColor, QIcon, QPixmap, QKeyEvent, QMouseEvent, QPainter, QPainterPath, QPen, QBrush,
@@ -94,8 +129,9 @@ except ImportError:
             QApplication, QMainWindow, QWidget, QStackedWidget, QVBoxLayout,
             QHBoxLayout, QGridLayout, QPushButton, QLabel, QLineEdit, QFrame,
             QSizePolicy, QCheckBox, QButtonGroup, QScrollArea, QScroller, QToolButton,
-            QSlider, QProgressBar, QAbstractButton, QGraphicsOpacityEffect,
+            QSlider, QProgressBar, QAbstractButton, QGraphicsOpacityEffect, QFileIconProvider,
         )
+        from PyQt5.QtGui import QDesktopServices
         from PyQt5.QtNetwork import (QNetworkAccessManager, QNetworkRequest, QNetworkReply, QTcpSocket,
                                      QTcpServer, QHostAddress)
         try:
@@ -104,11 +140,15 @@ except ImportError:
             import sip
         QT6 = False
     except ImportError:
-        sys.stderr.write(
-            "TouchDeck braucht PyQt.\n"
-            "Installieren mit:  sudo apt install python3-pyqt6.qtwebengine\n"
-            "         oder:     sudo apt install python3-pyqt5.qtwebengine\n"
-        )
+        if IS_WIN or IS_MAC:
+            sys.stderr.write("TouchDeck braucht PyQt.\n"
+                             "Installieren mit:  python3 -m pip install PyQt6 PyQt6-WebEngine psutil\n"
+                             "(oder die fertige App laden – siehe README)\n")
+        else:
+            sys.stderr.write("TouchDeck braucht PyQt – am einfachsten: bash install.sh\n"
+                             "Debian/Ubuntu/Pi:  sudo apt install python3-pyqt6.qtwebengine\n"
+                             "Arch/CachyOS:      sudo pacman -S python-pyqt6-webengine\n"
+                             "Fedora:            sudo dnf install python3-pyqt6-webengine\n")
         sys.exit(1)
 
 
@@ -514,12 +554,32 @@ def webengine():
 # Konstanten
 # ---------------------------------------------------------------------------
 
-CONFIG_DIR = os.path.join(os.path.expanduser("~"), ".config", "touchdeck")
+def _base_dirs():
+    """Einstellungen und Zwischenspeicher an der üblichen Stelle des Systems.
+    TOUCHDECK_HOME (absoluter Pfad) legt beides in einen eigenen Ordner – für Tests und den Selbsttest."""
+    home = os.path.expanduser("~")
+    own = os.environ.get("TOUCHDECK_HOME", "")
+    if "--selftest" in sys.argv and not (own and os.path.isabs(own)):
+        import tempfile
+        own = tempfile.mkdtemp(prefix="touchdeck-selbsttest-")     # nie die echten Einstellungen
+        os.environ["TOUCHDECK_HOME"] = own
+    if own and os.path.isabs(own):
+        return os.path.join(own, "config"), os.path.join(own, "cache")
+    if IS_WIN:
+        roaming = os.environ.get("APPDATA") or os.path.join(home, "AppData", "Roaming")
+        local = os.environ.get("LOCALAPPDATA") or os.path.join(home, "AppData", "Local")
+        return os.path.join(roaming, "TouchDeck"), os.path.join(local, "TouchDeck", "Cache")
+    if IS_MAC:
+        return (os.path.join(home, "Library", "Application Support", "TouchDeck"),
+                os.path.join(home, "Library", "Caches", "TouchDeck"))
+    return os.path.join(home, ".config", "touchdeck"), os.path.join(home, ".cache", "touchdeck")
+
+
+CONFIG_DIR, CACHE_DIR = _base_dirs()
 CONFIG_FILE = os.path.join(CONFIG_DIR, "config.json")
 ICON_DIR = os.path.join(CONFIG_DIR, "icons")
-BUILTIN_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "icons")
+BUILTIN_DIR = os.path.join(APP_DIR, "icons")
 LOGO_INDEX_FILE = os.path.join(CONFIG_DIR, "logo-index.json")
-CACHE_DIR = os.path.join(os.path.expanduser("~"), ".cache", "touchdeck")
 ICON_INDEX_FILE = os.path.join(CACHE_DIR, "icon-index.json")
 MEDIA_PLAYERS = "spotify,chromium,%any"
 SPOTIFY_URL = "https://open.spotify.com"
@@ -582,7 +642,7 @@ TYPE_IMAGES = {"web": "builtin:web", "app": "builtin:application", "cmd": "built
                "tv": "builtin:television", "wol": "builtin:power"}
 
 TYPES = [("web", "🌐 Webseite"), ("app", "🚀 Programm"), ("cmd", "⚡ Befehl"),
-         ("spotify", "🎵 Spotify"), ("stats", "📊 Pi-Status"), ("clock", "🕒 Uhr"),
+         ("spotify", "🎵 Spotify"), ("stats", f"📊 {DEVICE_WORD}-Status"), ("clock", "🕒 Uhr"),
          ("weather", "🌤 Wetter"), ("check", "🟢 Erreichbar?"), ("docker", "🐳 Docker"),
          ("timer", "⏱ Timer"), ("printer", "🖨️ Bambu-Drucker"), ("tailscale", "🔗 Tailscale"),
          ("earnwatch", "📈 EarnWatch"), ("claude", "✳️ Claude"), ("sleep", "🌙 Ruhemodus"),
@@ -590,6 +650,8 @@ TYPES = [("web", "🌐 Webseite"), ("app", "🚀 Programm"), ("cmd", "⚡ Befehl
          ("disk", "💾 Speicher"), ("mac", "🍎 Mac-Kurzbefehl"), ("tv", "📺 Fernbedienung"),
          ("wol", "⏰ Aufwecken (WoL)")]
 TYPE_NAMES = dict(TYPES)
+PI_ONLY_TYPES = set() if IS_PI else {"fan"}            # GPIO-Lüfter gibt es nur am Raspberry Pi
+TYPES_SHOWN = [t for t in TYPES if t[0] not in PI_ONLY_TYPES]
 NO_TARGET_TYPES = {"spotify", "stats", "clock", "tailscale", "claude", "sleep"}      # brauchen kein Ziel
 WIDGET_TYPES = {"stats", "clock", "weather", "check", "docker", "timer", "printer", "tailscale",
                 "earnwatch", "claude", "power", "mining", "fan", "proxmox", "disk"}
@@ -632,7 +694,8 @@ PLACEHOLDERS = {
     "mining": "duco:NAME dgb:ADRESSE unm:DOGE:ADRESSE (was du nutzt; optional docker:ssh://root@server)",
     "fan": "GPIO-Nummer des Lüfters (leer = 14, also Pin 8)",
     "proxmox": "https://IP:8006 BENUTZER@pve!TOKENNAME=GEHEIMNIS (API-Token, siehe README)",
-    "disk": "Ordner auf dem Pi (z. B. /mnt/nas) oder proxmox:NAME des Speichers",
+    "disk": ("Laufwerk, z. B. D:\\, oder proxmox:NAME des Speichers" if IS_WIN else
+             f"Ordner auf dem {DEVICE_WORD} (z. B. /mnt/nas) oder proxmox:NAME des Speichers"),
     "mac": "Name des Kurzbefehls auf dem Mac, z. B. Mikro stumm",
     "tv": "samsung IP [MAC-Adresse]  oder  appletv IP",
     "wol": "MAC-Adresse, z. B. AA:BB:CC:DD:EE:FF (optional Broadcast-IP)",
@@ -703,7 +766,7 @@ def default_widgets():
                 "type": typ, "target": target, "confirm": False, "size": size}
     return [
         w("Uhr", "🕒", "", "#334155", "clock", "clock", "2x1"),
-        w("Pi-Status", "📊", "builtin:chip", "#0f766e", "stats", "stats", "2x1"),
+        w(f"{DEVICE_WORD}-Status", "📊", "builtin:chip", "#0f766e", "stats", "stats", "2x1"),
         w("Wetter", "🌤️", "", "#0369a1", "weather", "Rostock", "1x1"),
         w("Docker", "🐳", logo_file("docker"), "#1d4ed8", "docker", "", "1x1"),
         w("Tailscale", "🔗", logo_file("tailscale-light"), "#334155", "tailscale", "tailscale", "1x1"),
@@ -739,16 +802,50 @@ def default_config():
               "http://192.168.2.147:9003"),
             b("Proxmox", "🖥️", logo_file("proxmox"), "#ea580c", "web",
               "https://192.168.2.10:8006"),
-            b("Terminal", "💻", "builtin:console", "#0d9488", "app", "lxterminal"),
-            b("Dateien", "📁", "builtin:folder", "#ca8a04", "app", "pcmanfm"),
-            b("Container", "📦", logo_file("docker"), "#9333ea", "cmd",
-              "docker ps --format '{{.Names}}' | paste -sd ',' | sed 's/,/, /g'"),
-            b("Miner Start", "⛏️", "builtin:play", "#16a34a", "cmd", "docker start crypto-miner"),
-            b("Miner Stop", "⏹️", "builtin:stop", "#dc2626", "cmd", "docker stop crypto-miner", True),
-            b("Neustart", "🔄", "builtin:restart", "#475569", "cmd", "sudo reboot", True),
-            b("Ausschalten", "🔌", "builtin:power", "#dc2626", "cmd", "sudo shutdown -h now", True),
-        ],
+        ] + [b(*x) for x in default_system_buttons()],
     }
+
+
+def _first_program(names, fallback):
+    return next((n for n in names if shutil.which(n)), fallback)
+
+
+def default_system_buttons():
+    """Kacheln für Terminal, Dateien, Container, Neustart und Ausschalten – passend zum System."""
+    if IS_PI:
+        return [("Terminal", "💻", "builtin:console", "#0d9488", "app", "lxterminal"),
+                ("Dateien", "📁", "builtin:folder", "#ca8a04", "app", "pcmanfm"),
+                ("Container", "📦", logo_file("docker"), "#9333ea", "cmd",
+                 "docker ps --format '{{.Names}}' | paste -sd ',' | sed 's/,/, /g'"),
+                ("Miner Start", "⛏️", "builtin:play", "#16a34a", "cmd", "docker start crypto-miner"),
+                ("Miner Stop", "⏹️", "builtin:stop", "#dc2626", "cmd", "docker stop crypto-miner", True),
+                ("Neustart", "🔄", "builtin:restart", "#475569", "cmd", "sudo reboot", True),
+                ("Ausschalten", "🔌", "builtin:power", "#dc2626", "cmd", "sudo shutdown -h now", True)]
+    if IS_MAC:
+        return [("Terminal", "💻", "builtin:console", "#0d9488", "app", "open -a Terminal"),
+                ("Finder", "📁", "builtin:folder", "#ca8a04", "app", "open " + shlex.quote(os.path.expanduser("~"))),
+                ("Container", "📦", logo_file("docker"), "#9333ea", "cmd",
+                 "docker ps --format '{{.Names}}' | paste -sd ',' - | sed 's/,/, /g'"),
+                ("Neustart", "🔄", "builtin:restart", "#475569", "cmd",
+                 "osascript -e 'tell application \"System Events\" to restart'", True),
+                ("Ausschalten", "🔌", "builtin:power", "#dc2626", "cmd",
+                 "osascript -e 'tell application \"System Events\" to shut down'", True)]
+    if IS_WIN:
+        return [("Terminal", "💻", "builtin:console", "#0d9488", "app", "powershell.exe"),
+                ("Explorer", "📁", "builtin:folder", "#ca8a04", "app", "explorer.exe"),
+                ("Container", "📦", logo_file("docker"), "#9333ea", "cmd",
+                 "(docker ps --format '{{.Names}}') -join ', '"),
+                ("Neustart", "🔄", "builtin:restart", "#475569", "cmd", "shutdown /r /t 0", True),
+                ("Ausschalten", "🔌", "builtin:power", "#dc2626", "cmd", "shutdown /s /t 0", True)]
+    term = _first_program(["x-terminal-emulator", "gnome-terminal", "konsole", "xfce4-terminal", "lxterminal",
+                           "kitty", "alacritty", "xterm"], "x-terminal-emulator")
+    files = _first_program(["nautilus", "dolphin", "thunar", "nemo", "pcmanfm", "caja"], "xdg-open .")
+    return [("Terminal", "💻", "builtin:console", "#0d9488", "app", term),
+            ("Dateien", "📁", "builtin:folder", "#ca8a04", "app", files),
+            ("Container", "📦", logo_file("docker"), "#9333ea", "cmd",
+             "docker ps --format '{{.Names}}' | paste -sd ',' | sed 's/,/, /g'"),
+            ("Neustart", "🔄", "builtin:restart", "#475569", "cmd", "systemctl reboot", True),
+            ("Ausschalten", "🔌", "builtin:power", "#dc2626", "cmd", "systemctl poweroff", True)]
 
 
 def private_dir(path):
@@ -788,11 +885,77 @@ def check_pin(pin, stored):
     return hmac.compare_digest(digest, expected)
 
 
+def _own_env_keys():
+    """Schalter, die nur für TouchDeck selbst gelten – nicht für gestartete Programme."""
+    keys = ["QTWEBENGINE_CHROMIUM_FLAGS", "TOUCHDECK_SCALE"]
+    if SCALE_OURS[0]:
+        keys.append("QT_SCALE_FACTOR")          # sonst würden andere Qt-Programme mitvergrößert
+    return keys
+
+
 def clean_env():
-    """Umgebung für gestartete Programme – ohne TouchDecks Browser-Schalter."""
+    """Umgebung für gestartete Programme – ohne TouchDecks eigene Schalter."""
     env = dict(os.environ)
-    env.pop("QTWEBENGINE_CHROMIUM_FLAGS", None)
+    for key in _own_env_keys():
+        env.pop(key, None)
     return env
+
+
+def child_environment():
+    """Dasselbe für QProcess (Befehle, docker, ssh …)."""
+    env = QProcessEnvironment.systemEnvironment()
+    for key in _own_env_keys():
+        env.remove(key)
+    return env
+
+
+def shell_command(text):
+    """(Programm, Argumente) für eine Befehls-Kachel: bash unter Linux und Mac, PowerShell unter Windows.
+    Der Befehl stammt immer von dir (am Gerät eingetragen) – TouchDeck setzt nie fremde Daten hinein."""
+    if IS_WIN:
+        utf8 = "[Console]::OutputEncoding=[Text.Encoding]::UTF8; "
+        return "powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", utf8 + text]
+    if os.path.exists("/bin/bash"):
+        return "/bin/bash", ["-o", "pipefail", "-c", text]     # Fehler irgendwo in einer Kette zählt
+    return "/bin/sh", ["-c", text]
+
+
+def extend_path():
+    """Mac: Programme aus Homebrew finden (Apps bekommen sonst nur /usr/bin:/bin). Wird hinten angehängt,
+    damit die Programme des Systems Vorrang behalten."""
+    if not IS_MAC:
+        return
+    parts = [p for p in os.environ.get("PATH", "").split(os.pathsep) if p]
+    for d in ("/opt/homebrew/bin", "/opt/homebrew/sbin", "/usr/local/bin", "/usr/local/sbin"):
+        if os.path.isdir(d) and d not in parts:
+            parts.append(d)
+    os.environ["PATH"] = os.pathsep.join(parts)
+
+
+def safe_working_dir():
+    """Im eigenen Benutzerordner arbeiten: Unter Windows sucht das System Programme sonst auch im
+    gerade offenen Ordner (z. B. Downloads) – dort könnte eine falsche „docker.exe“ liegen."""
+    for d in (os.path.expanduser("~"), CONFIG_DIR):
+        try:
+            os.chdir(d)
+            return
+        except OSError:
+            continue
+
+
+TAILSCALE_PATHS = ("/Applications/Tailscale.app/Contents/MacOS/Tailscale",
+                   r"C:\Program Files\Tailscale\tailscale.exe")
+
+
+def tailscale_bin():
+    """Tailscale-Befehl: im Suchpfad, sonst an der üblichen Stelle der Mac-/Windows-App."""
+    found = shutil.which("tailscale")
+    if found:
+        return found
+    for path in TAILSCALE_PATHS:
+        if os.path.isfile(path):
+            return path
+    return ""
 
 
 def resolve_program(args):
@@ -909,7 +1072,7 @@ def normalize_url(url):
 def is_local_host(host):
     """Selbstsignierte Zertifikate nur im Heimnetz/Tailscale akzeptieren."""
     host = (host or "").strip("[]").lower()
-    if not host:
+    if not host or host.startswith("-") or any(c.isspace() for c in host):
         return False
     try:
         ip = ipaddress.ip_address(host)
@@ -1045,7 +1208,7 @@ def image_pixmap(image, size):
     """Liefert ein Bild für einen Button oder None (dann wird das Emoji gezeigt)."""
     if not image:
         return None
-    if image.startswith("theme:"):
+    if image.startswith(("theme:", "fileicon:")):
         key = (image, size)
     else:
         path = image_path(image)
@@ -1065,6 +1228,14 @@ def image_pixmap(image, size):
             if not found:
                 return None
             icon = QIcon(found)
+    elif image.startswith("fileicon:"):
+        target = image[9:]
+        if not os.path.isabs(target) or not os.path.exists(target):
+            return None
+        try:
+            icon = QFileIconProvider().icon(QFileInfo(target))      # Symbol der Mac-App / Verknüpfung
+        except Exception:  # noqa: BLE001
+            return None
     else:
         icon = QIcon(path)
     if icon.isNull():
@@ -1137,6 +1308,64 @@ def scan_desktop_apps():
             image = icon if icon.startswith("/") else (f"theme:{icon}" if icon else "")
             apps[os.path.basename(path)] = {"name": name, "target": exe, "image": image}
     return sorted(apps.values(), key=lambda a: a["name"].casefold())
+
+
+def _scan_mac_apps(folders=None):
+    import plistlib
+    folders = folders or ["/Applications", "/Applications/Utilities", "/System/Applications",
+                          "/System/Applications/Utilities", os.path.expanduser("~/Applications")]
+    apps = {}
+    for folder in folders:
+        try:
+            names = sorted(os.listdir(folder))
+        except OSError:
+            continue
+        for n in names:
+            if not n.endswith(".app") or n.startswith("."):
+                continue
+            path = os.path.join(folder, n)
+            name = n[:-4]
+            try:
+                with open(os.path.join(path, "Contents", "Info.plist"), "rb") as f:
+                    info = plistlib.load(f)
+                name = str(info.get("CFBundleDisplayName") or info.get("CFBundleName") or name)[:60]
+            except Exception:  # noqa: BLE001 – kaputte oder fehlende Info.plist: Dateiname reicht
+                pass
+            if name == "TouchDeck" or name.casefold() in apps:
+                continue
+            apps[name.casefold()] = {"name": name, "target": "open -a " + shlex.quote(path),
+                                     "image": "fileicon:" + path}
+    return sorted(apps.values(), key=lambda a: a["name"].casefold())
+
+
+def _scan_windows_apps(roots=None):
+    roots = roots or [os.path.join(os.environ.get("ProgramData") or r"C:\ProgramData", "Microsoft", "Windows",
+                                   "Start Menu", "Programs"),
+                      os.path.join(os.environ.get("APPDATA") or "", "Microsoft", "Windows", "Start Menu", "Programs")]
+    skip = ("uninstall", "deinstall", "entfernen", "readme", "hilfe", "help", "website", "manual", "handbuch")
+    apps = {}
+    for root in roots:
+        if not os.path.isdir(root):
+            continue
+        for dirpath, _dirs, files in os.walk(root):
+            for f in sorted(files):
+                if not f.lower().endswith(".lnk"):
+                    continue
+                name = f[:-4][:60]
+                if name == "TouchDeck" or any(s in name.lower() for s in skip):
+                    continue
+                path = os.path.join(dirpath, f)
+                apps.setdefault(name.casefold(), {"name": name, "target": path, "image": "fileicon:" + path})
+    return sorted(apps.values(), key=lambda a: a["name"].casefold())
+
+
+def scan_apps():
+    """Installierte Programme je System (für „Programme“ beim Anlegen einer Kachel)."""
+    if IS_MAC:
+        return _scan_mac_apps()
+    if IS_WIN:
+        return _scan_windows_apps()
+    return scan_desktop_apps()
 
 
 class LogoService(QObject):
@@ -1273,8 +1502,8 @@ QScrollBar::add-line, QScrollBar::sub-line { height: 0; }
 # Hintergrund und Glas (Version 6): Bild oder Aurora hinter Startseite und App-Seiten
 # ---------------------------------------------------------------------------
 
-WEB_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "web")
-WALL_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "walls")
+WEB_DIR = os.path.join(APP_DIR, "web")
+WALL_DIR = os.path.join(APP_DIR, "walls")
 CUSTOM_WALL_DIR = os.path.join(CONFIG_DIR, "walls")
 MAX_CUSTOM_WALLS = 4
 # (Name, Bezeichnung, Art) – Quellen und Lizenzen: walls/QUELLEN.md
@@ -1387,6 +1616,15 @@ def backdrop_on():
     return bd is not None and bd.active()
 
 
+def device_ratio(obj):
+    """Pixel pro Punkt (Retina/4K/Größe > 100 %): für scharfe Bilder. Am Pi meist 1."""
+    try:
+        f = getattr(obj, "devicePixelRatioF", None) or obj.devicePixelRatio
+        return max(1.0, min(8.0, float(f())))
+    except (AttributeError, RuntimeError, TypeError):
+        return 1.0
+
+
 class Backdrop(QObject):
     """Hintergrund des Hauptfensters: Bild (abgedunkelt), eine vorberechnete unscharfe Fassung für die
     Glas-Kacheln und auf Wunsch Bewegung (Aurora, Schnee, Sterne, Glühwürmchen).
@@ -1403,6 +1641,7 @@ class Backdrop(QObject):
         self.size = QSize()
         self.pm = None
         self.blur = None
+        self.dpr = 1.0
         self.version = 0
         self.ok = False
         self.parts = []
@@ -1463,9 +1702,12 @@ class Backdrop(QObject):
         g.setColorAt(1.0, QColor(2, 4, 10, 125))
         p.fillRect(0, 0, w, h, QBrush(g))
 
-    def ensure(self, size):
-        if not self.ok or size.isEmpty() or (size == self.size and self.pm is not None):
+    def ensure(self, size, dpr=None):
+        dpr = self.dpr if dpr is None else dpr
+        if not self.ok or size.isEmpty() or (size == self.size and self.pm is not None
+                                             and abs(dpr - self.dpr) < 0.01):
             return
+        self.dpr = dpr
         try:
             self._prepare(size)
         except Exception:  # noqa: BLE001 – lieber ohne Hintergrundbild weiter als mit Fehlern bei jedem Zeichnen
@@ -1476,8 +1718,9 @@ class Backdrop(QObject):
             QTimer.singleShot(0, self.changed.emit)
 
     def _prepare(self, size):
+        """Bild in echten Bildpunkten vorbereiten (scharf auf Retina/4K), am Pi wie bisher 1:1."""
         self.size = QSize(size)
-        w, h = size.width(), size.height()
+        w, h = max(1, int(round(size.width() * self.dpr))), max(1, int(round(size.height() * self.dpr)))
         if self.aurora():
             self._render_aurora(time.monotonic())
             self.blur = None
@@ -1493,6 +1736,8 @@ class Backdrop(QObject):
             p.fillRect(0, 0, w, h, QColor(8, 11, 18, 40))    # Glas etwas dunkler: Schrift bleibt lesbar
             p.end()
             self.blur = QPixmap.fromImage(soft)
+            self.pm.setDevicePixelRatio(self.dpr)
+            self.blur.setDevicePixelRatio(self.dpr)
         self.version += 1
 
     def _render_aurora(self, now):
@@ -1513,12 +1758,17 @@ class Backdrop(QObject):
             g.setColorAt(1, c2)
             p.fillRect(img.rect(), QBrush(g))
         p.end()
-        w, h = max(1, self.size.width()), max(1, self.size.height())
+        w = max(1, int(round(self.size.width() * self.dpr)))
+        h = max(1, int(round(self.size.height() * self.dpr)))
+        if IS_PI and w * h > 1280 * 800:
+            # großer Monitor am Pi: Aurora in halber Auflösung (weich ist sie ohnehin) – spart viel Rechenzeit
+            w, h = max(1, w // 2), max(1, h // 2)
         big = img.scaled(w, h, IGNORE_ASPECT, SMOOTH).convertToFormat(FMT_ARGB)
         p = QPainter(big)
         self._shade(p, w, h)
         p.end()
         self.pm = QPixmap.fromImage(big)
+        self.pm.setDevicePixelRatio(w / max(1, self.size.width()))
 
     # -- Effekte -------------------------------------------------------------------
 
@@ -1608,6 +1858,9 @@ class Backdrop(QObject):
         if self.size.isEmpty():
             return
         now = time.monotonic()
+        big = self.size.width() * self.size.height() * self.dpr * self.dpr > 1280 * 800
+        if IS_PI and big and self._last and now - self._last < 0.16:
+            return                    # großer Monitor am Pi: höchstens 6 Bilder pro Sekunde
         dt = min(0.4, now - self._last) if self._last else 0.0
         self._last = now
         try:
@@ -1631,11 +1884,16 @@ class Backdrop(QObject):
 
     def paint(self, p, rect, size):
         """Hintergrund für rect (in Koordinaten der Fläche mit der Größe size) zeichnen."""
-        self.ensure(size)
+        self.ensure(size, device_ratio(p.device()))
         if self.pm is None:
             p.fillRect(rect, QColor("#05080c"))
             return
-        p.drawPixmap(rect, self.pm, rect)
+        k = self.pm.devicePixelRatio() or 1.0
+        if abs(k - 1.0) < 0.001:
+            p.drawPixmap(rect, self.pm, rect)
+        else:
+            r = QRectF(rect)
+            p.drawPixmap(r, self.pm, QRectF(r.x() * k, r.y() * k, r.width() * k, r.height() * k))
         if self.parts:
             now = time.monotonic()
             w, h = self.size.width(), self.size.height()
@@ -1695,13 +1953,16 @@ def _paint_glass(p, widget, rect, radius, color, down, alert, edit, card):
     c = QColor(color) if color is not None else QColor()
     if alert:
         c = QColor("#dc2626")
-    key = (w, h, pos.x(), pos.y(), bd.version, c.rgba() if c.isValid() else 0, style, down, alert, edit, card, radius)
+    dpr = device_ratio(widget)
+    key = (w, h, pos.x(), pos.y(), bd.version, c.rgba() if c.isValid() else 0, style, down, alert, edit, card, radius,
+           dpr)
     cached = getattr(widget, "_glass_pm", None)
     if cached is not None and cached[0] == key:
         p.drawPixmap(int(rect.x()), int(rect.y()), cached[1])
         return True
-    bd.ensure(widget.window().size() if bd.size.isEmpty() else bd.size)
-    pm = QPixmap(w, h)
+    bd.ensure(widget.window().size() if bd.size.isEmpty() else bd.size, dpr)
+    pm = QPixmap(max(1, int(round(w * dpr))), max(1, int(round(h * dpr))))
+    pm.setDevicePixelRatio(dpr)
     pm.fill(TRANSPARENT)
     q = QPainter(pm)
     q.setRenderHint(ANTIALIAS)
@@ -1711,7 +1972,8 @@ def _paint_glass(p, widget, rect, radius, color, down, alert, edit, card):
     q.setClipPath(path)
     src = bd.glass_source()
     if (style != "color" or card) and src is not None:
-        q.drawPixmap(QRectF(0, 0, w, h), src, QRectF(pos.x() + rect.x(), pos.y() + rect.y(), w, h))
+        k = src.devicePixelRatio() or 1.0              # Ausschnitt in Bildpunkten der Vorlage
+        q.drawPixmap(QRectF(0, 0, w, h), src, QRectF((pos.x() + rect.x()) * k, (pos.y() + rect.y()) * k, w * k, h * k))
     if not c.isValid():
         c = QColor(30, 41, 59)
     if card or style == "dark":
@@ -2867,7 +3129,7 @@ class EditorPage(QWidget):
         self._build_template_panel()
         self.type_panel = Panel([("types", "Was soll der Button sein?")], self)
         self.type_grid = ChoiceGrid(150, 44, 0)
-        self.type_grid.set_items([{"key": k, "label": label} for k, label in TYPES])
+        self.type_grid.set_items([{"key": k, "label": label} for k, label in TYPES_SHOWN])
         self.type_grid.chosen.connect(self._choose_type)
         self.type_panel.add_page("types", self.type_grid)
         self.type_panel.closed.connect(self._panel_closed)
@@ -2918,7 +3180,7 @@ class EditorPage(QWidget):
 
     def _build_template_panel(self):
         self.tpl_panel = Panel([("widgets", "🧩 Widgets"), ("web", "⭐ Apps && Web-Dienste"),
-                                ("pi", "🍓 Programme"), ("mac", "🍎 Mac")], self)
+                                ("pi", "🍓 Programme" if IS_PI else "💻 Programme"), ("mac", "🍎 Mac")], self)
         self.widget_grid = ChoiceGrid(120, 76, 40)
         self.widget_grid.chosen.connect(self._choose_widget)
         self.tpl_panel.add_page("widgets", self.widget_grid)
@@ -3068,7 +3330,7 @@ class EditorPage(QWidget):
 
     WIDGET_PRESETS = [
         ("Uhr", "clock", "clock", "2x1", "#334155", ""),
-        ("Pi-Status", "stats", "stats", "2x1", "#0f766e", "builtin:chip"),
+        (f"{DEVICE_WORD}-Status", "stats", "stats", "2x1", "#0f766e", "builtin:chip"),
         ("Wetter", "weather", "Rostock", "1x1", "#0369a1", ""),
         ("Docker", "docker", "", "1x1", "#1d4ed8", "logo-docker.png"),
         ("Tailscale", "tailscale", "tailscale", "1x1", "#334155", "logo-tailscale-light.png"),
@@ -3092,6 +3354,7 @@ class EditorPage(QWidget):
         ("Apple TV", "tv", "appletv IP-ADRESSE", "1x1", "#334155", "builtin:television"),
         ("PC aufwecken", "wol", "AA:BB:CC:DD:EE:FF", "1x1", "#4338ca", "builtin:power"),
     ]
+    WIDGET_PRESETS = [w for w in WIDGET_PRESETS if w[1] not in PI_ONLY_TYPES]
 
     def _choose_widget(self, index):
         name, typ, target, size, color, image = self.WIDGET_PRESETS[index]
@@ -3190,8 +3453,9 @@ class EditorPage(QWidget):
                                      path and g.set_image(k, logo_file(s)))
         elif key == "pi":
             if self.desktop_apps is None:
-                apps = [{"name": "Spotify Webplayer", "target": SPOTIFY_CMD, "image": logo_file("spotify")}]
-                apps += [a for a in scan_desktop_apps() if a["name"].lower() != "spotify"]
+                apps = [{"name": "Spotify Webplayer", "target": SPOTIFY_CMD, "image": logo_file("spotify")}] \
+                    if IS_LINUX else []
+                apps += [a for a in scan_apps() if a["name"].lower() != "spotify" or not IS_LINUX]
                 names = self.logos.names
                 for a in apps:
                     if a["image"].startswith("logo-") or image_pixmap(a["image"], 40) is None:
@@ -3491,9 +3755,179 @@ class MediaWatcher(QObject):
             self.proc.kill()
             self.proc.waitForFinished(500)
 
+    def position(self, parent, callback):
+        """Abspielposition in ms (über playerctl)."""
+        proc = QProcess(parent)
+
+        def done(*_a, p=proc):
+            try:
+                callback(int(float(bytes(p.readAllStandardOutput()).decode().strip()) * 1000))
+            except (ValueError, RuntimeError):
+                pass
+            p.deleteLater()
+        proc.finished.connect(done)
+        proc.errorOccurred.connect(lambda e, p=proc: e == FAILED_TO_START and p.deleteLater())
+        proc.start("playerctl", [f"--player={MEDIA_PLAYERS}", "position"])
+
     @staticmethod
     def command(action):
+        if IS_WIN:
+            windows_media_key(action)
+            return
         QProcess.startDetached("playerctl", [f"--player={MEDIA_PLAYERS}", action])
+
+
+def windows_media_key(action):
+    """Windows: Medientasten drücken (wirkt auf Spotify, Browser & Co.)."""
+    vk = {"play-pause": 0xB3, "next": 0xB0, "previous": 0xB1}.get(action)
+    if not vk or not IS_WIN:
+        return
+    try:
+        import ctypes
+        user32 = ctypes.windll.user32
+        user32.keybd_event(vk, 0, 0, 0)
+        user32.keybd_event(vk, 0, 2, 0)          # 2 = Taste loslassen
+    except (OSError, AttributeError):
+        pass
+
+
+class MacMediaWatcher(QObject):
+    """Mac: fragt alle 2 Sekunden Spotify bzw. Apple Music (nur wenn sie laufen) per AppleScript ab.
+    Beim ersten Mal fragt macOS, ob TouchDeck die App steuern darf."""
+    changed = pyqtSignal(str, str, str)
+    details = pyqtSignal(dict)
+    SEP = "\x1f"
+    APPS = (("Spotify", "Spotify"), ("Music", "Music"))
+    SCRIPT = {
+        "Spotify": ('tell application "Spotify"\n'
+                    ' set s to player state as text\n'
+                    ' if s is "stopped" then return ""\n'
+                    ' set t to current track\n'
+                    ' set d to character id 31\n'
+                    ' return s & d & (artist of t) & d & (name of t) & d & (album of t) & d & (artwork url of t)'
+                    ' & d & ((duration of t) * 1000) & d & (player position as text)\n'
+                    'end tell'),
+        "Music": ('tell application "Music"\n'
+                  ' set s to player state as text\n'
+                  ' if s is "stopped" then return ""\n'
+                  ' set t to current track\n'
+                  ' set d to character id 31\n'
+                  ' return s & d & (artist of t) & d & (name of t) & d & (album of t) & d & "" & d &'
+                  ' ((duration of t) * 1000000) & d & (player position as text)\n'
+                  'end tell'),
+    }
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.available = os.path.exists("/usr/bin/osascript")
+        self.player = ""
+        self.pos_ms = 0
+        self._busy = False
+        self.timer = QTimer(self)
+        self.timer.timeout.connect(self._poll)
+
+    def start(self):
+        if self.available and not self.timer.isActive():
+            self.timer.start(2000)
+            QTimer.singleShot(300, self._poll)
+
+    def stop(self):
+        self.available = False
+        self.timer.stop()
+
+    def _poll(self):
+        if self._busy:
+            return
+        self._busy = True
+        check = QProcess(self)
+
+        def running(*_a, p=check):
+            out = bytes(p.readAllStandardOutput()).decode(errors="replace").split()
+            p.deleteLater()
+            app = next((name for proc_name, name in self.APPS if proc_name in out), "")
+            if not app:
+                self._busy = False
+                self._emit("", app)
+                return
+            self._ask(app)
+        check.finished.connect(running)
+        check.errorOccurred.connect(lambda e, p=check: e == FAILED_TO_START and (setattr(self, "_busy", False),
+                                                                                 p.deleteLater()))
+        check.start("/usr/bin/pgrep", ["-x", "-l", "Spotify|Music"])
+
+    def _ask(self, app):
+        proc = QProcess(self)
+
+        def done(*_a, p=proc):
+            self._busy = False
+            out = bytes(p.readAllStandardOutput()).decode("utf-8", errors="replace").strip()
+            p.deleteLater()
+            self._emit(out, app)
+        proc.finished.connect(done)
+        proc.errorOccurred.connect(lambda e, p=proc: e == FAILED_TO_START and (setattr(self, "_busy", False),
+                                                                               p.deleteLater()))
+        proc.start("/usr/bin/osascript", ["-e", self.SCRIPT[app]])
+
+    def _emit(self, out, app):
+        parts = out.split(self.SEP) if out else []
+        if len(parts) < 7 or not (parts[1] or parts[2]):
+            self.player = ""
+            self.changed.emit("", "", "")
+            self.details.emit({})
+            return
+        self.player = app
+        status = {"playing": "Playing", "paused": "Paused"}.get(parts[0].strip().lower(), "Stopped")
+        try:
+            self.pos_ms = int(float(parts[6].replace(",", ".")) * 1000)
+        except ValueError:
+            self.pos_ms = 0
+        try:
+            length = str(int(float(parts[5].replace(",", "."))))   # wie MPRIS: Mikrosekunden
+        except ValueError:
+            length = "0"
+        art = parts[4].strip() if parts[4].strip().startswith("https://") else ""
+        info = {"status": status, "artist": parts[1], "title": parts[2], "album": parts[3], "artUrl": art,
+                "length": length, "player": app.lower()}
+        self.changed.emit(status, parts[1], parts[2])
+        self.details.emit(info)
+
+    def position(self, _parent, callback):
+        callback(self.pos_ms)
+
+    def command(self, action):
+        app = self.player or "Spotify"
+        verb = {"play-pause": "playpause", "next": "next track", "previous": "previous track"}.get(action)
+        if verb and app in self.SCRIPT:
+            QProcess.startDetached("/usr/bin/osascript", ["-e", f'tell application "{app}" to {verb}'])
+            QTimer.singleShot(500, self._poll)
+
+
+class NoMediaWatcher(QObject):
+    """Windows: keine Titelanzeige ohne Spotify-Verbindung – die Tasten wirken trotzdem (Medientasten)."""
+    changed = pyqtSignal(str, str, str)
+    details = pyqtSignal(dict)
+    available = False
+
+    def start(self):
+        pass
+
+    def stop(self):
+        pass
+
+    def position(self, _parent, _callback):
+        pass
+
+    @staticmethod
+    def command(action):
+        windows_media_key(action)
+
+
+def make_media_watcher(parent):
+    if IS_MAC:
+        return MacMediaWatcher(parent)
+    if IS_WIN:
+        return NoMediaWatcher(parent)
+    return MediaWatcher(parent)
 
 
 class MediaBar(QFrame):
@@ -4868,6 +5302,15 @@ class DashboardPage(QWidget):
 
     @staticmethod
     def _meminfo():
+        if not IS_LINUX:
+            if psutil is None:
+                return None
+            try:
+                vm, sw = psutil.virtual_memory(), psutil.swap_memory()
+            except Exception:  # noqa: BLE001
+                return None
+            return {"total": vm.total // 1024, "avail": vm.available // 1024,
+                    "swap_total": sw.total // 1024, "swap_free": sw.free // 1024}
         info = {}
         try:
             with open("/proc/meminfo", encoding="ascii") as f:
@@ -4883,6 +5326,21 @@ class DashboardPage(QWidget):
 
     def _net_rates(self):
         rx = tx = 0
+        if not IS_LINUX:
+            if psutil is None:
+                return None, None
+            try:
+                for name, c in psutil.net_io_counters(pernic=True).items():
+                    if not name.lower().startswith(("lo", "loopback")):
+                        rx += c.bytes_recv
+                        tx += c.bytes_sent
+            except Exception:  # noqa: BLE001
+                return None, None
+            now = time.time()
+            prev, self.net_prev = self.net_prev, (now, rx, tx)
+            if not prev or now - prev[0] <= 0:
+                return None, None
+            return max(0.0, (rx - prev[1]) / (now - prev[0])), max(0.0, (tx - prev[2]) / (now - prev[0]))
         try:
             with open("/proc/net/dev", encoding="ascii") as f:
                 for line in f.readlines()[2:]:
@@ -7265,8 +7723,11 @@ class SpotifyPage(QWidget):
         self.error_lbl.setVisible(bool(text))
 
     def _play_here(self):
-        """Den Spotify-Webplayer auf dem Pi öffnen – er wird dann ein Spotify-Gerät."""
-        self.window().launch_app({"name": "Spotify Webplayer", "target": SPOTIFY_CMD})
+        """Den Spotify-Webplayer öffnen – er wird dann ein Spotify-Gerät."""
+        if IS_LINUX:
+            self.window().launch_app({"name": "Spotify Webplayer", "target": SPOTIFY_CMD})
+        else:
+            QDesktopServices.openUrl(QUrl(SPOTIFY_URL))          # feste Adresse, nichts von außen
         self.window().toast("Webplayer startet – danach oben bei 🔊 „Web Player“ wählen "
                             "oder unten eine Playlist antippen")
         QTimer.singleShot(8000, self.client.load_devices)
@@ -7277,7 +7738,7 @@ class SpotifyPage(QWidget):
             self.kicker.setText("SPOTIFY")
             self.title_lbl.setText("Gerade läuft nichts")
             self.artist_lbl.setText("Starte Spotify auf dem Handy oder PC, wähle oben bei 🔊 ein Gerät, "
-                                    "oder spiele direkt auf dem Pi ab.")
+                                    f"oder spiele direkt auf dem {DEVICE_WORD} ab.")
             self.album_lbl.setText("")
             self.playing = False
             self.duration_ms = self.progress_ms = 0
@@ -7448,8 +7909,72 @@ def page_bar(title, back_text="⌂ Start"):
     return bar, h, back, lbl
 
 
+def _cpu_temp_linux():
+    """CPU-Temperatur: Pi (thermal_zone0), sonst der passende Sensor (coretemp, k10temp …)."""
+    if IS_PI:
+        try:
+            with open("/sys/class/thermal/thermal_zone0/temp", encoding="ascii") as f:
+                return int(f.read().strip()) / 1000.0
+        except (OSError, ValueError):
+            return None
+    for d in sorted(glob.glob("/sys/class/hwmon/hwmon*")):
+        try:
+            with open(os.path.join(d, "name"), encoding="ascii") as f:
+                name = f.read().strip()
+        except OSError:
+            continue
+        if name in ("coretemp", "k10temp", "zenpower", "cpu_thermal", "acpitz"):
+            try:
+                with open(os.path.join(d, "temp1_input"), encoding="ascii") as f:
+                    return int(f.read().strip()) / 1000.0
+            except (OSError, ValueError):
+                continue
+    try:
+        with open("/sys/class/thermal/thermal_zone0/temp", encoding="ascii") as f:
+            return int(f.read().strip()) / 1000.0
+    except (OSError, ValueError):
+        return None
+
+
+def system_disk_path():
+    return (os.environ.get("SystemDrive", "C:") + "\\") if IS_WIN else "/"
+
+
+def _stats_psutil(prev_cpu):
+    out = {"cpu": None, "ram": None, "temp": None, "disk": None, "uptime": None, "load": None}
+    if psutil is None:
+        return out, prev_cpu
+    try:
+        t = psutil.cpu_times()
+        idle = t.idle + getattr(t, "iowait", 0.0)
+        total = sum(t)
+        if prev_cpu:
+            d_total, d_idle = total - prev_cpu[0], idle - prev_cpu[1]
+            if d_total > 0:
+                out["cpu"] = max(0.0, min(100.0, 100.0 * (1 - d_idle / d_total)))
+        prev_cpu = (total, idle)
+        out["ram"] = float(psutil.virtual_memory().percent)
+        out["uptime"] = max(0.0, time.time() - psutil.boot_time())
+    except Exception:  # noqa: BLE001 – psutil kann auf manchen Systemen einzelne Werte nicht
+        pass
+    try:
+        du = shutil.disk_usage(system_disk_path())
+        out["disk"] = 100.0 * du.used / du.total
+    except OSError:
+        pass
+    if hasattr(os, "getloadavg"):
+        try:
+            out["load"] = os.getloadavg()[0]
+        except OSError:
+            pass
+    return out, prev_cpu
+
+
 def read_system_stats(prev_cpu):
-    """CPU, RAM, Temperatur, Speicher und Laufzeit des Pi lesen (ohne Zusatzprogramme)."""
+    """CPU, RAM, Temperatur, Speicher und Laufzeit lesen – unter Linux ohne Zusatzprogramme (/proc),
+    auf Mac und Windows über psutil."""
+    if not IS_LINUX:
+        return _stats_psutil(prev_cpu)
     out = {"cpu": None, "ram": None, "temp": None, "disk": None, "uptime": None, "load": None}
     cpu_sample = prev_cpu
     try:
@@ -7474,11 +7999,7 @@ def read_system_stats(prev_cpu):
             out["ram"] = 100.0 * (1 - info.get("MemAvailable", 0) / info["MemTotal"])
     except (OSError, ValueError, IndexError):
         pass
-    try:
-        with open("/sys/class/thermal/thermal_zone0/temp", encoding="ascii") as f:
-            out["temp"] = int(f.read().strip()) / 1000.0
-    except (OSError, ValueError):
-        pass
+    out["temp"] = _cpu_temp_linux()
     try:
         du = shutil.disk_usage("/")
         out["disk"] = 100.0 * du.used / du.total
@@ -7994,7 +8515,7 @@ class TailscaleService(QObject):
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.status = {"installed": bool(shutil.which("tailscale")), "ok": False, "state": "",
+        self.status = {"installed": bool(tailscale_bin()), "ok": False, "state": "",
                        "error": "", "self": {}, "tailnet": "", "peers": [], "exit_node": "",
                        "auth_url": "", "time": 0}
         self._proc = None
@@ -8019,7 +8540,7 @@ class TailscaleService(QObject):
     def refresh(self):
         if self._proc is not None:
             return
-        if not shutil.which("tailscale"):
+        if not tailscale_bin():
             self._publish(dict(self.status, installed=False, ok=False, time=time.time()))
             return
         proc = QProcess(self)
@@ -8046,13 +8567,15 @@ class TailscaleService(QObject):
 
         proc.finished.connect(finished)
         proc.errorOccurred.connect(failed)
-        proc.start("tailscale", ["status", "--json"])
+        proc.start(tailscale_bin() or "tailscale", ["status", "--json"])
         QTimer.singleShot(10000, give_up)
 
     @staticmethod
     def explain(out):
         low = (out or "").lower()
         if "access denied" in low or "permission denied" in low or "use 'sudo" in low:
+            if not IS_LINUX:
+                return "✗ Keine Berechtigung – bitte in der Tailscale-App verbinden"
             user = os.environ.get("USER") or "$USER"
             return f"✗ Keine Berechtigung – einmal im Terminal: sudo tailscale set --operator={user}"
         lines = [x for x in (out or "").splitlines() if x.strip()]
@@ -8076,7 +8599,7 @@ class TailscaleService(QObject):
 
         proc.finished.connect(finished)
         proc.errorOccurred.connect(failed)
-        proc.start("tailscale", args)
+        proc.start(tailscale_bin() or "tailscale", args)
 
     def bring_up(self):
         if self.status.get("state") == "NeedsLogin":
@@ -8118,7 +8641,7 @@ class TailscaleService(QObject):
         proc.finished.connect(finished)
         proc.errorOccurred.connect(lambda e: e == FAILED_TO_START and (proc.deleteLater(),
                                                                        callback("Tailscale fehlt")))
-        proc.start("tailscale", ["ping", "-c", "1", "--timeout=5s", ip])
+        proc.start(tailscale_bin() or "tailscale", ["ping", "-c", "1", "--timeout=5s", ip])
 
     def login(self):
         """„tailscale up“ starten und die Anmelde-Adresse weitergeben (für den QR-Code)."""
@@ -8159,7 +8682,7 @@ class TailscaleService(QObject):
         proc.readyRead.connect(read)
         proc.finished.connect(finished)
         proc.errorOccurred.connect(failed)
-        proc.start("tailscale", ["up"])
+        proc.start(tailscale_bin() or "tailscale", ["up"])
         self.message.emit("Anmeldung wird vorbereitet …")
         QTimer.singleShot(600000, self.cancel_login)        # nach 10 Minuten aufgeben
 
@@ -8720,10 +9243,10 @@ class WidgetHub(QObject):
     # -- Docker -------------------------------------------------------------
 
     def docker_env(self, target):
-        env = QProcessEnvironment.systemEnvironment()
-        env.remove("QTWEBENGINE_CHROMIUM_FLAGS")
+        env = child_environment()
         if target:
-            env.insert("DOCKER_HOST", target)
+            # alte, ungültige Ziele aus früheren Versionen gar nicht erst an docker/ssh geben
+            env.insert("DOCKER_HOST", target if docker_target_ok(target) else "unix:///touchdeck-ungueltiges-ziel")
         return env
 
     def refresh_docker(self, target, callback=None):
@@ -9352,8 +9875,8 @@ class TailscalePage(QWidget):
         elif not ok:
             err = st.get("error") or "Keine Verbindung zu Tailscale"
             self.state_lbl.setText(err)
-            self.me_lbl.setText("Im Terminal:  sudo systemctl enable --now tailscaled"
-                                if "läuft nicht" in err else "")
+            self.me_lbl.setText(("Im Terminal:  sudo systemctl enable --now tailscaled" if IS_LINUX else
+                                 "Bitte die Tailscale-App starten") if "läuft nicht" in err else "")
             self.net_lbl.setText("")
         else:
             me = st.get("self") or {}
@@ -9481,7 +10004,7 @@ class TailscalePage(QWidget):
             self._exit_off()
             return
         win.require_unlock(lambda: win.overlay.ask(
-            f"Das ganze Internet des Pi über „{node['name']}“ leiten? Das Heimnetz bleibt erreichbar.",
+            f"Das ganze Internet des {DEVICE_WORD} über „{node['name']}“ leiten? Das Heimnetz bleibt erreichbar.",
             "Ja, Exit-Node", lambda: self.svc.set_exit_node(node)))
 
     def _exit_off(self):
@@ -9632,11 +10155,17 @@ class PrinterPage(QWidget):
 
 
 class SystemVolume(QObject):
-    """Lautstärke des Pi über PipeWire (wpctl) oder PulseAudio (pactl)."""
+    """Lautstärke: Linux über PipeWire (wpctl) oder PulseAudio (pactl), Mac über osascript.
+    Windows hat keinen einfachen Befehl dafür – dort regelt die Spotify-Verbindung die Lautstärke."""
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.tool = "wpctl" if shutil.which("wpctl") else ("pactl" if shutil.which("pactl") else None)
+        if IS_MAC:
+            self.tool = "osascript" if os.path.exists("/usr/bin/osascript") else None
+        elif IS_WIN:
+            self.tool = None
+        else:
+            self.tool = "wpctl" if shutil.which("wpctl") else ("pactl" if shutil.which("pactl") else None)
 
     def get(self, callback):
         if self.tool is None:
@@ -9653,6 +10182,9 @@ class SystemVolume(QObject):
                 m = re.search(r"Volume:\s*([0-9.]+)", out)
                 if m:
                     callback(int(round(float(m.group(1)) * 100)))
+            elif self.tool == "osascript":
+                if out.strip().isdigit():
+                    callback(int(out.strip()))
             else:
                 m = re.search(r"(\d+)%", out)
                 if m:
@@ -9660,6 +10192,8 @@ class SystemVolume(QObject):
         proc.finished.connect(done)
         if self.tool == "wpctl":
             proc.start("wpctl", ["get-volume", "@DEFAULT_AUDIO_SINK@"])
+        elif self.tool == "osascript":
+            proc.start("/usr/bin/osascript", ["-e", "output volume of (get volume settings)"])
         else:
             proc.start("pactl", ["get-sink-volume", "@DEFAULT_SINK@"])
 
@@ -9669,6 +10203,8 @@ class SystemVolume(QObject):
             QProcess.startDetached("wpctl", ["set-volume", "@DEFAULT_AUDIO_SINK@", f"{percent / 100:.2f}"])
         elif self.tool == "pactl":
             QProcess.startDetached("pactl", ["set-sink-volume", "@DEFAULT_SINK@", f"{percent}%"])
+        elif self.tool == "osascript":
+            QProcess.startDetached("/usr/bin/osascript", ["-e", f"set volume output volume {percent}"])
 
 
 class TextPrompt(QWidget):
@@ -10116,6 +10652,13 @@ class DisplayPower(QObject):
 
     def off(self):
         self.method, self.saved = "", {}
+        if not IS_LINUX:
+            return ""        # Mac/Windows: nur der schwarze Vorhang – der Hauptbildschirm bleibt an
+        if not IS_PI:
+            win = self.parent()
+            alone = len(QApplication.instance().screens()) == 1 and win is not None and win.isFullScreen()
+            if not alone:
+                return ""    # PC mit mehreren Bildschirmen/Fenster: nicht alle Bildschirme ausschalten
         for d in sorted(glob.glob("/sys/class/backlight/*")):
             bl = os.path.join(d, "bl_power")
             br = os.path.join(d, "brightness")
@@ -10359,6 +10902,16 @@ def play_chime():
     path = chime_file()
     if not path:
         QApplication.beep()
+        return
+    if IS_WIN:
+        try:
+            import winsound
+            winsound.PlaySound(path, winsound.SND_FILENAME | winsound.SND_ASYNC)
+            return
+        except (ImportError, RuntimeError):
+            pass
+    if IS_MAC and os.path.exists("/usr/bin/afplay"):
+        QProcess.startDetached("/usr/bin/afplay", [path])
         return
     for prog, args in (("pw-play", [path]), ("paplay", [path]), ("aplay", ["-q", path])):
         if shutil.which(prog):
@@ -11408,9 +11961,10 @@ class ExtraHub(QObject):
                    else "braucht ein Proxmox-Widget")
             self.hub.set(bid, btn.get("name", "Speicher"), msg, alert=True)
             return
-        if not target.startswith("/"):
-            self.hub.set(bid, btn.get("name", "Speicher"), "Ziel: Ordner (z. B. /mnt/nas) oder proxmox:NAME",
-                         alert=True)
+        if not os.path.isabs(target):
+            self.hub.set(bid, btn.get("name", "Speicher"),
+                         "Ziel: Laufwerk (z. B. D:\\) oder proxmox:NAME" if IS_WIN else
+                         "Ziel: Ordner (z. B. /mnt/nas) oder proxmox:NAME", alert=True)
             return
         key = "disk:" + bid
         if key in self._busy:
@@ -11419,8 +11973,8 @@ class ExtraHub(QObject):
 
         def work():
             try:
-                st = os.statvfs(target)
-                res = (st.f_blocks - st.f_bfree) * st.f_frsize, st.f_blocks * st.f_frsize
+                du = shutil.disk_usage(target)
+                res = du.used, du.total
             except OSError as exc:
                 res = str(exc.strerror or exc)
             try:
@@ -12177,9 +12731,37 @@ def mac_settings():
             "alt": alt if re.fullmatch(r"[A-Za-z0-9.\-:]{1,255}", alt) else ""}
 
 
+def local_shortcut(parent, command, callback):
+    """TouchDeck läuft selbst auf dem Mac: Kurzbefehle direkt starten – ohne SSH, der Name geht als eigenes
+    Argument an „shortcuts“ (keine Shell)."""
+    if command == "list":
+        args = ["list"]
+    elif command.startswith("run ") and command[4:].strip():
+        args = ["run", command[4:]]
+    else:
+        callback(False, "Nicht erlaubt")
+        return
+    proc = QProcess(parent)
+    proc.setProcessChannelMode(MERGED_CHANNELS)
+
+    def finished(*_a):
+        out = bytes(proc.readAll()).decode("utf-8", errors="replace").strip()
+        ok = proc.exitStatus() == NORMAL_EXIT and proc.exitCode() == 0
+        proc.deleteLater()
+        callback(ok, out)
+    proc.finished.connect(finished)
+    proc.errorOccurred.connect(lambda e: e == FAILED_TO_START and (callback(False, "shortcuts fehlt"),
+                                                                     proc.deleteLater()))
+    proc.start("/usr/bin/shortcuts", args)
+    QTimer.singleShot(30000, lambda: alive(proc) and proc.state() != NOT_RUNNING and proc.kill())
+
+
 def mac_call(parent, command, callback, host=None):
     """Befehl an den Mac schicken (nur „list“ oder „run NAME“) – callback(ok, Ausgabe)."""
     s = mac_settings()
+    if IS_MAC and not s and os.path.exists("/usr/bin/shortcuts"):
+        local_shortcut(parent, command, callback)       # Kurzbefehle auf diesem Mac selbst
+        return
     if not s or not os.path.isfile(MAC_KEY):
         callback(False, "Mac noch nicht verbunden – auf dem Mac mac/install-shortcuts.sh ausführen (README)")
         return
@@ -12423,6 +13005,10 @@ class SamsungRemote(QObject):
             ws.close()
 
 
+PYATV_HINT = ("pyatv fehlt – auf dem Pi: bash install.sh --appletv" if IS_LINUX else
+              "pyatv fehlt – im Terminal: python3 -m pip install --user pyatv")
+
+
 def atvremote_path():
     path = shutil.which("atvremote")
     if path:
@@ -12463,7 +13049,7 @@ class AppleTvRemote(QObject):
             cmd = "turn_off" if self.power_on is not False else "turn_on"
             self.power_on = not (self.power_on is not False)
         if not atvremote_path():
-            self.status.emit("pyatv fehlt – auf dem Pi: bash install.sh --appletv")
+            self.status.emit(PYATV_HINT)
             return
         if self.proc is None or self.proc.state() == NOT_RUNNING:
             self._start()
@@ -12513,7 +13099,7 @@ class AppleTvRemote(QObject):
     # Koppeln: erst AirPlay (Fernbedienung), dann Companion (Ein/Aus, Lautstärke, Apps)
     def pair(self):
         if not atvremote_path():
-            self.status.emit("pyatv fehlt – auf dem Pi: bash install.sh --appletv")
+            self.status.emit(PYATV_HINT)
             return
         self.close()
         self.pair_steps = ["airplay", "companion"]
@@ -12687,7 +13273,12 @@ class RemotePage(QWidget):
 
 # -- Helligkeit und Nachtmodus -------------------------------------------------------
 
-def backlight_device():
+SOFT_DIM = {"pct": 100, "apply": None}   # Abdunkeln durch TouchDeck, wenn der Bildschirm es nicht kann
+
+
+def hw_backlight():
+    if not IS_LINUX:
+        return None
     for d in sorted(glob.glob("/sys/class/backlight/*")):
         br, mx = os.path.join(d, "brightness"), os.path.join(d, "max_brightness")
         if os.path.exists(br) and os.path.exists(mx) and os.access(br, os.W_OK):
@@ -12695,10 +13286,15 @@ def backlight_device():
     return None
 
 
+def backlight_device():
+    """Lässt sich die Helligkeit ändern? (Beleuchtung des Displays oder Abdunkeln durch TouchDeck)"""
+    return hw_backlight() or ("soft" if SOFT_DIM["apply"] else None)
+
+
 def get_brightness():
-    d = backlight_device()
+    d = hw_backlight()
     if not d:
-        return None
+        return SOFT_DIM["pct"] if SOFT_DIM["apply"] else None
     try:
         with open(os.path.join(d, "brightness")) as f:
             cur = int(f.read().strip())
@@ -12710,9 +13306,13 @@ def get_brightness():
 
 
 def set_brightness(pct):
-    d = backlight_device()
+    d = hw_backlight()
     if not d:
-        return False
+        if not SOFT_DIM["apply"]:
+            return False
+        SOFT_DIM["pct"] = max(3, min(100, int(pct)))
+        SOFT_DIM["apply"](SOFT_DIM["pct"])
+        return True
     try:
         with open(os.path.join(d, "max_brightness")) as f:
             mx = int(f.read().strip())
@@ -12809,6 +13409,39 @@ class SettingsPage(QWidget):
                              "QSlider::sub-page:horizontal:disabled { background: #334155; }")
             return sl
 
+        # Bildschirm: welcher, wie groß, Vollbild, Autostart
+        cv = section("🖥 Bildschirm")
+        self.scr_box = QWidget()
+        self.scr_row = QHBoxLayout(self.scr_box)
+        self.scr_row.setContentsMargins(0, 0, 0, 0)
+        self.scr_row.setSpacing(6)
+        self.scr_btns = []
+        cv.addWidget(self.scr_box)
+        hint = plain_label("Automatisch: Steckst du einen größeren Bildschirm an, zieht TouchDeck dorthin um. "
+                           "Ziehst du ihn ab, kommt es zurück.", "font-size: 12px; color: #94a3b8;")
+        hint.setWordWrap(True)
+        cv.addWidget(hint)
+        self.scale_btn = touch_button("", 44, "font-size: 16px; padding: 0 16px; background: #334155;")
+        self.scale_btn.setMinimumWidth(190)
+        self.scale_btn.clicked.connect(self._scale_next)
+        row(cv, "Größe", self.scale_btn, "Schrift und Kacheln wachsen mit dem Bildschirm. Ändern startet "
+                                         "TouchDeck kurz neu.")
+        self._scale_timer = QTimer(self)
+        self._scale_timer.setSingleShot(True)
+        self._scale_timer.setInterval(2500)          # erst nach dem letzten Tippen neu starten
+        self._scale_timer.timeout.connect(lambda: self.win.screen_mgr.settle_now())
+        self.full_on = toggle_button()
+        self.full_on.toggled.connect(self._fullscreen_start)
+        row(cv, "Vollbild beim Start", self.full_on, "Ohne Fensterrahmen, füllt den ganzen Bildschirm.")
+        self.auto_on = toggle_button()
+        self.auto_on.toggled.connect(self._autostart)
+        row(cv, "Beim Anmelden starten", self.auto_on, "TouchDeck startet automatisch mit dem Computer.")
+        self.scr_info = plain_label("", "font-size: 13px; color: #cbd5e1; background: #0f172a;"
+                                        " border-radius: 10px; padding: 8px 12px;")
+        self.scr_info.setWordWrap(True)
+        cv.addWidget(self.scr_info)
+        win.screen_mgr.changed.connect(lambda: self.isVisible() and self._screens_ui())
+
         # Anzeige
         cv = section("☀️ Anzeige")
         self.bright = slider(5, 100)
@@ -12820,8 +13453,8 @@ class SettingsPage(QWidget):
         bl.addWidget(self.bright)
         bl.addWidget(self.bright_lbl)
         row(cv, "Helligkeit", box)
-        self.bright_hint = plain_label("Bei diesem Display lässt sich die Helligkeit nicht einstellen "
-                                       "(geht beim offiziellen Raspberry-Pi-Display).",
+        self.bright_hint = plain_label("Dieser Bildschirm hat keine eigene Helligkeit – TouchDeck dunkelt "
+                                       "das Bild dann selbst ab.",
                                        "font-size: 12px; color: #94a3b8;")
         self.bright_hint.setWordWrap(True)
         cv.addWidget(self.bright_hint)
@@ -12946,7 +13579,7 @@ class SettingsPage(QWidget):
         cur = get_brightness()
         has_bl = cur is not None
         self.bright.setEnabled(has_bl)
-        self.bright_hint.setVisible(not has_bl)
+        self.bright_hint.setVisible(has_bl and hw_backlight() is None)
         self.bright.setValue(int(cfg.get("brightness") or cur or 100))
         self.bright_lbl.setText(f"{self.bright.value()} %")
         n = night_settings(cfg)
@@ -12977,8 +13610,111 @@ class SettingsPage(QWidget):
         self.web_ts.setChecked(bool(w.get("tailscale_only")))
         self.web_ts.setText("An" if self.web_ts.isChecked() else "Aus")
         self._theme_labels()
+        self.full_on.setChecked(bool(cfg.get("start_fullscreen")))
+        self.full_on.setText("An" if self.full_on.isChecked() else "Aus")
+        self.auto_on.setChecked(autostart_enabled())
+        self.auto_on.setText("An" if self.auto_on.isChecked() else "Aus")
+        self._screens_ui()
         self._loading = False
         self._web_info()
+
+    # -- Bildschirm ---------------------------------------------------------------
+
+    def _screens_ui(self):
+        mgr = self.win.screen_mgr
+        was = self._loading
+        self._loading = True
+        try:
+            for b in self.scr_btns:
+                self.scr_row.removeWidget(b)
+                b.hide()
+                b.deleteLater()
+            self.scr_btns = []
+            d = display_settings(self.win.cfg)
+            items = [("auto", "Automatisch", "größter Bildschirm")]
+            for s in mgr.screens():
+                i = screen_info(s)
+                items.append((i["id"], i["id"], f"{i['w']} × {i['h']}" + (f" · {i['label']}" if i["label"] else "")))
+            style = ("QPushButton { background: #334155; font-size: 14px; padding: 4px 10px; }"
+                     "QPushButton:checked { background: #1d4ed8; border: 2px solid #93c5fd; }")
+            for key, title, sub in items:
+                b = touch_button(f"{title}\n{sub}", 56, style)
+                b.setCheckable(True)
+                b.setChecked(key == d["screen"])
+                b.clicked.connect(lambda _=False, k=key: self._choose_screen(k))
+                self.scr_row.addWidget(b, 1)
+                self.scr_btns.append(b)
+            self._scale_label()
+            cur = mgr.current()
+            cols, rows = self.win.home.grid_size()
+            if cur is not None:
+                i = screen_info(cur)
+                self.scr_info.setText(f"●  Jetzt: {i['id']} · {i['w']} × {i['h']} · Größe {int(round(SCALE[0] * 100))} %"
+                                      f" · Raster {cols} × {rows} Kacheln")
+        except Exception:  # noqa: BLE001
+            log_error("Einstellungen Bildschirm")
+        finally:
+            self._loading = was
+
+    def _scale_label(self):
+        d = display_settings(self.win.cfg)
+        if not SCALE_OURS[0]:
+            self.scale_btn.setText(f"fest: {int(round(SCALE[0] * 100))} %")
+            self.scale_btn.setEnabled(False)
+            return
+        target = self.win.screen_mgr.target()
+        auto = screen_auto_scale(target) if target is not None else d["auto"]
+        text = f"{int(round(d['scale'] * 100))} %" if d["scale"] else f"Automatisch · {int(round(auto * 100))} %"
+        if self._scale_timer.isActive():
+            text += " · startet gleich neu"
+        self.scale_btn.setText(text)
+
+    def _choose_screen(self, key):
+        if self._loading:
+            return
+        cfg = self.win.cfg
+        disp = cfg.get("display") if isinstance(cfg.get("display"), dict) else {}
+        cfg["display"] = dict(disp, screen=key)
+        self._persist()
+        self._screens_ui()
+        self.win.screen_mgr.settle_now()
+
+    def _scale_next(self):
+        if self._loading or not SCALE_OURS[0]:
+            return
+        options = [0.0] + list(SCALES)
+        cur = display_settings(self.win.cfg)["scale"]
+        new = options[(options.index(cur) + 1) % len(options)] if cur in options else 0.0
+        cfg = self.win.cfg
+        disp = cfg.get("display") if isinstance(cfg.get("display"), dict) else {}
+        cfg["display"] = dict(disp, scale=new)
+        self._persist()
+        target = self.win.screen_mgr.target()
+        if abs(wanted_scale(cfg, target) - SCALE[0]) >= 0.01:
+            self._scale_timer.start()
+        else:
+            self._scale_timer.stop()
+        self._scale_label()
+
+    def _fullscreen_start(self, on):
+        if self._loading:
+            return
+        self.win.cfg["start_fullscreen"] = bool(on)
+        self._persist()
+        if on != self.win.isFullScreen():
+            self.win.set_fullscreen(on)
+
+    def _autostart(self, on):
+        if self._loading:
+            return
+        try:
+            set_autostart(on)
+        except OSError as exc:
+            self.win.toast(f"Autostart ging nicht: {exc.strerror or exc}")
+        self._loading = True
+        self.auto_on.setChecked(autostart_enabled())
+        self.auto_on.setText("An" if self.auto_on.isChecked() else "Aus")
+        self._loading = False
 
     def _persist(self):
         self.win._persist()
@@ -13108,6 +13844,19 @@ def lan_address():
         return ""
 
 
+# Erlaubte Docker-Ziele: nur echte Adressen – nichts, was ssh oder docker als Schalter lesen könnten
+DOCKER_TARGET_RE = re.compile(
+    r"^(?:ssh://(?:[A-Za-z0-9._][A-Za-z0-9._-]{0,31}@)?(?:[A-Za-z0-9][A-Za-z0-9.-]{0,252}|\[[0-9A-Fa-f:.]+\])"
+    r"(?::\d{1,5})?"
+    r"|tcp://(?:[A-Za-z0-9][A-Za-z0-9.-]{0,252}|\[[0-9A-Fa-f:.]+\]):\d{1,5}"
+    r"|unix:///[A-Za-z0-9._/-]{1,200}"
+    r"|npipe:////\./pipe/[A-Za-z0-9._-]{1,100})$")
+
+
+def docker_target_ok(target):
+    return not target or bool(DOCKER_TARGET_RE.match(target))
+
+
 def target_problem(typ, target):
     """Prüft das Ziel einer Kachel; Fehlertext oder None (für Editor und Web-Einrichtung)."""
     if IP_PLACEHOLDER in target:
@@ -13116,7 +13865,7 @@ def target_problem(typ, target):
         m = _num(target, 0) or 0
         return None if 0 < m <= 1440 else "Timer: Minuten eintragen, z. B. 25"
     if typ == "docker":
-        return None if not target or target.startswith(("ssh://", "tcp://", "unix://")) else \
+        return None if docker_target_ok(target) else \
             "Docker-Ziel: leer lassen oder z. B. ssh://pi@192.168.2.147"
     if typ == "printer" and not parse_printer_target(target):
         return "Drucker: „IP Seriennummer Zugangscode“ eintragen"
@@ -13128,8 +13877,9 @@ def target_problem(typ, target):
         return "Mining: z. B. duco:NAME dgb:ADRESSE unm:DOGE:ADRESSE"
     if typ == "proxmox" and not parse_proxmox_target(target):
         return "Proxmox: „https://IP:8006 BENUTZER@pve!TOKENNAME=GEHEIMNIS“"
-    if typ == "disk" and not (target.startswith("/") or target.lower().startswith("proxmox:")):
-        return "Speicher: Ordner (z. B. /mnt/nas) oder proxmox:NAME"
+    if typ == "disk" and not (os.path.isabs(target) or target.lower().startswith("proxmox:")):
+        return ("Speicher: Laufwerk (z. B. C:\\ oder D:\\) oder proxmox:NAME" if IS_WIN else
+                "Speicher: Ordner (z. B. /mnt/nas) oder proxmox:NAME")
     if typ == "tv" and not parse_tv_target(target):
         return "Fernbedienung: „samsung IP“ oder „appletv IP“ (Heimnetz)"
     if typ == "wol" and not parse_wol_target(target):
@@ -13144,6 +13894,35 @@ def target_problem(typ, target):
 
 
 SECRET_MASK = "••••••"
+
+# Typische Muster von Schadsoftware: etwas aus dem Internet laden und sofort ausführen, verschlüsselte
+# PowerShell-Befehle, Hintertüren über das Netzwerk. Solche Befehle gehen im Browser gar nicht und am
+# Gerät nur nach einer deutlichen Warnung.
+RISKY_COMMAND_RE = re.compile(
+    r"(?:curl|wget|fetch)\b[^|;&\n]*\|\s*(?:sudo\s+)?(?:ba|z|da|k|c)?sh\b"
+    r"|\b(?:iwr|irm|invoke-webrequest|invoke-restmethod|downloadstring|downloadfile|net\.webclient|start-bitstransfer)\b"
+    r"[^\n]*\b(?:iex|invoke-expression|start-process)\b"
+    r"|\b(?:iex|invoke-expression)\b\s*\(?\s*(?:\(|\[|new-object|irm|iwr|invoke-)"
+    r"|(?:^|\s)-(?:e|ec|en|enc|enco|encodedcommand)\s+[A-Za-z0-9+/=]{16,}"
+    r"|frombase64string"
+    r"|base64\s+(?:-d|--decode|-D)\b[^|\n]*\|\s*(?:ba|z)?sh\b"
+    r"|\bcertutil(?:\.exe)?\b[^\n]*-urlcache"
+    r"|\bbitsadmin(?:\.exe)?\b[^\n]*/transfer"
+    r"|\bmshta(?:\.exe)?\b|\bregsvr32(?:\.exe)?\b[^\n]*/i:|\brundll32(?:\.exe)?\b[^\n]*javascript:"
+    r"|/dev/tcp/|\bnc(?:at)?\b[^\n]*\s-[ec]\s"
+    r"|\bpython[0-9.]*\s+-c\s+(?=[^\n]*(?:urlopen|urlretrieve|requests\.get))(?=[^\n]*\b(?:exec|eval)\b)",
+    re.IGNORECASE)
+
+
+def risky_command(target, typ="cmd"):
+    """True für Befehle, die typisch für Schadsoftware sind – oder Programme aus dem Netzwerk."""
+    text = str(target or "")
+    if RISKY_COMMAND_RE.search(text):
+        return True
+    if typ == "app":
+        t = text.strip().strip('"')
+        return t.startswith(("\\\\", "//")) or "://" in t.split(" ")[0]
+    return False
 
 
 def mask_secret(typ, target):
@@ -13363,7 +14142,7 @@ class SetupApi:
                             "kiosk": bool(b.get("kiosk")), "icon": str(b.get("icon") or ""),
                             "image": str(b.get("image") or ""), "locked": locked,
                             "live": live.get(b.get("id"))})
-        types = [[k, label] for k, label in TYPES if allow or k not in ("cmd", "app")]
+        types = [[k, label] for k, label in TYPES_SHOWN if allow or k not in ("cmd", "app")]
         cols, rows = h.grid()
         walls = [{"name": n, "label": label, "kind": kind} for n, label, kind in WALLS if wall_file(n)]
         walls += [{"name": "aurora", "label": "Aurora", "kind": "anim"},
@@ -13377,7 +14156,8 @@ class SetupApi:
                 "theme": theme_settings(cfg), "walls": walls, "builtin": builtin_icons(),
                 "own_images": own_images(), "type_images": TYPE_IMAGES,
                 "dashboard": {"enabled": bool(dash.get("enabled", True)), "city": str(dash.get("city") or "")},
-                "settings": h.device_settings(), "logo_base": LOGO_BASE}
+                "settings": h.device_settings(), "logo_base": LOGO_BASE,
+                "display": dict(display_settings(cfg), **h.display_info()), "platform": DEVICE_WORD}
 
     # -- Speichern ---------------------------------------------------------------
 
@@ -13412,6 +14192,14 @@ class SetupApi:
             if "settings" in data:
                 new["settings"] = self._clean_settings(data["settings"])
                 changed.add("settings")
+            if "display" in data:
+                nd = self._clean_display(data["display"])
+                cur = display_settings(self.host.cfg)
+                if nd != {"screen": cur["screen"], "scale": cur["scale"], "fullscreen": cur["fullscreen"]}:
+                    new["display"] = nd                   # nur wenn sich wirklich etwas ändert
+                    changed.add("display")
+                    if nd["fullscreen"] != cur["fullscreen"]:
+                        changed.add("display:fullscreen")
         except ValueError as exc:
             return 400, {"error": str(exc)}, JSON_TYPE, []
         cfg = self.host.cfg
@@ -13429,6 +14217,11 @@ class SetupApi:
             w = dict(self.settings())
             w["tailscale_only"] = s["tailscale_only"]
             cfg["web_setup"] = w
+        if "display" in new:
+            nd = new["display"]
+            old = cfg.get("display") if isinstance(cfg.get("display"), dict) else {}
+            cfg["display"] = dict(old, screen=nd["screen"], scale=nd["scale"])
+            cfg["start_fullscreen"] = nd["fullscreen"]
         self.host.persist()
         self.host.apply(changed, sorted(fetch), new.get("settings"))
         return 200, dict(self.state(), ok=True), JSON_TYPE, []
@@ -13485,6 +14278,13 @@ class SetupApi:
                 target = normalize_url(target)
             if not name:
                 raise ValueError("Jede Kachel braucht einen Namen")
+            review = bool(base.get("review"))
+            if allow and typ in ("cmd", "app") and (not base or base.get("type") != typ
+                                                    or base.get("target", "") != target):
+                if risky_command(target, typ):
+                    raise ValueError(f"„{name}“: Befehle, die etwas aus dem Internet laden und sofort ausführen, "
+                                     "und Programme aus dem Netzwerk gehen aus Sicherheitsgründen nur am Gerät")
+                review = True            # läuft erst, wenn es am Gerät jemand bestätigt hat
             problem = target_problem(typ, target)
             if problem and not (base and base.get("type") == typ and base.get("target") == target):
                 raise ValueError(f"„{name}“: {problem}")
@@ -13506,8 +14306,26 @@ class SetupApi:
                 base["confirm"] = bool(item.get("confirm"))
             if typ in ("web", "check"):
                 base["kiosk"] = bool(item.get("kiosk"))
+            if review and typ in ("cmd", "app"):
+                base["review"] = True
+            else:
+                base.pop("review", None)
             out.append(base)
         return out
+
+    def _clean_display(self, d):
+        if not isinstance(d, dict):
+            raise ValueError("ungültige Bildschirm-Einstellung")
+        screen = str(d.get("screen") or "auto")
+        if screen != "auto" and not SCREEN_ID_RE.fullmatch(screen):
+            raise ValueError("unbekannter Bildschirm")
+        try:
+            scale = float(d.get("scale") or 0)
+        except (TypeError, ValueError):
+            raise ValueError("ungültige Größe") from None
+        if scale and not any(abs(scale - s) < 0.001 for s in SCALES):
+            raise ValueError("ungültige Größe")
+        return {"screen": screen, "scale": scale, "fullscreen": bool(d.get("fullscreen"))}
 
     def _clean_settings(self, s):
         if not isinstance(s, dict):
@@ -13685,6 +14503,13 @@ class WebSetupServer(QObject):
             except OSError:
                 pass
 
+    def display_info(self):
+        try:
+            return self.win.screen_mgr.info()
+        except Exception:  # noqa: BLE001
+            log_error("Bildschirm-Info")
+            return {"screens": [], "current": "", "auto": 1.0, "used": SCALE[0], "fixed": not SCALE_OURS[0]}
+
     def device_settings(self):
         cur = get_brightness()
         return {"brightness": int(self.cfg.get("brightness") or cur or 100) if cur is not None else None,
@@ -13705,6 +14530,9 @@ class WebSetupServer(QObject):
             win._refresh_dashboard_weather()
         if "theme" in changed:
             win.apply_theme()
+        if "display" in changed:
+            full = "display:fullscreen" in changed
+            QTimer.singleShot(300, lambda: win.apply_display(fullscreen=full))
         if settings:
             if "brightness" in settings and set_brightness(settings["brightness"]):
                 win.night_day_brightness = settings["brightness"]
@@ -13738,6 +14566,12 @@ class WebSetupServer(QObject):
             if not self.server.listen(QHostAddress(any_addr), WEB_SETUP_PORT):
                 self.server.deleteLater()
                 self.server = None
+                # nach einem Neustart hält das alte TouchDeck den Anschluss evtl. noch kurz fest
+                self._retries = getattr(self, "_retries", 0) + 1
+                if self._retries <= 6:
+                    QTimer.singleShot(2000, self._listen)
+            else:
+                self._retries = 0
         elif not want and self.server is not None:
             self.server.close()
             self.server.deleteLater()
@@ -13823,6 +14657,336 @@ class WebSetupServer(QObject):
         self._send(sock, code, out, ctype, extra)
 
 
+# ---------------------------------------------------------------------------
+# Bildschirm: welcher, wie groß – passt sich an, wenn ein Bildschirm an- oder abgesteckt wird
+# ---------------------------------------------------------------------------
+
+SCALES = (1.0, 1.25, 1.5, 1.75, 2.0)                       # wählbare Größen (0 = automatisch)
+SCREEN_ID_RE = re.compile(r"^[^\x00-\x1f\x7f]{1,80}$")
+AUTOSTART_ID = "io.github.kryptostar10.touchdeck"
+RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
+
+
+def auto_scale(width, height):
+    """Größe der Oberfläche für einen Bildschirm (Breite/Höhe in Punkten, ohne TouchDecks Vergrößerung).
+    800 × 480 (7-Zoll-Pi) bleibt 100 %, größere Bildschirme wachsen mit – aber langsamer als die Fläche,
+    damit mehr Kacheln auf eine Seite passen: 1280 × 800 → 125 %, 1920 × 1080 → 150 %, 4K → 200 %."""
+    short, long_ = min(width, height), max(width, height)
+    if short <= 0:
+        return 1.0
+    base = min(short / 480.0, long_ / 800.0)
+    if base < 1.2:
+        return 1.0
+    return max(1.0, min(2.0, math.floor(math.sqrt(base) * 4 + 0.5) / 4))
+
+
+def display_settings(cfg):
+    """Bildschirm-Einstellungen, geprüft: screen = "auto" oder Name, scale = 0 (automatisch) oder fest."""
+    d = cfg.get("display") if isinstance(cfg.get("display"), dict) else {}
+    screen = str(d.get("screen") or "auto")
+    if screen != "auto" and not SCREEN_ID_RE.fullmatch(screen):
+        screen = "auto"
+    try:
+        scale = float(d.get("scale") or 0)
+    except (TypeError, ValueError):
+        scale = 0.0
+    scale = next((s for s in SCALES if abs(scale - s) < 0.001), 0.0)
+    try:
+        auto = float(d.get("auto") or 1)
+    except (TypeError, ValueError):
+        auto = 1.0
+    auto = max(1.0, min(2.0, round(auto * 4) / 4))
+    return {"screen": screen, "scale": scale, "auto": auto, "fullscreen": bool(cfg.get("start_fullscreen"))}
+
+
+def peek_config():
+    """Einstellungen lesen, bevor Qt startet (die Größe muss vorher feststehen)."""
+    try:
+        with open(CONFIG_FILE, encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def prepare_scale(test_mode=False):
+    """Vergrößerung festlegen, bevor Qt startet. Kam QT_SCALE_FACTOR von außen, bleibt sie unangetastet."""
+    env = os.environ.get("QT_SCALE_FACTOR", "").strip()
+    if env and os.environ.get("TOUCHDECK_SCALE") != "1":
+        try:
+            SCALE[0] = max(0.5, min(4.0, float(env)))
+        except ValueError:
+            SCALE[0] = 1.0
+        SCALE_OURS[0] = False
+        return
+    SCALE_OURS[0] = True
+    d = display_settings(peek_config())
+    f = d["scale"] or (1.0 if test_mode else d["auto"])
+    SCALE[0] = f
+    if abs(f - 1.0) > 0.001:
+        os.environ["QT_SCALE_FACTOR"] = f"{f:g}"
+        os.environ["TOUCHDECK_SCALE"] = "1"
+    else:
+        os.environ.pop("QT_SCALE_FACTOR", None)
+        os.environ.pop("TOUCHDECK_SCALE", None)
+
+
+def launch_command():
+    """So wird TouchDeck gestartet – für den Neustart und „Beim Anmelden starten“."""
+    if FROZEN:
+        return [sys.executable]
+    exe = sys.executable
+    if IS_WIN and os.path.basename(exe).lower() == "python.exe":
+        quiet = os.path.join(os.path.dirname(exe), "pythonw.exe")     # ohne schwarzes Fenster
+        if os.path.isfile(quiet):
+            exe = quiet
+    return [exe, os.path.abspath(__file__)]
+
+
+def relaunch():
+    """TouchDeck mit derselben Kommandozeile neu starten (z. B. für eine neue Größe)."""
+    args = launch_command() + [a for a in sys.argv[1:] if a != "--restarted"] + ["--restarted"]
+    try:
+        sys.stdout.flush()
+        sys.stderr.flush()
+    except (OSError, AttributeError, ValueError):
+        pass
+    if IS_WIN:
+        flags = 0x00000008 | 0x00000200            # DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
+        subprocess.Popen(args, close_fds=True, creationflags=flags, env=dict(os.environ))
+        os._exit(0)
+    os.execv(args[0], args)
+
+
+def autostart_file():
+    if IS_MAC:
+        return os.path.expanduser(f"~/Library/LaunchAgents/{AUTOSTART_ID}.plist")
+    return os.path.expanduser("~/.config/autostart/touchdeck.desktop")
+
+
+def autostart_enabled():
+    if IS_WIN:
+        try:
+            import winreg
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY) as k:
+                winreg.QueryValueEx(k, "TouchDeck")
+            return True
+        except OSError:
+            return False
+    return os.path.isfile(autostart_file())
+
+
+def set_autostart(on):
+    """TouchDeck beim Anmelden starten (Windows: Autostart-Eintrag, Mac: LaunchAgent, Linux: Autostart)."""
+    cmd = launch_command()
+    if IS_WIN:
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY, 0, winreg.KEY_SET_VALUE) as k:
+            if on:
+                winreg.SetValueEx(k, "TouchDeck", 0, winreg.REG_SZ, subprocess.list2cmdline(cmd))
+            else:
+                try:
+                    winreg.DeleteValue(k, "TouchDeck")
+                except FileNotFoundError:
+                    pass
+        return
+    path = autostart_file()
+    if not on:
+        try:
+            os.remove(path)
+        except FileNotFoundError:
+            pass
+        return
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    if IS_MAC:
+        import plistlib
+        with open(path, "wb") as f:
+            plistlib.dump({"Label": AUTOSTART_ID, "ProgramArguments": cmd, "RunAtLoad": True,
+                           "ProcessType": "Interactive"}, f)
+        return
+    exec_line = " ".join('"' + c.replace("\\", "\\\\").replace('"', '\\"') + '"' if any(ch in c for ch in ' "\\')
+                         else c for c in cmd)
+    with open(path, "w", encoding="utf-8") as f:
+        f.write("[Desktop Entry]\nType=Application\nName=TouchDeck\nComment=Touch-Starter\n"
+                f"Exec={exec_line}\nIcon={os.path.join(APP_DIR, 'touchdeck.png')}\nTerminal=false\n"
+                "X-GNOME-Autostart-enabled=true\n")
+
+
+def screen_id(screen):
+    return ((screen.name() or screen.model() or "Bildschirm").strip() or "Bildschirm")[:80]
+
+
+def screen_pixels(screen):
+    g = screen.geometry()
+    dpr = screen.devicePixelRatio() or 1.0
+    return int(round(g.width() * dpr)), int(round(g.height() * dpr))
+
+
+def screen_info(screen):
+    w, h = screen_pixels(screen)
+    label = (screen.model() or screen.manufacturer() or "").strip()
+    return {"id": screen_id(screen), "label": label[:60] if label != screen_id(screen) else "", "w": w, "h": h}
+
+
+def pick_screen(cfg):
+    """Gewählter Bildschirm – oder automatisch der größte (bei Gleichstand der Hauptbildschirm)."""
+    app = QApplication.instance()
+    screens = list(app.screens()) if app is not None else []
+    if not screens:
+        return None
+    want = display_settings(cfg)["screen"]
+    if want != "auto":
+        for s in screens:
+            if screen_id(s) == want:
+                return s
+    primary = app.primaryScreen()
+
+    def area(s):
+        w, h = screen_pixels(s)
+        return (w * h, s is primary)
+    return max(screens, key=area)
+
+
+def screen_auto_scale(screen):
+    g = screen.geometry()
+    return auto_scale(g.width() * SCALE[0], g.height() * SCALE[0])
+
+
+def wanted_scale(cfg, screen):
+    d = display_settings(cfg)
+    if d["scale"]:
+        return d["scale"]
+    return screen_auto_scale(screen) if screen is not None else d["auto"]
+
+
+def remember_auto_scale(cfg, value):
+    disp = cfg.get("display") if isinstance(cfg.get("display"), dict) else {}
+    cfg["display"] = dict(disp, auto=value)
+
+
+def scale_needs_restart(cfg):
+    """Beim Start: passt die automatische Größe zum Bildschirm? Sonst einmal neu starten."""
+    if not SCALE_OURS[0] or "--restarted" in sys.argv:
+        return False
+    d = display_settings(cfg)
+    screen = pick_screen(cfg)
+    if d["scale"] or screen is None:
+        return False
+    want = screen_auto_scale(screen)
+    if abs(want - SCALE[0]) < 0.01:
+        return False
+    remember_auto_scale(cfg, want)
+    try:
+        save_config(cfg)
+    except OSError:
+        return False
+    return True
+
+
+class ScreenManager(QObject):
+    """Merkt, wenn Bildschirme an- oder abgesteckt werden: zieht im Vollbild bzw. maximiert auf den
+    gewählten (oder größten) Bildschirm um und startet neu, wenn dort eine andere Größe passt."""
+    changed = pyqtSignal()
+
+    def __init__(self, win):
+        super().__init__(win)
+        self.win = win
+        self.started = time.monotonic()
+        self.last_restart = 0.0
+        self._timer = QTimer(self)
+        self._timer.setSingleShot(True)
+        self._timer.setInterval(1500)               # erst wenn sich alles beruhigt hat
+        self._timer.timeout.connect(self._settle)
+        app = QApplication.instance()
+        app.screenAdded.connect(self._added)
+        app.screenRemoved.connect(lambda _s: self._timer.start())
+        app.primaryScreenChanged.connect(lambda _s: self._timer.start())
+        for s in app.screens():
+            self._watch(s)
+
+    def _watch(self, s):
+        s.geometryChanged.connect(lambda _g: self._timer.start())
+
+    def _added(self, s):
+        self._watch(s)
+        self._timer.start()
+
+    def screens(self):
+        return list(QApplication.instance().screens())
+
+    def target(self):
+        return pick_screen(self.win.cfg)
+
+    def current(self):
+        handle = self.win.windowHandle()
+        s = handle.screen() if handle is not None else None
+        return s or QApplication.instance().primaryScreen()
+
+    def info(self):
+        cur = self.current()
+        target = self.target()
+        return {"screens": [screen_info(s) for s in self.screens()],
+                "current": screen_id(cur) if cur is not None else "",
+                "auto": screen_auto_scale(target) if target is not None else 1.0,
+                "used": SCALE[0], "fixed": not SCALE_OURS[0]}
+
+    def _settle(self, explicit=False):
+        if self.win._closing:
+            return
+        try:
+            target = self.target()
+            win = self.win
+            filling = win.isFullScreen() or win.isMaximized()
+            if target is not None and target is not self.current() and (filling or explicit):
+                win.show_on(target, "full" if win.isFullScreen() else "max" if win.isMaximized() else "normal")
+            self.changed.emit()
+            if not SCALE_OURS[0] or target is None:
+                return
+            want = wanted_scale(win.cfg, target)
+            if abs(want - SCALE[0]) < 0.01:
+                return
+            now = time.monotonic()
+            if not explicit and (not filling or now - self.started < 15 or now - self.last_restart < 60):
+                return
+            self.last_restart = now
+            if not display_settings(win.cfg)["scale"]:
+                remember_auto_scale(win.cfg, want)
+            win._persist()
+            win.toast(f"🖥 TouchDeck passt sich an ({int(round(want * 100))} %) und startet kurz neu …")
+            QTimer.singleShot(1800, win.restart)
+        except Exception:  # noqa: BLE001 – ein Bildschirmwechsel darf TouchDeck nie beenden
+            log_error("Bildschirm")
+
+    def settle_now(self):
+        self._timer.stop()
+        self._settle(explicit=True)
+
+
+class DimOverlay(QWidget):
+    """Dunkelt das Bild ab, wenn der Bildschirm keine eigene Helligkeit hat (Mac, Windows, HDMI)."""
+
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.setAttribute(WA_MOUSE_TRANSPARENT, True)
+        self.alpha = 0
+        self.hide()
+
+    def set_level(self, pct):
+        pct = max(3, min(100, int(pct)))
+        self.alpha = int(round(255 * 0.88 * (100 - pct) / 97))
+        if self.alpha <= 0:
+            self.hide()
+            return
+        self.setGeometry(self.parentWidget().rect())
+        self.show()
+        self.update()
+
+    def paintEvent(self, _event):
+        p = QPainter(self)
+        p.fillRect(self.rect(), QColor(0, 0, 0, self.alpha))
+        p.end()
+
+
 class MainWindow(QMainWindow):
     def __init__(self, cfg):
         super().__init__()
@@ -13836,7 +15000,7 @@ class MainWindow(QMainWindow):
         self.procs = set()
         self.children_procs = []
         self.setWindowTitle("TouchDeck")
-        icon_file = os.path.join(os.path.dirname(os.path.abspath(__file__)), "touchdeck.png")
+        icon_file = os.path.join(APP_DIR, "touchdeck.png")
         if os.path.isfile(icon_file):
             self.setWindowIcon(QIcon(icon_file))
         self.logos = LogoService(self)
@@ -13851,6 +15015,7 @@ class MainWindow(QMainWindow):
         TS_SUFFIX[0] = str(cfg.get("ts_suffix") or "")
         self.backdrop = Backdrop(self)
         BACKDROP[0] = self.backdrop
+        self.screen_mgr = ScreenManager(self)          # vor den Seiten: die Einstellungen hören darauf
         try:
             self.backdrop.configure(theme_settings(cfg))
             apply_font(theme_settings(cfg)["font"])
@@ -13924,6 +15089,8 @@ class MainWindow(QMainWindow):
         self.backdrop.changed.connect(self.home.apply_theme)
         self.backdrop.frame.connect(self.home.backdrop_frame)
 
+        self.dimmer = DimOverlay(central)                  # über den Seiten, unter Meldungen und Fragen
+        SOFT_DIM["apply"] = self.dimmer.set_level if hw_backlight() is None else None
         self.overlay = Overlay(central)
         self.pinpad = PinPad(central)
         self.prompt = TextPrompt(central)
@@ -13958,7 +15125,7 @@ class MainWindow(QMainWindow):
         self.mpris_pos_time = None
         self.spotify_state_time = time.time()
         self.volume = SystemVolume(self)
-        self.media = MediaWatcher(self)
+        self.media = make_media_watcher(self)
         self.media.changed.connect(self._media_changed)
         self.media.details.connect(self._media_details)
         self.home.dashboard.media_action.connect(self._media_action)
@@ -14182,7 +15349,7 @@ class MainWindow(QMainWindow):
             {"previous": self.spotify.previous, "next": self.spotify.next,
              "play-pause": self.spotify.play_pause}[action]()
         else:
-            MediaWatcher.command("play-pause" if action == "play-pause" else action)
+            self.media.command("play-pause" if action == "play-pause" else action)
         QTimer.singleShot(600, self._poll_media)
 
     def _set_volume(self, percent):
@@ -14196,20 +15363,13 @@ class MainWindow(QMainWindow):
         if not (self.stack.currentWidget() is self.home and self.home.on_dashboard()):
             return
         if self._media_source() == "mpris" and (self.mpris_details or {}).get("status") == "Playing":
-            proc = QProcess(self)
-
-            def done(*_a, p=proc):
+            def got(ms):
                 if self._closing:
                     return
-                try:
-                    self.mpris_pos_ms = int(float(bytes(p.readAllStandardOutput()).decode().strip()) * 1000)
-                    self.mpris_pos_time = time.time()
-                    self._update_media_bar()
-                except (ValueError, RuntimeError):
-                    pass
-                p.deleteLater()
-            proc.finished.connect(done)
-            proc.start("playerctl", [f"--player={MEDIA_PLAYERS}", "position"])
+                self.mpris_pos_ms = ms
+                self.mpris_pos_time = time.time()
+                self._update_media_bar()
+            self.media.position(self, got)
         self._poll_n = getattr(self, "_poll_n", 0) + 1
         if self._poll_n % 5 == 1 and self._media_source() != "spotify":
             self.volume.get(self.home.dashboard.media.set_volume)
@@ -14480,6 +15640,48 @@ class MainWindow(QMainWindow):
             self.pinpad.setGeometry(self.centralWidget().rect())
         if self.prompt.isVisible():
             self.prompt.setGeometry(self.centralWidget().rect())
+        if self.dimmer.isVisible():
+            self.dimmer.setGeometry(self.centralWidget().rect())
+
+    def restart(self):
+        """Beenden und gleich wieder starten (z. B. mit neuer Größe) – im Vollbild auch wieder im Vollbild."""
+        if self.isFullScreen() and "--fullscreen" not in sys.argv:
+            sys.argv.append("--fullscreen")
+        RESTART[0] = True
+        QApplication.instance().quit()
+
+    def show_on(self, screen, mode):
+        """Auf einen Bildschirm bringen: "full" = Vollbild, "max" = maximiert, "normal" = Fenster mittig."""
+        try:
+            if screen is not None:
+                if self.isFullScreen() or self.isMaximized():
+                    self.showNormal()                    # erst lösen, dann umziehen
+                self.winId()                             # Fenster anlegen, damit es einen Bildschirm hat
+                handle = self.windowHandle()
+                if handle is not None and handle.screen() is not screen:
+                    handle.setScreen(screen)
+                geo = screen.availableGeometry() if mode != "full" else screen.geometry()
+                if mode == "normal":
+                    w, h = min(self.width(), geo.width()), min(self.height(), geo.height())
+                    self.setGeometry(geo.x() + (geo.width() - w) // 2, geo.y() + (geo.height() - h) // 2, w, h)
+                else:
+                    self.setGeometry(geo)
+        except Exception:  # noqa: BLE001
+            log_error("Bildschirm")
+        if mode == "full":
+            self.set_fullscreen(True)
+        elif mode == "max":
+            self.showMaximized()
+        else:
+            self.show()
+
+    def apply_display(self, fullscreen=False):
+        """Bildschirm-Einstellungen übernehmen (am Gerät oder im Browser geändert). fullscreen=True:
+        „Vollbild beim Start“ wurde umgestellt – dann gleich auch jetzt."""
+        d = display_settings(self.cfg)
+        if fullscreen and d["fullscreen"] != self.isFullScreen():
+            self.set_fullscreen(d["fullscreen"])
+        self.screen_mgr.settle_now()
 
     def keyPressEvent(self, event):
         if self.sleep_cover.isVisible():          # Tastatur weckt auch
@@ -14594,6 +15796,8 @@ class MainWindow(QMainWindow):
             self.toast(f"🍎 {btn.get('name', '')} …")
             mac_call(self, "run " + name, lambda ok, out, n=btn.get("name", ""): self.toast(
                 f"✓ {n} läuft auf dem Mac" if ok else f"✗ {n}: {(out.splitlines() or ['Fehler'])[-1][:90]}"))
+        elif typ in ("app", "cmd") and btn.get("review"):
+            self._review_and_run(btn)
         elif typ == "app":
             self.launch_app(btn)
         elif typ == "cmd":
@@ -14602,6 +15806,28 @@ class MainWindow(QMainWindow):
                                  lambda b=btn: self.run_cmd(b), danger=True)
             else:
                 self.run_cmd(btn)
+
+    def _review_and_run(self, btn):
+        """Im Browser angelegte oder geänderte Befehle/Programme laufen erst, wenn sie hier am Gerät
+        jemand gesehen und bestätigt hat (mit PIN, falls eine gesetzt ist)."""
+        target = str(btn.get("target", ""))
+        shown = target if len(target) <= 220 else target[:217] + "…"
+        text = (f"„{btn.get('name', '')}“ wurde im Browser angelegt oder geändert:\n\n{shown}\n\n"
+                "Nur ausführen, wenn du das selbst eingetragen hast.")
+        if risky_command(target, btn.get("type")):
+            text = "⚠ Sieht aus wie Schadsoftware (lädt etwas aus dem Internet und führt es aus).\n\n" + text
+
+        def ok():
+            for b in self.cfg.get("buttons", []):
+                if b.get("id") == btn.get("id"):
+                    b.pop("review", None)
+            btn.pop("review", None)
+            self._persist()
+            if btn.get("type") == "app":
+                self.launch_app(btn)
+            else:
+                self.run_cmd(btn)
+        self.require_unlock(lambda: self.overlay.ask(text, "Ausführen", ok, danger=True))
 
     def open_earnwatch(self, btn):
         """EarnWatch selbst in TouchDeck öffnen – nur die Adresse, der Widget-Schlüssel bleibt draußen."""
@@ -14619,9 +15845,31 @@ class MainWindow(QMainWindow):
         self.tailscale_page.open()
         self.stack.setCurrentWidget(self.tailscale_page)
 
-    def launch_app(self, btn):
+    def _launch_windows(self, btn, target):
+        """Windows: Verknüpfungen und Programme wie ein Doppelklick im Explorer starten."""
+        path = target.strip().strip('"')
         try:
-            args = shlex.split(btn.get("target", ""))
+            if os.path.isfile(path) and path.lower().endswith((".lnk", ".exe", ".bat", ".cmd", ".msc")):
+                os.startfile(path)                      # noqa: S606 – nur von dir eingetragene Programme
+            else:
+                subprocess.Popen(target, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                 stderr=subprocess.DEVNULL, env=clean_env(), close_fds=True)
+        except OSError as exc:
+            self.toast(f"Start fehlgeschlagen: {exc.strerror or exc}")
+            return
+        if self.isFullScreen():
+            self.set_fullscreen(False)
+        self.toast(f"{btn.get('name', '')} wird gestartet …")
+
+    def launch_app(self, btn):
+        target = str(btn.get("target", "")).strip()
+        if IS_WIN and target:
+            self._launch_windows(btn, target)
+            return
+        if IS_MAC and target.endswith(".app") and os.path.isdir(target):
+            target = "open -a " + shlex.quote(target)
+        try:
+            args = shlex.split(target)
         except ValueError:
             self.toast("Programmaufruf ist fehlerhaft (Anführungszeichen?)")
             return
@@ -14629,7 +15877,8 @@ class MainWindow(QMainWindow):
             return
         args = resolve_program(args)
         if args[0] in ("chromium", "chromium-browser") and not shutil.which(args[0]):
-            self.toast("Chromium ist nicht installiert – im Terminal: sudo apt install chromium")
+            self.toast("Chromium ist nicht installiert – im Terminal: sudo apt install chromium" if IS_LINUX
+                       else "Chromium ist nicht installiert")
             return
         log_path = os.path.join(CACHE_DIR, "start.log")
         try:
@@ -14679,14 +15928,12 @@ class MainWindow(QMainWindow):
     def run_cmd(self, btn):
         proc = QProcess(self)
         proc.setProcessChannelMode(MERGED_CHANNELS)
-        env = QProcessEnvironment.systemEnvironment()
-        env.remove("QTWEBENGINE_CHROMIUM_FLAGS")
-        proc.setProcessEnvironment(env)
+        proc.setProcessEnvironment(child_environment())
         self.procs.add(proc)
         proc.finished.connect(lambda *a, p=proc, b=btn: self._cmd_done(p, b))
         proc.errorOccurred.connect(lambda err, p=proc, b=btn: self._cmd_error(p, b, err))
-        # pipefail: ein Fehler irgendwo in einer Befehlskette zählt als Fehler
-        proc.start("/bin/bash", ["-o", "pipefail", "-c", btn.get("target", "")])
+        prog, args = shell_command(btn.get("target", ""))
+        proc.start(prog, args)
         self.toast(f"{btn.get('name', '')} läuft …")
         QTimer.singleShot(120000, lambda p=proc: self._cmd_timeout(p))
 
@@ -14740,6 +15987,18 @@ class MainWindow(QMainWindow):
         self.hub.sync()
 
     def on_saved(self, data):
+        old = next((b for b in self.cfg.get("buttons", []) if b.get("id") == data.get("id")), None)
+        changed = old is None or old.get("target") != data.get("target") or old.get("type") != data.get("type")
+        if data.get("type") in ("cmd", "app") and changed and risky_command(data.get("target", ""), data.get("type")):
+            self.overlay.ask("⚠ Dieser Befehl lädt etwas aus dem Internet und führt es sofort aus – oder startet ein "
+                             "Programm aus dem Netzwerk. Genau so arbeitet oft Schadsoftware.\n\n"
+                             "Nur speichern, wenn du genau weißt, was er tut.",
+                             "Trotzdem speichern", lambda: self._store_saved(data), danger=True)
+            return
+        self._store_saved(data)
+
+    def _store_saved(self, data):
+        data.pop("review", None)              # am Gerät gespeichert = gesehen
         idx = self._index(data["id"])
         if idx >= 0:
             self.cfg["buttons"][idx] = data
@@ -14840,6 +16099,206 @@ def install_error_log():
     sys.excepthook = hook
 
 
+# ---------------------------------------------------------------------------
+# Selbsttest: startet TouchDeck ohne Benutzer, klickt sich durch, macht Bildschirmfotos und prüft
+# das Fehlerprotokoll. Läuft auch ohne Bildschirm (QT_QPA_PLATFORM=offscreen) – so prüft GitHub die
+# fertigen Apps auf echten Windows-, Mac- und Linux-Rechnern.
+# ---------------------------------------------------------------------------
+
+def selftest_target():
+    if "--selftest" not in sys.argv:
+        return None
+    i = sys.argv.index("--selftest")
+    out = sys.argv[i + 1] if i + 1 < len(sys.argv) and not sys.argv[i + 1].startswith("--") else "selbsttest"
+    return os.path.abspath(out)
+
+
+def run_selftest(app, win, out_dir):
+    os.makedirs(out_dir, exist_ok=True)
+    results = []
+    started = time.monotonic()
+    state = {"i": 0, "done": False, "web": None}
+
+    def shot(name):
+        try:
+            win.grab().save(os.path.join(out_dir, name + ".png"), "PNG")
+        except Exception:  # noqa: BLE001
+            log_error("Selbsttest Bild")
+
+    def check(name, fn):
+        try:
+            ok, detail = fn()
+        except Exception as exc:  # noqa: BLE001
+            log_error("Selbsttest " + name)
+            ok, detail = False, f"{type(exc).__name__}: {exc}"
+        results.append({"name": name, "ok": bool(ok), "detail": str(detail)[:300]})
+
+    def grid_is(want):
+        def fn():
+            win.home.rebuild()
+            got = win.home.grid_size()
+            return got == want, f"Raster {got[0]} × {got[1]} (erwartet {want[0]} × {want[1]})"
+        return fn
+
+    def resize(w, h):
+        win.showNormal()
+        win.resize(w, h)
+
+    def theme(**kw):
+        t = dict(theme_settings(win.cfg))
+        t.update(kw)
+        win.cfg["theme"] = t
+        win.apply_theme()
+
+    def stats():
+        read_system_stats(None)
+        time.sleep(0.3)
+        st, _ = read_system_stats(read_system_stats(None)[1])
+        return st.get("ram") is not None and st.get("disk") is not None, json.dumps(st)
+
+    def web_api():
+        api = win.websetup.api
+        st = api.state()
+        json.dumps(st)
+        code, body, _ctype, _extra = api.handle("GET", "/", {"host": "localhost"}, b"")
+        return code == 200 and b"<html" in body.lower() and "display" in st, f"Status {code}"
+
+    def screens():
+        info = win.screen_mgr.info()
+        json.dumps(info)
+        sizes = [auto_scale(800, 480), auto_scale(1280, 800), auto_scale(1920, 1080), auto_scale(3840, 2160)]
+        return sizes == [1.0, 1.25, 1.5, 2.0] and bool(info["screens"]), f"{info} · {sizes}"
+
+    def dim():
+        if hw_backlight() is not None:
+            return True, "echte Helligkeit"
+        set_brightness(40)
+        visible = win.dimmer.isVisible()
+        set_brightness(100)
+        return visible and not win.dimmer.isVisible(), "Abdunkeln an/aus"
+
+    toasts = []
+    show_toast = win.toast
+
+    def record(text):
+        toasts.append(str(text))
+        show_toast(text)
+    win.toast = record                      # Meldungen mitschreiben (für die Prüfung des Befehls)
+
+    def command_started():
+        win.run_cmd({"name": "Selbsttest", "target": "echo touchdeck-ok"})
+
+    def command_ok():
+        hit = [t for t in toasts if "Selbsttest" in t]
+        return any("touchdeck-ok" in t and t.startswith("✓") for t in hit), " | ".join(hit) or "keine Meldung"
+
+    def web_start():
+        try:
+            view_cls, _page, _profile, _settings = webengine()
+            view = view_cls()
+            view.resize(400, 300)
+            state["web"] = {"view": view, "ok": None}
+            view.loadFinished.connect(lambda ok: state["web"].__setitem__("ok", bool(ok)))
+            view.setHtml("<html><body><h1>TouchDeck</h1></body></html>")
+        except Exception as exc:  # noqa: BLE001
+            state["web"] = {"view": None, "ok": False, "error": f"{type(exc).__name__}: {exc}"}
+
+    def web_ok():
+        w = state["web"] or {}
+        return w.get("ok") is True, w.get("error") or ("geladen" if w.get("ok") else f"nicht geladen ({w.get('ok')})")
+
+    def error_log():
+        try:
+            with open(ERROR_LOG, encoding="utf-8") as f:
+                text = f.read().strip()
+        except OSError:
+            text = ""
+        return not text, text[-1500:] if text else "leer"
+
+    steps = [
+        (1500, lambda: (resize(800, 480), win.show())),
+        (300, lambda: check("Raster 800 × 480", grid_is((4, 3)))),
+        (600, lambda: shot("01-startseite-800x480")),
+        (800, lambda: win.home.pager.go(1, 1, animate=False)),
+        (300, lambda: shot("02-kacheln-800x480")),
+        (1200, lambda: resize(1280, 720)),
+        (300, lambda: check("Raster 1280 × 720", grid_is((6, 5)))),
+        (300, lambda: shot("03-kacheln-1280x720")),
+        (1200, lambda: resize(1920, 1080)),
+        (300, lambda: check("Raster 1920 × 1080", grid_is((6, 5)))),
+        (300, lambda: shot("04-kacheln-1920x1080")),
+        (1500, lambda: (resize(1024, 600), theme(wall="aurora", motion="smooth", effect="snow"))),
+        (300, lambda: check("Aurora und Schnee", lambda: (win.backdrop.active(), "Hintergrund aktiv"))),
+        (300, lambda: shot("05-aurora")),
+        (300, lambda: theme(wall="duenen", motion="soft", effect="none", tiles="glass")),
+        (1000, lambda: win.home.pager.go(0, -1, animate=False)),
+        (300, lambda: shot("06-startseite-duenen")),
+        (1000, lambda: win.open_settings()),
+        (300, lambda: check("Einstellungen „Bildschirm“", lambda: (len(win.settings_page.scr_btns) >= 2,
+                                                                 f"{len(win.settings_page.scr_btns)} Knöpfe"))),
+        (300, lambda: shot("07-einstellungen")),
+        (600, lambda: (win.go_home(), win.home.set_edit_mode(True))),
+        (300, lambda: shot("08-bearbeiten")),
+        (600, lambda: win.home.set_edit_mode(False)),
+        (100, lambda: check("Systemwerte", stats)),
+        (100, lambda: check("Bildschirme und Größen", screens)),
+        (100, lambda: check("Einrichtung im Browser", web_api)),
+        (300, lambda: check("Abdunkeln", dim)),
+        (4000, command_started),
+        (100, lambda: check("Befehl ausführen", command_ok)),
+        (800, lambda: win.sleep()),
+        (900, lambda: (win.wake(), win._after_wake())),
+        (12000, web_start),
+        (100, lambda: check("Eingebauter Browser", web_ok)),
+        (100, lambda: check("Fehlerprotokoll leer", error_log)),
+    ]
+
+    def finish():
+        if state["done"]:
+            return
+        state["done"] = True
+        ok = bool(results) and all(r["ok"] for r in results)
+        report = {"version": __version__, "system": sys.platform, "pi": IS_PI, "qt6": QT6, "frozen": FROZEN,
+                  "scale": SCALE[0], "seconds": round(time.monotonic() - started, 1), "ok": ok, "checks": results}
+        try:
+            with open(os.path.join(out_dir, "bericht.json"), "w", encoding="utf-8") as f:
+                json.dump(report, f, ensure_ascii=False, indent=2)
+        except OSError:
+            pass
+        try:
+            for r in results:
+                print(("✓ " if r["ok"] else "✗ ") + r["name"] + " – " + r["detail"], flush=True)
+            print("SELBSTTEST " + ("BESTANDEN" if ok else "FEHLGESCHLAGEN"), flush=True)
+        except (OSError, AttributeError, ValueError):
+            pass                            # ohne Konsole (pythonw): nur der Bericht
+        state["rc"] = 0 if ok else 1
+        QTimer.singleShot(200, app.quit)
+
+    def next_step():
+        if state["done"]:
+            return
+        if state["i"] >= len(steps):
+            finish()
+            return
+        delay, fn = steps[state["i"]]
+        state["i"] += 1
+        try:
+            fn()
+        except Exception as exc:  # noqa: BLE001
+            log_error("Selbsttest")
+            results.append({"name": f"Schritt {state['i']}", "ok": False, "detail": f"{type(exc).__name__}: {exc}"})
+        QTimer.singleShot(delay, next_step)
+
+    def too_long():
+        results.append({"name": "Zeitlimit", "ok": False, "detail": "Selbsttest hat zu lange gedauert"})
+        finish()
+
+    QTimer.singleShot(0, next_step)
+    QTimer.singleShot(180000, too_long)
+    app.exec()
+    return state.get("rc", 1)
+
+
 def main():
     if "--fan" in sys.argv:
         sys.exit(fan_service())          # nur Lüfter, ohne Oberfläche und ohne Browser
@@ -14847,11 +16306,21 @@ def main():
         sys.stderr.write("TouchDeck bitte als normaler Benutzer starten, nicht als root/mit sudo.\n"
                          "(Als root wäre der Schutz des eingebauten Browsers abgeschaltet.)\n")
         sys.exit(1)
+    extend_path()
     install_error_log()
     windowed = "--windowed" in sys.argv
+    selftest_dir = selftest_target()
+    prepare_scale(test_mode=windowed or selftest_dir is not None)
+    if not QT6 and not IS_PI:
+        for name in ("AA_EnableHighDpiScaling", "AA_UseHighDpiPixmaps"):     # scharf auf 4K/Retina (Qt 5)
+            try:
+                QApplication.setAttribute(_enum(Qt, "ApplicationAttribute", name), True)
+            except AttributeError:
+                pass
     QApplication.setAttribute(AA_SHARE_GL)
     app = QApplication(sys.argv)
     app.setApplicationName("TouchDeck")
+    safe_working_dir()
     _wipe_and_protect_web_data()
     app.setStyleSheet(APP_STYLE)
     setup_icon_theme()
@@ -14863,20 +16332,29 @@ def main():
             os.chmod(CONFIG_DIR, 0o700)
         except OSError:
             pass
+    if selftest_dir is not None and "--no-splash" not in sys.argv:
+        sys.argv.append("--no-splash")
+    if not windowed and selftest_dir is None and scale_needs_restart(cfg):
+        relaunch()                                      # andere Größe für diesen Bildschirm
     win = MainWindow(cfg)
     app.aboutToQuit.connect(win.shutdown)
+    if selftest_dir is not None:
+        sys.exit(run_selftest(app, win, selftest_dir))
 
+    screen = win.screen_mgr.target()
+    win.resize(800, 480)
     if windowed:
-        win.resize(800, 480)
-        win.show()
+        win.show_on(screen, "normal")
     elif cfg.get("start_fullscreen") or "--fullscreen" in sys.argv:
-        win.set_fullscreen(True)
+        win.show_on(screen, "full")
     else:
-        win.resize(800, 480)
-        win.showMaximized()
+        win.show_on(screen, "max")
 
     rc = app.exec()
+    again = RESTART[0]
     del win
+    if again:
+        relaunch()
     sys.exit(rc)
 
 

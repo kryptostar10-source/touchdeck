@@ -1,0 +1,156 @@
+# Baut TouchDeck als App für Windows und Mac, startet die fertigen Apps zur Probe auf echten Windows-,
+# Mac- und Linux-Rechnern (Selbsttest ohne Bildschirm) und legt sie mit Prüfsummen und
+# Herkunftsnachweis als GitHub-Release „TouchDeck X.Y.Z“ ab. Gebaut wird nur aus diesem Quellcode.
+name: App
+on:
+  push:
+    branches: [main]
+    paths:
+      - "touchdeck.py"
+      - "web/**"
+      - "walls/**"
+      - "icons/**"
+      - "touchdeck.png"
+      - "touchdeck.ico"
+      - "packaging/**"
+      - "install-mac.sh"
+      - "install-windows.ps1"
+      - ".github/workflows/app.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: app-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  linux:
+    name: Linux (Selbsttest)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Bibliotheken für Qt
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libegl1 libgl1 libxkbcommon0 libxkbcommon-x11-0 \
+            libfontconfig1 libdbus-1-3 libnss3 libxcomposite1 libxdamage1 libxrandr2 libxtst6 libxshmfence1 \
+            libgbm1 libasound2t64 libxkbfile1 fonts-noto-color-emoji
+      - run: python -m pip install --disable-pip-version-check -r packaging/requirements-app.txt
+      - name: Selbsttest (echtes Qt, ohne Bildschirm)
+        env:
+          QT_QPA_PLATFORM: offscreen
+          QTWEBENGINE_DISABLE_SANDBOX: "1"
+          QTWEBENGINE_CHROMIUM_FLAGS: "--disable-gpu"
+        run: python -I touchdeck.py --selftest selbsttest-linux
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: selbsttest-linux
+          path: selbsttest-linux
+
+  windows:
+    name: Windows-App
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          architecture: x64
+      - name: Zusammenstellen (signiertes Python + TouchDeck)
+        run: python packaging/build_windows.py
+      - name: Selbsttest der fertigen App
+        env:
+          QT_QPA_PLATFORM: offscreen
+          QTWEBENGINE_CHROMIUM_FLAGS: "--disable-gpu"
+        run: build\TouchDeck\python\python.exe build\TouchDeck\app\touchdeck.py --selftest selbsttest-windows
+      - uses: actions/upload-artifact@v4
+        with:
+          name: app-windows
+          path: dist/TouchDeck-windows-x64.zip
+          compression-level: 0
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: selbsttest-windows
+          path: selbsttest-windows
+
+  mac:
+    name: Mac-App
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - run: python -m pip install --disable-pip-version-check -r packaging/requirements-app.txt pyinstaller pillow
+      - name: App bauen
+        run: pyinstaller --noconfirm --clean packaging/touchdeck-mac.spec
+      - name: Signieren (ohne Apple-Zertifikat) und prüfen
+        run: |
+          codesign --force --deep --sign - dist/TouchDeck.app
+          codesign --verify --deep --strict dist/TouchDeck.app
+      - name: Selbsttest der fertigen App
+        env:
+          QT_QPA_PLATFORM: offscreen
+          QTWEBENGINE_CHROMIUM_FLAGS: "--disable-gpu"
+        run: dist/TouchDeck.app/Contents/MacOS/TouchDeck --selftest selbsttest-mac
+      - name: Packen
+        run: |
+          cd dist
+          ditto -c -k --sequesterRsrc --keepParent TouchDeck.app TouchDeck-mac-arm64.zip
+          tar -czf TouchDeck-mac-arm64.tar.gz TouchDeck.app
+      - uses: actions/upload-artifact@v4
+        with:
+          name: app-mac
+          path: |
+            dist/TouchDeck-mac-arm64.zip
+            dist/TouchDeck-mac-arm64.tar.gz
+          compression-level: 0
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: selbsttest-mac
+          path: selbsttest-mac
+
+  release:
+    name: Release
+    needs: [linux, windows, mac]
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: app-*
+          path: dl
+          merge-multiple: true
+      - name: Prüfsummen
+        run: |
+          cd dl
+          sha256sum TouchDeck-* > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+      - name: Herkunftsnachweis (gebaut von diesem Projekt bei GitHub)
+        uses: actions/attest-build-provenance@v2
+        continue-on-error: true
+        with:
+          subject-path: "dl/TouchDeck-*"
+      - name: Release anlegen oder aktualisieren
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          V=$(python3 -c "import re;print(re.search(r'__version__ = \"([^\"]+)\"', open('touchdeck.py', encoding='utf-8').read()).group(1))")
+          if gh release view "v$V" >/dev/null 2>&1; then
+            gh release upload "v$V" dl/* --clobber
+          else
+            gh release create "v$V" dl/* --title "TouchDeck $V" --notes-file packaging/release-notes.md --target "$GITHUB_SHA"
+          fi

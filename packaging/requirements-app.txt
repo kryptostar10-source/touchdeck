@@ -1,0 +1,5 @@
+# Pakete für die fertigen Apps (Mac/Windows) und für den Start aus dem Quellcode auf Mac/Windows.
+# Unter Linux kommen PyQt und der Browser-Teil aus der Paketverwaltung (install.sh).
+PyQt6>=6.6
+PyQt6-WebEngine>=6.6
+psutil>=5.9
