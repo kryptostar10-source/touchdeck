@@ -6124,6 +6124,8 @@ class SwipePager(QWidget):
         self._press = None
         self._drag = False
         self._pre = False
+        self._slop = 0.0           # Weg bis zum Erkennen des Wischens – wird abgezogen (kein Sprung am Anfang)
+        self._hist = []            # (Zeit, Weg) der letzten Bewegungen: Tempo beim Loslassen
         self._target = None
         self._t0 = 0.0
         # beim Wischen ein Bild pro Bildschirm-Takt statt bei jeder Mausbewegung (Mäuse und Touchpads
@@ -6285,7 +6287,10 @@ class SwipePager(QWidget):
         if self._settle is None:
             off = self._off
         else:
-            off = self._settle[0] + (self._settle[1] - self._settle[0]) * t
+            # Bremskurve mit Anfangstempo k (Hermite): 0 = aus dem Stand, 3 = wie „OutCubic“
+            a, b, k = self._settle
+            ease = k * (t * t * t - 2 * t * t + t) + 3 * t * t - 2 * t * t * t
+            off = a + (b - a) * ease
         if self.backdrop and backdrop_on():
             BACKDROP[0].paint(p, self.rect(), self.size())
         else:
@@ -6305,17 +6310,41 @@ class SwipePager(QWidget):
         if self.decorate is not None:
             self.decorate(p, placed)
 
-    def _settle_to(self, index, end_off):
+    def _release_velocity(self):
+        """Tempo des Fingers beim Loslassen (Punkte/ms) aus den letzten Bewegungen – 0, wenn er stand."""
+        hist = self._hist
+        now = time.monotonic()
+        if len(hist) < 2 or now - hist[-1][0] > 0.06:
+            return 0.0
+        recent = [h for h in hist if hist[-1][0] - h[0] <= 0.08]
+        if len(recent) < 2:
+            recent = hist[-2:]
+        dt = (recent[-1][0] - recent[0][0]) * 1000.0
+        return (recent[-1][1] - recent[0][1]) / dt if dt >= 4.0 else 0.0
+
+    def _settle_to(self, index, end_off, velocity=None):
+        """Ausrollen bis end_off. Mit velocity (Fingertempo beim Loslassen) beginnt die Bewegung genau so
+        schnell wie der Finger war und bremst sanft – kein Ruck zwischen Finger und Animation."""
         w = max(1, self.width())
         start = self._off
         dist = abs(end_off - start)
-        self._settle = (start, float(end_off))
+        duration = 150.0 + 230.0 * min(1.0, dist / w)
+        if velocity is None:
+            k = 2.0                                      # Umblättern per Tipp: zügig los, sanft an
+        elif dist < 0.5 or (end_off - start) * velocity <= 0:
+            k = 0.0                                      # Finger stand oder zog zurück: sanft los
+        else:
+            v = abs(velocity)
+            if v * duration / dist > 3.0:                # schneller Wisch: kürzer, damit es mitkommt
+                duration = max(110.0, 3.0 * dist / v)
+            k = min(3.0, v * duration / dist)
+        self._settle = (start, float(end_off), k)
         if index != self.index:
             self.heading.emit(index)
         if BENCH[0] is not None:
-            bench("A")
-        self.layer.play(self.rect(), self._draw, duration=int(140 + 200 * min(1.0, dist / w)),
-                        curve="OutCubic", done=lambda i=index: self._settled(i))
+            bench("A", f"{k:.2f}", f"{duration:.0f}")
+        self.layer.play(self.rect(), self._draw, duration=int(duration), curve="Linear",
+                        done=lambda i=index: self._settled(i))
 
     def _settled(self, index):
         changed = index != self.index
@@ -6453,18 +6482,24 @@ class SwipePager(QWidget):
                     self.anim.stop()
                     self._relayout()
                     self._cancel_press()
+                    self._slop = math.copysign(min(abs(dx), 22.0), dx)
+                    self._hist = []
                     if self.smooth:
                         self._begin(self.index)
-                        self._off = float(dx)
+                        self._off = float(dx) - self._slop
                         self._ensure_side(-1 if dx > 0 else 1)
                         self.layer.hold(self.rect(), self._draw)
                 else:
                     return False
+            now = time.monotonic()
+            self._hist.append((now, float(dx)))
+            if len(self._hist) > 12:
+                del self._hist[:-12]
             if self.smooth:
                 if BENCH[0] is not None:
                     bench("M")
                 w = self.width()
-                self._off = float(max(-w, min(w, dx)))
+                self._off = float(max(-w, min(w, dx - self._slop)))
                 if self._off:
                     self._ensure_side(-1 if self._off > 0 else 1)
                 self._request_frame()
@@ -6480,19 +6515,20 @@ class SwipePager(QWidget):
         self._frame.stop()
         if not was_drag:
             return False
-        speed = dx / max(0.01, time.time() - self._t0)
+        vel = self._release_velocity()          # Punkte pro Millisekunde, + = Inhalt nach rechts
         w = self.width()
         n = len(self.pages)
-        if dx < -w * 0.18 or speed < -700:
+        moved = dx - self._slop
+        if vel < -0.45 or (abs(vel) <= 0.45 and moved < -w * 0.18):
             step = 1
-        elif dx > w * 0.18 or speed > 700:
+        elif vel > 0.45 or (abs(vel) <= 0.45 and moved > w * 0.18):
             step = -1
         else:
             step = 0
         if self.smooth and self.layer.active():
             if step:
                 self._ensure_side(step)
-            self._settle_to((self.index + step) % n, -step * w)
+            self._settle_to((self.index + step) % n, -step * w, vel)
         else:
             self.go(self.index + step, step)
         return False   # der Knopf bekommt das Loslassen, ist aber nicht mehr gedrückt → kein Klick

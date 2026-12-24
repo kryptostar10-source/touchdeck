@@ -55,13 +55,14 @@ def xdo(*args, env=None, timeout=60):
     subprocess.run(["xdotool", *[str(a) for a in args]], check=True, timeout=timeout, env=env)
 
 
-def swipe(env, x0, x1, dur, hold=0.0, y=600, hz=120):
-    """Ein Wischer: Finger auf, gleichmäßig beschleunigen und bremsen (wie ein Daumen), loslassen."""
+def swipe(env, x0, x1, dur, hold=0.0, y=600, hz=120, flick=True):
+    """Ein Wischer wie mit dem Daumen: Finger auf, beschleunigen, loslassen – bei flick=True noch in voller
+    Bewegung (wie meistens), sonst erst abbremsen und still stehen, dann loslassen."""
     steps = max(2, int(dur * hz))
     args = ["mousemove", x0, y, "mousedown", 1]
     for i in range(1, steps + 1):
         t = i / steps
-        e = t * t * (3 - 2 * t)
+        e = t * t * (2.2 - 1.2 * t) if flick else t * t * (3 - 2 * t)
         args += ["sleep", f"{1 / hz:.4f}", "mousemove", round(x0 + (x1 - x0) * e), y]
         if hold and i == steps // 2:
             args += ["sleep", f"{hold:.3f}"]          # Finger bleibt mitten im Wischen stehen
@@ -70,13 +71,15 @@ def swipe(env, x0, x1, dur, hold=0.0, y=600, hz=120):
 
 
 def plan(w):
+    """(Art, von, bis, Dauer, Anhalten, loslassen in Bewegung)"""
     a, b = int(w * 0.78), int(w * 0.20)
-    return [("normal", a, b, 0.35, 0.0), ("normal", b, a, 0.35, 0.0),
-            ("normal", a, b, 0.30, 0.0), ("normal", b, a, 0.30, 0.0),
-            ("langsam", a, b - 60, 1.2, 0.0), ("langsam", b - 60, a, 1.2, 0.0),
-            ("schnell", a - 100, b + 300, 0.12, 0.0), ("schnell", b + 300, a - 100, 0.12, 0.0),
-            ("mit Anhalten", a, b, 0.6, 0.6), ("mit Anhalten", b, a, 0.6, 0.6),
-            ("normal", a, b, 0.35, 0.0), ("normal", b, a, 0.35, 0.0)]
+    return [("normal", a, b, 0.35, 0.0, True), ("normal", b, a, 0.35, 0.0, True),
+            ("normal", a, b, 0.30, 0.0, True), ("normal", b, a, 0.30, 0.0, True),
+            ("langsam", a, b - 60, 1.2, 0.0, False), ("langsam", b - 60, a, 1.2, 0.0, False),
+            ("schnell", a - 100, b + 300, 0.12, 0.0, True), ("schnell", b + 300, a - 100, 0.12, 0.0, True),
+            ("mit Anhalten", a, b, 0.6, 0.6, False), ("mit Anhalten", b, a, 0.6, 0.6, False),
+            ("kurz", a, a - 260, 0.25, 0.0, False), ("kurz", a - 260, a, 0.25, 0.0, False),
+            ("normal", a, b, 0.35, 0.0, True), ("normal", b, a, 0.35, 0.0, True)]
 
 
 def read_log(path):
@@ -148,6 +151,9 @@ def analyse(rows, t0, t1):
     conv = [float(rest) for kind, _t, rest in rows if kind == "C" and rest]
     work = [float(rest) for kind, _t, rest in rows if kind == "V" and rest]
     idle_time = (t1 - t0) - swipe_time
+    vgaps = [(y - x) * 1000 for x, y in itertools.pairwise(video)]
+    vgaps_swipe = [(y - x) * 1000 for x, y in itertools.pairwise(video)
+                   if any(s <= x and y <= e for s, _a, e in sessions)]
     late_moves = sum(1 for x in lat if x > late_limit)
     late_anim = sum(1 for x in anim_gaps if x > late_limit)
     info.update({
@@ -162,6 +168,10 @@ def analyse(rows, t0, t1):
                         "max": round(max(paint_ms or [0]), 2)},
         "video_beim_wischen_pro_s": round(in_swipe / swipe_time, 1) if swipe_time else 0,
         "video_sonst_pro_s": round((len(video) - in_swipe) / idle_time, 1) if idle_time > 0 else 0,
+        "video_bildabstand_ms": {"median": round(pct(vgaps, 50), 1), "p95": round(pct(vgaps, 95), 1),
+                                 "max": round(max(vgaps or [0]), 1),
+                                 "beim_wischen_max": round(max(vgaps_swipe or [0]), 1),
+                                 "ueber_2_bilder": sum(1 for x in vgaps if x > 2.2 * 1000 / 24)},
         "video_umwandeln_ms": {"median": round(pct(conv, 50), 2), "p95": round(pct(conv, 95), 2),
                                "max": round(max(conv or [0]), 2)},
         "video_zuschneiden_ms_thread": {"median": round(pct(work, 50), 2), "p95": round(pct(work, 95), 2)},
@@ -218,8 +228,9 @@ def main():
         phases = {}
         # Runde 1: messen (ohne Aufnahme, damit die nichts verfälscht)
         t0 = time.monotonic()
-        for name, x0, x1, dur, hold in plan(w):
-            swipe(env, x0, x1, dur, hold)
+        y = int(h * 0.86)                  # unterhalb des Lautstärkereglers der Startseite
+        for _name, x0, x1, dur, hold, flick in plan(w):
+            swipe(env, x0, x1, dur, hold, y=y, flick=flick)
             time.sleep(0.9)
         t1 = time.monotonic()
         phases["messen"] = [t0, t1]
@@ -231,8 +242,8 @@ def main():
                                 "-vf", "scale=1280:-2", "-c:v", "libx264", "-preset", "veryfast", "-crf", "24",
                                 "-pix_fmt", "yuv420p", "-movflags", "+faststart", video_path], env=env)
         time.sleep(1.5)
-        for name, x0, x1, dur, hold in [plan(w)[0], plan(w)[1], plan(w)[4], plan(w)[8], plan(w)[9]]:
-            swipe(env, x0, x1, dur, hold)
+        for _name, x0, x1, dur, hold, flick in [plan(w)[i] for i in (0, 1, 4, 5, 8, 9, 6, 7)]:
+            swipe(env, x0, x1, dur, hold, y=y, flick=flick)
             time.sleep(0.9)
         time.sleep(1.0)
         rec.send_signal(signal.SIGINT)
@@ -252,7 +263,7 @@ def main():
         result["geraet"] = info
         result["ende"] = final
         video_ok = info.get("video") and result["video_beim_wischen_pro_s"] > 0
-        result["ok"] = bool(result["ruckler"] == 0 and video_ok and result["wischer"] >= 10)
+        result["ok"] = bool(result["ruckler"] == 0 and video_ok and result["wischer"] >= 12)
         if os.path.exists(video_path):
             emit_file(video_path, f"{tag}/aufnahme.mp4")
     except Exception as exc:  # noqa: BLE001
