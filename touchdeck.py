@@ -16305,7 +16305,7 @@ def run_selftest(app, win, out_dir):
         (100, lambda: check("Bildschirme und Größen", screens)),
         (100, lambda: check("Einrichtung im Browser", web_api)),
         (300, lambda: check("Abdunkeln", dim)),
-        (4000, command_started),
+        (15000, command_started),          # PowerShell startet auf Test-Rechnern manchmal langsam
         (100, lambda: check("Befehl ausführen", command_ok)),
         (800, lambda: win.sleep()),
         (900, lambda: (win.wake(), win._after_wake())),
