@@ -1,0 +1,49 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="dark">
+<title>TouchDeck einrichten</title>
+<link rel="stylesheet" href="app.css">
+</head>
+<body>
+<div id="login" hidden>
+  <div class="logo"></div>
+  <h1>TouchDeck einrichten</h1>
+  <input id="pin" type="password" inputmode="numeric" autocomplete="current-password" maxlength="8" placeholder="PIN" aria-label="PIN">
+  <button class="btn pri" id="go">Anmelden</button>
+  <div class="err" id="lerr"></div>
+  <div class="note">Gleiche PIN wie am Gerät (✎ Bearbeiten → 🔒 PIN).</div>
+</div>
+<div id="app" hidden>
+  <header class="top">
+    <div class="brand"><i></i>TouchDeck <span>einrichten</span></div>
+    <div class="chip" id="devchip"><b></b><span id="devname"></span></div>
+    <div class="grow"></div>
+    <span class="status" id="status"></span>
+    <button class="btn ghost" id="undo" title="Letzte Änderung zurücknehmen">↶<span class="lbl"> Rückgängig</span></button>
+    <button class="btn pri" id="save">✓ Speichern</button>
+    <button class="btn ghost icon" id="logout" title="Abmelden">⎋</button>
+  </header>
+  <div class="wrap">
+    <main class="main">
+      <div class="toolbar">
+        <h2 id="pagetitle"></h2>
+        <span class="hint" id="draghint"></span>
+        <div class="grow"></div>
+        <button class="btn" id="addtile">＋ Kachel</button>
+      </div>
+      <div class="stage" id="stage"></div>
+      <div class="pages" id="pages"></div>
+    </main>
+    <aside class="side">
+      <nav class="tabs" id="tabs"></nav>
+      <div class="pane" id="pane"></div>
+    </aside>
+  </div>
+</div>
+<div id="toast" class="toast" hidden role="status" aria-live="polite"></div>
+<script src="app.js"></script>
+</body>
+</html>

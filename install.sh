@@ -28,6 +28,7 @@ echo "==> Pakete installieren …"
 sudo apt update
 sudo apt install -y playerctl || true   # Musik-Leiste (Spotify & Co.)
 sudo apt install -y qrencode || true    # QR-Code für die Tailscale-Anmeldung
+sudo apt install -y fonts-inter || true  # moderne Schrift „Inter“ für das Aussehen ab Version 6
 if apt-cache show python3-pyqt6.qtwebengine >/dev/null 2>&1; then
     sudo apt install -y python3-pyqt6 python3-pyqt6.qtwebengine fonts-noto-color-emoji
     sudo apt install -y qt6-svg-plugins || true            # für SVG-Symbole, optional

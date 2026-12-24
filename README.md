@@ -1,7 +1,9 @@
 # TouchDeck
 
 **Ein Stream-Deck-artiger Starter für den Raspberry Pi mit 7-Zoll-Touchscreen.**
-Die Startseite zeigt wie [PhoneBox](https://github.com/ersinkoc/phonebox) Uhr, Wetter, Musik und die Werte des Pi. Mit einem Wisch geht es zu deinen Apps: große Kacheln mit echten Logos öffnen Weboberflächen direkt in der App, starten Programme auf dem Pi oder führen Befehle aus. Eingerichtet wird alles direkt am Touchscreen.
+Die Startseite zeigt wie [PhoneBox](https://github.com/ersinkoc/phonebox) Uhr, Wetter, Musik und die Werte des Pi. Mit einem Wisch geht es zu deinen Apps: große Kacheln mit echten Logos öffnen Weboberflächen direkt in der App, starten Programme auf dem Pi oder führen Befehle aus. Eingerichtet wird alles direkt am Touchscreen – oder bequem im Browser von Handy und Mac, in einer Ansicht, die genauso aussieht wie das Gerät.
+
+Ab Version 6 liegt hinter allem ein **Hintergrundbild** (oder eine bewegte **Aurora**), Kacheln und Karten sind aus **Glas**. Die Bilder unten zeigen noch das Aussehen von Version 5.
 
 ![Startseite](docs/startseite.png)
 
@@ -10,6 +12,14 @@ Die Startseite zeigt wie [PhoneBox](https://github.com/ersinkoc/phonebox) Uhr, W
 | ![Wischen](docs/wischen.png) | ![App-Seite](docs/dashboard.png) |
 
 ## Funktionen
+
+### Neu in Version 6
+
+- **Hintergrund und Glas:** 14 Hintergrundbilder (6 eigene 3D-Bilder, 8 freie Fotos), eigene Bilder vom Handy hochladen, eine bewegte **Aurora** und Effekte (❄ Schnee, ✨ Sterne, 🟡 Glühwürmchen). Kacheln wahlweise aus **Glas**, **farbig** oder **dunkel**. Details unten unter „Hintergrund, Glas und Bewegung“.
+- **Neue Einrichtung im Browser:** sieht aus wie das TouchDeck. Kacheln mit der Maus ziehen (am Handy kurz halten und ziehen), auch auf andere Seiten; antippen, um Name, Ziel, Logo, Farbe und Größe zu ändern. Dazu Hintergrund, Startseite, Helligkeit und Nachtmodus. Nach „Speichern“ übernimmt das Gerät alles sofort.
+- **Behoben:** Lief Musik, wurde das Raster eine Reihe kleiner und Kacheln rutschten auf andere Seiten. Jetzt bleiben die Reihen gleich, die Kacheln werden nur etwas flacher. Eine Web-Kachel ohne Adresse ließ sich im Browser als „http://“ speichern – das wird jetzt abgefangen.
+- **Sicherer:** Schutz gegen DNS-Rebinding, Einrichtung auf Wunsch **nur über Tailscale**, Schlüssel nur noch ans eigene Tailnet (siehe „Sicherheit“).
+- Moderne Schrift **Inter** (installiert `install.sh` mit).
 
 ### Startseite im PhoneBox-Stil
 
@@ -298,15 +308,30 @@ Antippen schließt den Hinweis. Was du selbst stoppst, meldet TouchDeck nicht. I
 
 Unter **✎ Bearbeiten → ⚙** stellst du die **Helligkeit** ein (beim offiziellen Raspberry-Pi-Display) und den **Nachtmodus**: von wann bis wann, und ob der Bildschirm dann ganz ausgeht oder nur dunkler wird. Tippst du nachts auf den Bildschirm, geht er nach 2 Minuten ohne Berührung wieder aus. Morgens ist er von selbst wieder an.
 
+## Hintergrund, Glas und Bewegung
+
+Unter **✎ Bearbeiten → ⚙ → 🖼 Hintergrund und Kacheln** schaltest du am Gerät durch Hintergrund, Bewegung, Effekt und Kachel-Stil. Mehr Auswahl, Vorschaubilder und eigene Bilder gibt es beim Einrichten im Browser (Reiter **🖼 Hintergrund**).
+
+- **Bilder:** Band, Neon, Welle, Abendberge, Tropfen, Ringe (eigene 3D-Bilder), Dünen, Steg, Sternspuren, Bergsee, Canyon, Singapur, Neonbrücke, Dolomiten (freie Fotos, Quellen in [walls/QUELLEN.md](walls/QUELLEN.md)). Bis zu 4 eigene Bilder lädst du im Browser hoch; TouchDeck verkleinert sie und speichert sie neu als JPEG.
+- **Bewegung:** „Aurora“ ist ein bewegter Farbverlauf, dazu kommen auf Wunsch Schnee, Sterne oder Glühwürmchen über jedem Bild. **Sanft** rechnet 6 Bilder pro Sekunde, **Flüssig** 12, **Aus** gar keine.
+- **Kacheln:** **Glas** (unscharfer Hintergrund in der Farbe der Kachel), **Farbig** (kräftige Farbe wie früher, mit Verlauf) oder **Dunkel** (dunkles Glas mit farbigem Schimmer). **Abdunkeln** macht das Bild dunkler, damit die Schrift gut lesbar bleibt.
+- **Ohne Bild** sieht TouchDeck aus wie bis Version 5.
+
+**Damit es auf dem Pi flüssig bleibt:** Die Unschärfe hinter dem Glas wird nur einmal pro Bild berechnet, nicht ständig. Jede Kachel merkt sich ihr fertiges Glas – Live-Werte malen nur noch den Text neu. Die Aurora rechnet in winziger Auflösung und wird dann hochskaliert; Schnee, Sterne und Glühwürmchen zeichnen nur die Stellen neu, an denen sich etwas bewegt. Die Bewegung pausiert, solange du den Bildschirm berührst (und 2 Sekunden danach), beim Wischen, im Bearbeiten-Modus, nachts und wenn eine andere Seite offen ist.
+
 ## Einrichten vom Handy oder Mac
 
-Statt auf dem 7-Zoll-Display kannst du die Kacheln auch im Browser des Handys oder Macs einrichten: anlegen, umbenennen, Typ und Ziel ändern, Größe und Farbe wählen, sortieren (▲▼ oder am Computer ziehen) und löschen. Nach „Speichern“ ist alles sofort auf dem Gerät.
+Die Einrichtung im Browser sieht aus wie das TouchDeck: dein Hintergrund, deine Kacheln, deine Seiten. **Kacheln verschieben** mit der Maus – am Handy die Kachel **kurz halten** und ziehen. Auf eines der kleinen Seitenbilder unten gezogen, landet sie auf dieser Seite, auf „＋ Neue Seite“ beginnt sie eine eigene. **Antippen** öffnet rechts (am Handy darunter) alles zur Kachel: Name, Typ, Ziel, Bild (Logo-Suche, eingebaute Symbole, eigene Bilder oder Emoji), Farbe, Größe. Daneben die Reiter **🖼 Hintergrund**, **🏠 Startseite** (an/aus, Wetter-Ort) und **⚙ Gerät** (Helligkeit, Nachtmodus, Sicherheit). Mit **↶ Rückgängig** nimmst du Schritte zurück, **✓ Speichern** (oder Strg/⌘+S) schickt alles ans Gerät – es übernimmt die Änderungen sofort.
 
-![Einrichten vom Handy](docs/handy.png)
+![Einrichten im Browser](docs/web-editor.jpg)
+
+| Hintergrund im Browser | Am Handy |
+|---|---|
+| ![Hintergrund](docs/web-hintergrund.jpg) | ![Einrichten vom Handy](docs/handy.jpg) |
 
 Einschalten unter **✎ Bearbeiten → ⚙ → Vom Handy oder Mac einrichten**. Dort stehen die Adresse (z. B. `http://100.x.y.z:8792`) und ein QR-Code zum Scannen. Angemeldet wird mit derselben PIN wie am Gerät – **ohne PIN geht es nicht**.
 
-**Sicherheit:** Die Seite ist nur aus dem Heimnetz und über Tailscale erreichbar. Über Tailscale ist die Verbindung verschlüsselt; im Heimnetz geht die PIN unverschlüsselt durchs WLAN, nimm also besser die Tailscale-Adresse. Nach 5 falschen PINs ist 60 Sekunden Pause, nach 15 schaltet sich die Einrichtung im Browser ganz ab (am Gerät wieder einschalten). Kacheln mit **Befehlen und Programmen** lassen sich im Browser nur verschieben und umbenennen, nicht anlegen oder ändern – außer du erlaubst es ausdrücklich in den Einstellungen.
+**Sicherheit:** Die Seite ist nur aus dem Heimnetz und über Tailscale erreichbar – mit dem Schalter **„Nur über Tailscale“** (am Gerät unter ⚙ oder im Browser unter ⚙ Gerät) nur noch über Tailscale. Das ist sicherer: Im WLAN geht die PIN sonst unverschlüsselt durch die Luft, über Tailscale ist die Verbindung verschlüsselt. Nach 5 falschen PINs ist 60 Sekunden Pause, nach 15 schaltet sich die Einrichtung im Browser ganz ab (am Gerät wieder einschalten). Kacheln mit **Befehlen und Programmen** lassen sich im Browser nur verschieben, umbenennen und umgestalten, nicht anlegen oder ändern – außer du erlaubst es ausdrücklich in den Einstellungen. Schlüssel (EarnWatch, Proxmox, Drucker) zeigt der Browser nur verdeckt an.
 
 ## Flüssige Übergänge
 
@@ -349,7 +374,8 @@ Die Datei `~/.config/touchdeck/config.json` kannst du auch von Hand bearbeiten:
 | `brightness` | Helligkeit in Prozent (offizielles Display) |
 | `night` | Nachtmodus: `{"enabled": true, "start": "23:00", "end": "07:00", "mode": "off"}` (`"dim"` = nur dunkler, Stärke in `"dim"`) |
 | `notify` | Meldungen: `{"enabled": true, "sound": true, "quiet_night": true, "printer": true, …}` |
-| `web_setup` | Einrichten im Browser: `{"enabled": false, "commands": false}` |
+| `web_setup` | Einrichten im Browser: `{"enabled": false, "commands": false, "tailscale_only": false}` |
+| `theme` | Aussehen: `{"wall": "band", "motion": "soft", "effect": "none", "dim": 25, "tiles": "glass", "home_wall": true, "font": true}` – `wall`: Name eines Bildes, `"aurora"` oder `"none"` (ohne Bild); `motion`: `off`/`soft`/`smooth`; `effect`: `none`/`snow`/`stars`/`fireflies`; `tiles`: `glass`/`color`/`dark` |
 
 **Eigene Bilder:** PNG- oder SVG-Dateien nach `~/.config/touchdeck/icons/` kopieren. Sie erscheinen dann im Editor unter „🖼 Eigene Bilder“.
 
@@ -357,8 +383,10 @@ Die Datei `~/.config/touchdeck/config.json` kannst du auch von Hand bearbeiten:
 
 TouchDeck ist so gebaut, dass es kaum Angriffsfläche ins Netz öffnet und deine Daten bei dir bleiben:
 
-- **Nur geöffnete Ports, die du einschaltest:** Ohne Claude-Widget und ohne Einrichtung im Browser lauscht TouchDeck auf keinem Netzwerk-Port. Mit Claude-Widget nimmt es auf Port 8791 Meldungen an – nur aus dem Heimnetz und dem Tailscale-Netz, nur mit dem geheimen Schlüssel, höchstens 8 Verbindungen gleichzeitig und höchstens 64 KB pro Meldung. Die Einrichtung im Browser (Port 8792) ist aus, bis du sie einschaltest, und braucht dann die PIN (siehe „Einrichten vom Handy oder Mac“). Unsinnige Werte werden verworfen.
-- **Schlüssel bleiben im Heimnetz:** Die Zugangsdaten für EarnWatch, Proxmox, Steckdose und Fernseher gehen nur an Adressen im Heimnetz oder im Tailscale-Netz. Der Proxmox-Token kann nur lesen und VMs ein- und ausschalten, wenn du ihm nicht mehr Rechte gibst.
+- **Nur geöffnete Ports, die du einschaltest:** Ohne Claude-Widget und ohne Einrichtung im Browser lauscht TouchDeck auf keinem Netzwerk-Port. Mit Claude-Widget nimmt es auf Port 8791 Meldungen an – nur aus dem Heimnetz und dem Tailscale-Netz, nur mit dem geheimen Schlüssel, höchstens 8 Verbindungen gleichzeitig und höchstens 64 KB pro Meldung. Die Einrichtung im Browser (Port 8792) ist aus, bis du sie einschaltest, und braucht dann die PIN (siehe „Einrichten vom Handy oder Mac“); auf Wunsch nimmt sie nur Verbindungen über Tailscale an. Unsinnige Werte werden verworfen.
+- **Schutz gegen fremde Webseiten:** Die Einrichtung im Browser antwortet nur, wenn sie über eine IP-Adresse oder einen eigenen Namen des Pi aufgerufen wird (Schutz gegen DNS-Rebinding). Jede Änderung braucht einen eigenen Kopf, den fremde Seiten nicht mitschicken können, und das Sitzungs-Cookie ist `HttpOnly` und `SameSite=Strict`. Die Seite lädt keine fremden Skripte (Content-Security-Policy), Texte kommen nur als Text in die Seite.
+- **Bilder aus dem Browser:** Hochgeladene Hintergrundbilder werden geprüft (nur JPEG/PNG, mindestens 320 × 200, höchstens 6 MB), verkleinert und neu gespeichert. Kachelbilder lassen sich nur aus den eingebauten Symbolen, geladenen Logos und deinen eigenen Bildern wählen – nie über einen Pfad auf dem Pi.
+- **Schlüssel bleiben im Heimnetz:** Die Zugangsdaten für EarnWatch, Proxmox, Steckdose und Fernseher gehen nur an Adressen im Heimnetz oder in deinem eigenen Tailnet – Adressen auf `*.ts.net` aus fremden Tailnets (z. B. öffentliche Tailscale-Funnel-Seiten) zählen nicht dazu. Der Proxmox-Token kann nur lesen und VMs ein- und ausschalten, wenn du ihm nicht mehr Rechte gibst.
 - **PIN-Schutz:** Unter „✎ Bearbeiten“ → „🔒 PIN“ legst du eine PIN fest. Dann kann niemand ohne PIN Buttons ändern, eigene Befehle einschleusen oder die App beenden. Nach 5 falschen Versuchen ist 60 Sekunden Pause. Die PIN wird nur als sicherer Hash gespeichert (PBKDF2).
 - **Einstellungen privat:** `config.json`, eigene Bilder und die Browserdaten sind nur für deinen Benutzer lesbar (Rechte 600/700).
 - **Abgeschotteter Browser:** Webseiten in TouchDeck dürfen keine lokalen Dateien öffnen (`file://`) und haben keinen Zugriff auf Kamera, Mikrofon, Standort, Bildschirm oder Zwischenablage. Downloads sind gesperrt, Plugins aus. Oben siehst du 🔒 (verschlüsselt) oder 🔓 (unverschlüsselt) und die Adresse, wenn eine Seite dich woanders hinleitet.
@@ -385,4 +413,5 @@ TouchDeck schützt aber nicht den ganzen Pi. Dafür solltest du ein eigenes, sta
 
 PhoneBox: [ersinkoc/phonebox](https://github.com/ersinkoc/phonebox) (MIT, © 2026 Ersin Koç). TouchDeck enthält keinen PhoneBox-Code, es öffnet das Original-Panel, das der PhoneBox-Agent bereitstellt.
 Logos: [homarr-labs/dashboard-icons](https://github.com/homarr-labs/dashboard-icons) (Apache-2.0). Die Logos und Markennamen gehören ihren jeweiligen Inhabern.
+Hintergrundbilder (Ordner `walls/`): eigene 3D-Bilder und freie Fotos aus [EarnWatch](https://github.com/kryptostar10-source/earnwatch), Urheber und Lizenzen in [walls/QUELLEN.md](walls/QUELLEN.md).
 Eingebaute Symbole (Ordner `icons/`): [Material Design Icons](https://pictogrammers.com/library/mdi/) von Pictogrammers, [Pictogrammers Free License](icons/LICENSE-Pictogrammers.md).

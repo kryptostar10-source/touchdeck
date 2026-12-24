@@ -33,6 +33,7 @@ import ipaddress
 import json
 import os
 import queue
+import random
 import re
 import shlex
 import shutil
@@ -49,7 +50,7 @@ import wave
 from datetime import datetime, timedelta, timezone
 from urllib.parse import parse_qs, urlencode, urlparse
 
-__version__ = "5.0.0"
+__version__ = "6.0.0"
 
 # Touch-Gesten (Wischen/Zoomen) in Webseiten erlauben
 _flags = os.environ.get("QTWEBENGINE_CHROMIUM_FLAGS", "")
@@ -60,11 +61,13 @@ if hasattr(os, "geteuid") and os.geteuid() == 0 and "--no-sandbox" not in _flags
 os.environ["QTWEBENGINE_CHROMIUM_FLAGS"] = _flags.strip()
 
 try:
-    from PyQt6.QtCore import (Qt, QUrl, QTimer, QProcess, QProcessEnvironment, QObject, QRect,
+    from PyQt6.QtCore import (Qt, QUrl, QTimer, QProcess, QProcessEnvironment, QObject, QRect, QBuffer,
+                              QByteArray, QIODevice,
                               QSize, QStandardPaths, QEvent, QCoreApplication, QPoint,
                               QPropertyAnimation, QVariantAnimation, QEasingCurve, pyqtSignal, QPointF, QRectF)
     from PyQt6.QtGui import (QColor, QIcon, QPixmap, QKeyEvent, QMouseEvent, QPainter, QPainterPath, QPen, QBrush,
-                             QLinearGradient, QRadialGradient, QFont, QFontMetrics, QRegion)
+                             QLinearGradient, QRadialGradient, QFont, QFontMetrics, QRegion, QImage,
+                             QFontDatabase, QConicalGradient)
     from PyQt6.QtWidgets import (
         QApplication, QMainWindow, QWidget, QStackedWidget, QVBoxLayout,
         QHBoxLayout, QGridLayout, QPushButton, QLabel, QLineEdit, QFrame,
@@ -80,11 +83,13 @@ try:
     QT6 = True
 except ImportError:
     try:
-        from PyQt5.QtCore import (Qt, QUrl, QTimer, QProcess, QProcessEnvironment, QObject, QRect,
+        from PyQt5.QtCore import (Qt, QUrl, QTimer, QProcess, QProcessEnvironment, QObject, QRect, QBuffer,
+                                  QByteArray, QIODevice,
                                   QSize, QStandardPaths, QEvent, QCoreApplication, QPoint,
                                   QPropertyAnimation, QVariantAnimation, QEasingCurve, pyqtSignal, QPointF, QRectF)
         from PyQt5.QtGui import (QColor, QIcon, QPixmap, QKeyEvent, QMouseEvent, QPainter, QPainterPath, QPen, QBrush,
-                                 QLinearGradient, QRadialGradient, QFont, QFontMetrics, QRegion)
+                                 QLinearGradient, QRadialGradient, QFont, QFontMetrics, QRegion, QImage,
+                                 QFontDatabase, QConicalGradient)
         from PyQt5.QtWidgets import (
             QApplication, QMainWindow, QWidget, QStackedWidget, QVBoxLayout,
             QHBoxLayout, QGridLayout, QPushButton, QLabel, QLineEdit, QFrame,
@@ -911,8 +916,11 @@ def is_local_host(host):
         return (ip.is_private or ip.is_loopback or ip.is_link_local
                 or ip in ipaddress.ip_network("100.64.0.0/10"))
     except ValueError:
-        return "." not in host or host.endswith(
-            (".local", ".lan", ".home", ".internal", ".ts.net", ".fritz.box"))
+        if host.endswith(".ts.net"):
+            # Nur das eigene Tailnet – nicht die öffentlichen Tailscale-Seiten anderer Leute (Funnel)
+            own = TS_SUFFIX[0]
+            return not own or host == own or host.endswith("." + own)
+        return "." not in host or host.endswith((".local", ".lan", ".home", ".internal", ".fritz.box"))
 
 
 # ---------------------------------------------------------------------------
@@ -1261,6 +1269,556 @@ QScrollBar::add-line, QScrollBar::sub-line { height: 0; }
 """
 
 
+# ---------------------------------------------------------------------------
+# Hintergrund und Glas (Version 6): Bild oder Aurora hinter Startseite und App-Seiten
+# ---------------------------------------------------------------------------
+
+WEB_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "web")
+WALL_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "walls")
+CUSTOM_WALL_DIR = os.path.join(CONFIG_DIR, "walls")
+MAX_CUSTOM_WALLS = 4
+# (Name, Bezeichnung, Art) – Quellen und Lizenzen: walls/QUELLEN.md
+WALLS = [("band", "Band", "3d"), ("neon", "Neon", "3d"), ("welle", "Welle", "3d"),
+         ("abendberge", "Abendberge", "3d"), ("tropfen", "Tropfen", "3d"), ("ringe", "Ringe", "3d"),
+         ("duenen", "Dünen", "photo"), ("pier", "Steg", "photo"), ("sternspuren", "Sternspuren", "photo"),
+         ("bergsee", "Bergsee", "photo"), ("canyon", "Canyon", "photo"), ("singapur", "Singapur", "photo"),
+         ("bruecke", "Neonbrücke", "photo"), ("dolomiten", "Dolomiten", "photo")]
+WALL_LABELS = dict([(n, label) for n, label, _kind in WALLS] + [("aurora", "Aurora"), ("none", "Ohne Bild")])
+CUSTOM_WALL_RE = re.compile(r"^eigen-[0-9a-f]{8}$")
+MOTIONS = {"off": 0, "soft": 6, "smooth": 12}          # Bilder pro Sekunde für die Bewegung
+MOTION_LABELS = {"off": "Aus", "soft": "Sanft", "smooth": "Flüssig"}
+EFFECTS = ["none", "snow", "stars", "fireflies"]
+EFFECT_LABELS = {"none": "Kein", "snow": "Schnee", "stars": "Sterne", "fireflies": "Glühwürmchen"}
+TILE_STYLES = ["glass", "color", "dark"]
+TILE_STYLE_LABELS = {"glass": "Glas", "color": "Farbig", "dark": "Dunkel"}
+THEME_DEFAULT = {"wall": "band", "motion": "soft", "effect": "none", "dim": 25, "tiles": "glass",
+                 "home_wall": True, "font": True}
+AURORA_BLOBS = [("#22d3ee", .25, .30, .55, .9), ("#8b5cf6", .72, .22, .60, .7), ("#ec4899", .85, .85, .50, 1.3),
+                ("#10b981", .18, .88, .50, 1.1), ("#3b82f6", .50, .60, .45, .6)]
+IGNORE_ASPECT = _enum(Qt, "AspectRatioMode", "IgnoreAspectRatio")
+FMT_ARGB = _enum(QImage, "Format", "Format_ARGB32_Premultiplied")
+COMP_PLUS = _enum(QPainter, "CompositionMode", "CompositionMode_Plus")
+DASH_LINE = _enum(Qt, "PenStyle", "DashLine")
+BACKDROP = [None]          # der Hintergrund des Hauptfensters (Backdrop)
+TS_SUFFIX = [""]           # MagicDNS-Endung des eigenen Tailnets, z. B. tail1234.ts.net
+DEFAULT_FONT = [None]
+
+
+def theme_settings(cfg):
+    """Aussehen aus der Konfiguration – geprüft, mit Standardwerten."""
+    t = cfg.get("theme") if isinstance(cfg.get("theme"), dict) else {}
+    out = dict(THEME_DEFAULT)
+    wall = str(t.get("wall") or "")
+    if wall in WALL_LABELS or CUSTOM_WALL_RE.match(wall):
+        out["wall"] = wall
+    if t.get("motion") in MOTIONS:
+        out["motion"] = t["motion"]
+    if t.get("effect") in EFFECTS:
+        out["effect"] = t["effect"]
+    out["dim"] = max(0, min(80, safe_int(t.get("dim"), THEME_DEFAULT["dim"])))
+    if t.get("tiles") in TILE_STYLES:
+        out["tiles"] = t["tiles"]
+    for key in ("home_wall", "font"):
+        if isinstance(t.get(key), bool):
+            out[key] = t[key]
+    return out
+
+
+def wall_file(name, thumb=False):
+    """Pfad zu einem Hintergrundbild (eingebaut oder eigenes) – None, wenn es das nicht gibt."""
+    suffix = "-t.jpg" if thumb else ".jpg"
+    name = str(name or "")
+    if name in WALL_LABELS and name not in ("aurora", "none"):
+        path = os.path.join(WALL_DIR, name + suffix)
+    elif CUSTOM_WALL_RE.match(name):
+        path = os.path.join(CUSTOM_WALL_DIR, name + suffix)
+    else:
+        return None
+    return path if os.path.isfile(path) else None
+
+
+def custom_walls():
+    """Eigene Hintergrundbilder, das älteste zuerst."""
+    try:
+        names = [f[:-4] for f in os.listdir(CUSTOM_WALL_DIR) if f.endswith(".jpg") and CUSTOM_WALL_RE.match(f[:-4])]
+    except OSError:
+        return []
+
+    def age(n):
+        try:
+            return os.path.getmtime(os.path.join(CUSTOM_WALL_DIR, n + ".jpg"))
+        except OSError:
+            return 0
+    return sorted(names, key=age)
+
+
+def theme_walls():
+    """Reihenfolge zum Durchschalten am Gerät."""
+    return [n for n, _label, _kind in WALLS if wall_file(n)] + ["aurora", "none"] + custom_walls()
+
+
+def soft_blur(img):
+    """Weichzeichnen über starkes Verkleinern und wieder Vergrößern – einmal pro Bild, nicht ständig."""
+    w, h = img.width(), img.height()
+    a = img.scaled(max(1, w // 6), max(1, h // 6), IGNORE_ASPECT, SMOOTH)
+    b = a.scaled(max(1, w // 24), max(1, h // 24), IGNORE_ASPECT, SMOOTH)
+    c = b.scaled(max(1, w // 6), max(1, h // 6), IGNORE_ASPECT, SMOOTH)
+    return c.scaled(w, h, IGNORE_ASPECT, SMOOTH)
+
+
+def apply_font(on):
+    """Moderne Schrift „Inter“, wenn sie installiert ist (sudo apt install fonts-inter)."""
+    app = QApplication.instance()
+    if app is None:
+        return
+    if DEFAULT_FONT[0] is None:
+        DEFAULT_FONT[0] = app.font().family()
+    try:
+        fams = QFontDatabase.families() if QT6 else QFontDatabase().families()
+    except Exception:  # noqa: BLE001
+        fams = []
+    font = QFont(app.font())
+    font.setFamily("Inter" if on and "Inter" in fams else DEFAULT_FONT[0])
+    app.setFont(font)
+
+
+def backdrop_on():
+    bd = BACKDROP[0]
+    return bd is not None and bd.active()
+
+
+class Backdrop(QObject):
+    """Hintergrund des Hauptfensters: Bild (abgedunkelt), eine vorberechnete unscharfe Fassung für die
+    Glas-Kacheln und auf Wunsch Bewegung (Aurora, Schnee, Sterne, Glühwürmchen).
+    Damit es auf dem Pi flüssig bleibt: Teuer ist nur das einmalige Vorbereiten, danach wird nur kopiert.
+    Bewegung rechnet in kleiner Auflösung mit 6 oder 12 Bildern pro Sekunde und pausiert bei Berührung,
+    Übergängen, im Bearbeiten-Modus, nachts und wenn eine andere Seite offen ist."""
+    changed = pyqtSignal()        # anderes Bild oder Aussehen: alles neu zeichnen
+    frame = pyqtSignal(object)    # Bewegung: QRegion (nur diese Stellen) oder None (alles)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.theme = dict(THEME_DEFAULT)
+        self.src = None
+        self.size = QSize()
+        self.pm = None
+        self.blur = None
+        self.version = 0
+        self.ok = False
+        self.parts = []
+        self.sprites = {}
+        self.pause_check = None
+        self._last = 0.0
+        self.timer = QTimer(self)
+        self.timer.timeout.connect(self._tick)
+
+    # -- Einstellen -----------------------------------------------------------
+
+    def configure(self, theme):
+        self.theme = dict(theme)
+        wall = self.theme["wall"]
+        self.src = None
+        self.ok = False
+        if wall == "aurora":
+            self.ok = True
+        elif wall != "none":
+            for name in (wall, THEME_DEFAULT["wall"]):
+                path = wall_file(name)
+                img = QImage(path) if path else QImage()
+                if not img.isNull():
+                    self.src = img
+                    self.ok = True
+                    break
+        self.size = QSize()
+        self.pm = self.blur = None
+        self.version += 1
+        self._setup_parts()
+        fps = MOTIONS.get(self.theme["motion"], 0)
+        moving = self.ok and fps > 0 and (wall == "aurora" or self.parts)
+        if moving:
+            self.timer.start(int(1000 / fps))
+        else:
+            self.timer.stop()
+        self.changed.emit()
+
+    def active(self):
+        return self.ok
+
+    def aurora(self):
+        return self.ok and self.theme["wall"] == "aurora"
+
+    def glass_source(self):
+        return self.pm if self.aurora() else self.blur
+
+    # -- Bild vorbereiten --------------------------------------------------------
+
+    def _shade(self, p, w, h):
+        dim = self.theme.get("dim", 25)
+        if dim:
+            p.fillRect(0, 0, w, h, QColor(2, 4, 10, int(255 * dim / 100)))
+        g = QLinearGradient(0, 0, 0, h)
+        g.setColorAt(0.0, QColor(2, 4, 10, 115))
+        g.setColorAt(0.26, QColor(2, 4, 10, 0))
+        g.setColorAt(0.64, QColor(2, 4, 10, 0))
+        g.setColorAt(1.0, QColor(2, 4, 10, 125))
+        p.fillRect(0, 0, w, h, QBrush(g))
+
+    def ensure(self, size):
+        if not self.ok or size.isEmpty() or (size == self.size and self.pm is not None):
+            return
+        try:
+            self._prepare(size)
+        except Exception:  # noqa: BLE001 – lieber ohne Hintergrundbild weiter als mit Fehlern bei jedem Zeichnen
+            log_error("Hintergrund")
+            self.ok = False
+            self.pm = self.blur = None
+            self.timer.stop()
+            QTimer.singleShot(0, self.changed.emit)
+
+    def _prepare(self, size):
+        self.size = QSize(size)
+        w, h = size.width(), size.height()
+        if self.aurora():
+            self._render_aurora(time.monotonic())
+            self.blur = None
+        else:
+            img = self.src.scaled(w, h, KEEP_ASPECT_EXPAND, SMOOTH)
+            img = img.copy((img.width() - w) // 2, (img.height() - h) // 2, w, h).convertToFormat(FMT_ARGB)
+            p = QPainter(img)
+            self._shade(p, w, h)
+            p.end()
+            self.pm = QPixmap.fromImage(img)
+            soft = soft_blur(img)
+            p = QPainter(soft)
+            p.fillRect(0, 0, w, h, QColor(8, 11, 18, 40))    # Glas etwas dunkler: Schrift bleibt lesbar
+            p.end()
+            self.blur = QPixmap.fromImage(soft)
+        self.version += 1
+
+    def _render_aurora(self, now):
+        sw, sh = 96, 58
+        img = QImage(sw, sh, FMT_ARGB)
+        img.fill(QColor(6, 10, 28))
+        p = QPainter(img)
+        p.setCompositionMode(COMP_PLUS)
+        t = now * 0.12
+        for col, bx, by, r, sp in AURORA_BLOBS:
+            cx = sw * (bx + 0.12 * math.sin(t * sp + bx * 7))
+            cy = sh * (by + 0.14 * math.cos(t * sp * 0.8 + by * 5))
+            g = QRadialGradient(cx, cy, sw * r)
+            c1, c2 = QColor(col), QColor(col)
+            c1.setAlpha(205)
+            c2.setAlpha(0)
+            g.setColorAt(0, c1)
+            g.setColorAt(1, c2)
+            p.fillRect(img.rect(), QBrush(g))
+        p.end()
+        w, h = max(1, self.size.width()), max(1, self.size.height())
+        big = img.scaled(w, h, IGNORE_ASPECT, SMOOTH).convertToFormat(FMT_ARGB)
+        p = QPainter(big)
+        self._shade(p, w, h)
+        p.end()
+        self.pm = QPixmap.fromImage(big)
+
+    # -- Effekte -------------------------------------------------------------------
+
+    def _setup_parts(self):
+        eff = self.theme["effect"] if self.ok and MOTIONS.get(self.theme["motion"], 0) else "none"
+        rnd = random.Random(7)
+        self.parts = []
+        if eff == "snow":
+            for _ in range(70):
+                self.parts.append({"k": "snow", "x": rnd.random(), "y": rnd.random(), "r": rnd.uniform(1.2, 3.2),
+                                   "vx": rnd.uniform(-0.012, 0.012), "vy": rnd.uniform(0.025, 0.07),
+                                   "ph": rnd.uniform(0, 6.3)})
+        elif eff == "stars":
+            for _ in range(80):
+                self.parts.append({"k": "star", "x": rnd.random(), "y": rnd.random() * 0.75, "r": rnd.uniform(0.8, 1.9),
+                                   "vx": 0.0, "vy": 0.0, "ph": rnd.uniform(0, 6.3), "sp": rnd.uniform(0.6, 1.8)})
+        elif eff == "fireflies":
+            for _ in range(22):
+                self.parts.append({"k": "fly", "x": rnd.random(), "y": rnd.uniform(0.2, 1.0), "r": rnd.uniform(2.0, 3.4),
+                                   "vx": rnd.uniform(-0.02, 0.02), "vy": rnd.uniform(-0.015, 0.015),
+                                   "ph": rnd.uniform(0, 6.3)})
+
+    def _sprite(self, kind, r):
+        key = (kind, int(r * 4))
+        pm = self.sprites.get(key)
+        if pm is not None:
+            return pm
+        glow = {"snow": 1.6, "star": 3.5, "fly": 4.0}[kind]
+        size = max(3, int(r * glow * 2) + 2)
+        pm = QPixmap(size, size)
+        pm.fill(TRANSPARENT)
+        p = QPainter(pm)
+        p.setRenderHint(ANTIALIAS)
+        c = size / 2
+        g = QRadialGradient(c, c, c)
+        col = {"snow": QColor(255, 255, 255), "star": QColor(226, 236, 255), "fly": QColor(214, 255, 120)}[kind]
+        core = QColor(col)
+        core.setAlpha(255)
+        mid = QColor(col)
+        mid.setAlpha(150 if kind == "snow" else 90)
+        edge = QColor(col)
+        edge.setAlpha(0)
+        g.setColorAt(0, core)
+        g.setColorAt(min(0.9, 1.0 / glow), mid)
+        g.setColorAt(1, edge)
+        p.fillRect(pm.rect(), QBrush(g))
+        p.end()
+        self.sprites[key] = pm
+        return pm
+
+    def _part_rect(self, q, w, h):
+        pm = self._sprite(q["k"], q["r"])
+        return QRect(int(q["x"] * w - pm.width() / 2), int(q["y"] * h - pm.height() / 2), pm.width(), pm.height())
+
+    def _alpha(self, q, now):
+        if q["k"] == "star":
+            return 0.3 + 0.7 * (0.5 + 0.5 * math.sin(now * q["sp"] + q["ph"]))
+        if q["k"] == "fly":
+            return 0.35 + 0.65 * (0.5 + 0.5 * math.sin(now * 1.3 + q["ph"]))
+        return 0.8
+
+    def _move_parts(self, dt, now):
+        w, h = self.size.width(), self.size.height()
+        region = QRegion()
+        for q in self.parts:
+            old = self._part_rect(q, w, h)
+            if q["k"] == "snow":
+                q["x"] = (q["x"] + (q["vx"] + 0.01 * math.sin(now * 0.8 + q["ph"])) * dt) % 1.0
+                q["y"] += q["vy"] * dt
+                if q["y"] > 1.03:
+                    q["y"], q["x"] = -0.03, random.random()
+            elif q["k"] == "fly":
+                q["x"] = (q["x"] + (q["vx"] + 0.012 * math.sin(now * 0.7 + q["ph"])) * dt) % 1.0
+                q["y"] = min(1.0, max(0.1, q["y"] + (q["vy"] + 0.01 * math.cos(now * 0.5 + q["ph"])) * dt))
+            region = region.united(QRegion(old.united(self._part_rect(q, w, h))))
+        return region
+
+    def _tick(self):
+        if self.pause_check is not None:
+            try:
+                if self.pause_check():
+                    self._last = 0.0
+                    return
+            except Exception:  # noqa: BLE001
+                log_error("Hintergrund")
+                return
+        if self.size.isEmpty():
+            return
+        now = time.monotonic()
+        dt = min(0.4, now - self._last) if self._last else 0.0
+        self._last = now
+        try:
+            if self.aurora():
+                self._render_aurora(now)
+                if self.parts:
+                    self._move_parts(dt, now)
+                self.version += 1
+                region = None
+            elif self.parts:
+                region = self._move_parts(dt, now)
+            else:
+                return
+        except Exception:  # noqa: BLE001 – Bewegung abschalten statt bei jedem Bild einen Fehler
+            log_error("Bewegung")
+            self.timer.stop()
+            return
+        self.frame.emit(region)
+
+    # -- Zeichnen --------------------------------------------------------------------
+
+    def paint(self, p, rect, size):
+        """Hintergrund für rect (in Koordinaten der Fläche mit der Größe size) zeichnen."""
+        self.ensure(size)
+        if self.pm is None:
+            p.fillRect(rect, QColor("#05080c"))
+            return
+        p.drawPixmap(rect, self.pm, rect)
+        if self.parts:
+            now = time.monotonic()
+            w, h = self.size.width(), self.size.height()
+            for q in self.parts:
+                r = self._part_rect(q, w, h)
+                if r.intersects(rect):
+                    p.setOpacity(self._alpha(q, now))
+                    p.drawPixmap(r.topLeft(), self._sprite(q["k"], q["r"]))
+            p.setOpacity(1.0)
+
+
+def glass_origin(widget):
+    """Lage des Widgets auf seiner Seite (welcher Ausschnitt des Hintergrunds darunter liegt) und ob
+    es auf der Startseite sitzt. Seiten im Wisch-Streifen zählen ab ihrer eigenen Ecke."""
+    pos = QPoint(0, 0)
+    w = widget
+    home = False
+    while w is not None:
+        if w.property("td_home"):
+            home = True
+        parent = w.parentWidget()
+        if parent is None or w.isWindow() or parent.property("td_strip"):
+            break
+        pos += w.pos()
+        w = parent
+    return pos, home
+
+
+GLASS_BROKEN = [False]
+
+
+def paint_glass(p, widget, rect, radius=16, color=None, down=False, alert=False, edit=False, card=False):
+    """Glas-Hintergrund zeichnen (unscharfer Hintergrund + Tönung + Lichtkante).
+    Gibt False zurück, wenn kein Hintergrundbild aktiv ist – dann zeichnet der Aufrufer wie früher.
+    Das fertige Bild wird je Widget zwischengespeichert: Live-Werte zeichnen nur noch Text darüber.
+    Geht beim Zeichnen etwas schief, bleibt es ab dann beim alten Aussehen (Fehler steht im Protokoll)."""
+    if GLASS_BROKEN[0]:
+        return False
+    try:
+        return _paint_glass(p, widget, rect, radius, color, down, alert, edit, card)
+    except Exception:  # noqa: BLE001
+        GLASS_BROKEN[0] = True
+        log_error("Glas")
+        return False
+
+
+def _paint_glass(p, widget, rect, radius, color, down, alert, edit, card):
+    bd = BACKDROP[0]
+    if bd is None or not bd.active():
+        return False
+    pos, home = glass_origin(widget)
+    if home and not bd.theme.get("home_wall", True):
+        return False
+    rect = QRectF(rect)
+    w, h = max(1, int(rect.width())), max(1, int(rect.height()))
+    style = bd.theme.get("tiles", "glass")
+    c = QColor(color) if color is not None else QColor()
+    if alert:
+        c = QColor("#dc2626")
+    key = (w, h, pos.x(), pos.y(), bd.version, c.rgba() if c.isValid() else 0, style, down, alert, edit, card, radius)
+    cached = getattr(widget, "_glass_pm", None)
+    if cached is not None and cached[0] == key:
+        p.drawPixmap(int(rect.x()), int(rect.y()), cached[1])
+        return True
+    bd.ensure(widget.window().size() if bd.size.isEmpty() else bd.size)
+    pm = QPixmap(w, h)
+    pm.fill(TRANSPARENT)
+    q = QPainter(pm)
+    q.setRenderHint(ANTIALIAS)
+    q.setRenderHint(SMOOTH_PIXMAP)
+    path = QPainterPath()
+    path.addRoundedRect(QRectF(0.5, 0.5, w - 1, h - 1), radius, radius)
+    q.setClipPath(path)
+    src = bd.glass_source()
+    if (style != "color" or card) and src is not None:
+        q.drawPixmap(QRectF(0, 0, w, h), src, QRectF(pos.x() + rect.x(), pos.y() + rect.y(), w, h))
+    if not c.isValid():
+        c = QColor(30, 41, 59)
+    if card or style == "dark":
+        q.fillRect(0, 0, w, h, QColor(8, 11, 18, 140 if card else 160))
+        if color is not None or alert:
+            g = QRadialGradient(0, 0, max(w, h) * 0.95)
+            c1, c2 = QColor(c), QColor(c)
+            c1.setAlpha(95 if card else 125)
+            c2.setAlpha(0)
+            g.setColorAt(0, c1)
+            g.setColorAt(1, c2)
+            q.fillRect(0, 0, w, h, QBrush(g))
+    elif style == "color":
+        g = QLinearGradient(0, 0, w, h)
+        g.setColorAt(0, c.lighter(118))
+        g.setColorAt(1, c.darker(135))
+        q.fillRect(0, 0, w, h, QBrush(g))
+    else:
+        g = QLinearGradient(0, 0, w, h)
+        c1, c2, c3 = QColor(c), QColor(c), QColor(c)
+        c1.setAlpha(200)
+        c2.setAlpha(102)
+        c3.setAlpha(62)
+        g.setColorAt(0, c1)
+        g.setColorAt(0.62, c2)
+        g.setColorAt(1, c3)
+        q.fillRect(0, 0, w, h, QBrush(g))
+    shine = QRadialGradient(w * 0.18, 0, max(w, h) * 0.75)
+    shine.setColorAt(0, QColor(255, 255, 255, 30 if (card or style == "dark") else 58))
+    shine.setColorAt(0.55, QColor(255, 255, 255, 0))
+    q.fillRect(0, 0, w, h, QBrush(shine))
+    if down:
+        q.fillRect(0, 0, w, h, QColor(0, 0, 0, 55) if style == "color" and not card else QColor(255, 255, 255, 40))
+    q.setClipping(False)
+    edge = QLinearGradient(0, 0, 0, h)
+    edge.setColorAt(0, QColor(255, 255, 255, 95))
+    edge.setColorAt(1, QColor(255, 255, 255, 26))
+    q.setBrush(QBrush())
+    q.setPen(QPen(QBrush(edge), 1.0))
+    q.drawPath(path)
+    if alert:
+        pen = QPen(QColor("#f87171"))
+        pen.setWidthF(2.0)
+        q.setPen(pen)
+        q.drawPath(path)
+    if edit:
+        pen = QPen(QColor(255, 255, 255, 220))
+        pen.setWidth(3)
+        pen.setStyle(DASH_LINE)
+        q.setPen(pen)
+        inner = QPainterPath()
+        inner.addRoundedRect(QRectF(1.5, 1.5, w - 3, h - 3), radius, radius)
+        q.drawPath(inner)
+    q.end()
+    widget._glass_pm = (key, pm)
+    p.drawPixmap(int(rect.x()), int(rect.y()), pm)
+    return True
+
+
+def glass_paint_event(widget, event, base_paint, radius=16, color=None, card=True):
+    """paintEvent für Karten (QFrame): Glas, wenn ein Hintergrundbild aktiv ist, sonst wie früher."""
+    p = QPainter(widget)
+    ok = False
+    try:
+        ok = paint_glass(p, widget, QRectF(widget.rect()), radius, color, card=card)
+    except Exception:  # noqa: BLE001
+        log_error("Glas")
+    p.end()
+    if not ok:
+        base_paint(event)
+
+
+GLASS_BUTTON = ("QPushButton {{ background: rgba(255,255,255,28); border: 1px solid rgba(255,255,255,46);"
+                " border-radius: 12px; padding: 4px 12px; {extra} }}"
+                " QPushButton:pressed {{ background: rgba(255,255,255,72); }}"
+                " QPushButton:checked {{ background: rgba(59,130,246,215); border-color: rgba(147,197,253,170); }}")
+
+
+def glass_button(btn, on):
+    """Knopf in der Kopfzeile: auf dem Hintergrundbild halb durchsichtig, sonst wie früher."""
+    base = btn.property("td_style") or ""
+    btn.setStyleSheet(GLASS_BUTTON.format(extra=base) if on else base)
+
+
+def brand_pixmap(size=22):
+    """Kleines buntes Zeichen für die Kopfzeile (wie beim Einrichten im Browser)."""
+    pm = QPixmap(size, size)
+    pm.fill(TRANSPARENT)
+    p = QPainter(pm)
+    p.setRenderHint(ANTIALIAS)
+    g = QConicalGradient(size / 2, size / 2, 240)
+    for pos, col in ((0.0, "#38bdf8"), (0.25, "#fbbf24"), (0.5, "#f472b6"), (0.75, "#a78bfa"), (1.0, "#38bdf8")):
+        g.setColorAt(pos, QColor(col))
+    path = QPainterPath()
+    path.addRoundedRect(QRectF(0, 0, size, size), size * 0.3, size * 0.3)
+    p.fillPath(path, QBrush(g))
+    p.end()
+    return pm
+
+
+class GlassCard(QFrame):
+    """Karte der Startseite (z. B. Arbeitsspeicher) – aus Glas, wenn ein Hintergrundbild aktiv ist."""
+
+    def paintEvent(self, event):
+        glass_paint_event(self, event, super().paintEvent, 18)
+
+
 def plain_label(text="", style=""):
     lbl = QLabel(text)
     lbl.setTextFormat(PLAIN_TEXT)
@@ -1273,6 +1831,7 @@ def touch_button(text, height=40, style=""):
     btn = QPushButton(text)
     btn.setFocusPolicy(NO_FOCUS)
     btn.setMinimumHeight(height)
+    btn.setProperty("td_style", style)
     if style:
         btn.setStyleSheet(style)
     return btn
@@ -1336,6 +1895,19 @@ class Tile(QPushButton):
             f"QPushButton {{ background: {base.name()}; border: {border}; border-radius: 16px; }}"
             f"QPushButton:pressed {{ background: {base.darker(150).name()}; }}"
         )
+
+    def paintEvent(self, event):
+        # Mit Hintergrundbild: Glas in der Farbe der Kachel – sonst wie früher (Stylesheet)
+        p = QPainter(self)
+        ok = False
+        try:
+            ok = paint_glass(p, self, QRectF(self.rect()), 16, self.base_color, self.isDown(), self.alert,
+                             self.edit_mode)
+        except Exception:  # noqa: BLE001
+            log_error("Kachel")
+        p.end()
+        if not ok:
+            super().paintEvent(event)
 
     def set_live(self, main, sub="", alert=None, icon_text=None):
         """Live-Wert anzeigen (für Widgets wie Uhr, Wetter, Pi-Status)."""
@@ -1667,15 +2239,17 @@ class PrinterTile(Tile):
         w, h = self.width(), self.height()
         bg = QPainterPath()
         bg.addRoundedRect(1, 1, w - 2, h - 2, 16, 16)
-        p.fillPath(bg, QColor(6, 8, 12))
-        if self.isDown():
-            p.fillPath(bg, QColor(255, 255, 255, 25))
-        if self.edit_mode:
-            pen = QPen(QColor(255, 255, 255, 220))
-            pen.setWidth(3)
-            pen.setStyle(_enum(Qt, "PenStyle", "DashLine"))
-            p.setPen(pen)
-            p.drawPath(bg)
+        if not paint_glass(p, self, QRectF(self.rect()), 16, QColor(6, 8, 12), self.isDown(), False,
+                           self.edit_mode, card=True):
+            p.fillPath(bg, QColor(6, 8, 12))
+            if self.isDown():
+                p.fillPath(bg, QColor(255, 255, 255, 25))
+            if self.edit_mode:
+                pen = QPen(QColor(255, 255, 255, 220))
+                pen.setWidth(3)
+                pen.setStyle(_enum(Qt, "PenStyle", "DashLine"))
+                p.setPen(pen)
+                p.drawPath(bg)
 
         info = self.info or {}
         state = info.get("state", "")
@@ -1833,18 +2407,20 @@ class ClaudeTile(Tile):
         w, h = self.width(), self.height()
         bg = QPainterPath()
         bg.addRoundedRect(1, 1, w - 2, h - 2, 16, 16)
-        grad = QLinearGradient(0, 0, w, h)
-        grad.setColorAt(0, QColor(46, 30, 22))
-        grad.setColorAt(1, QColor(18, 14, 12))
-        p.fillPath(bg, QBrush(grad))
-        if self.isDown():
-            p.fillPath(bg, QColor(255, 255, 255, 25))
-        if self.edit_mode:
-            pen = QPen(QColor(255, 255, 255, 220))
-            pen.setWidth(3)
-            pen.setStyle(_enum(Qt, "PenStyle", "DashLine"))
-            p.setPen(pen)
-            p.drawPath(bg)
+        if not paint_glass(p, self, QRectF(self.rect()), 16, QColor(124, 74, 42), self.isDown(), False,
+                           self.edit_mode):
+            grad = QLinearGradient(0, 0, w, h)
+            grad.setColorAt(0, QColor(46, 30, 22))
+            grad.setColorAt(1, QColor(18, 14, 12))
+            p.fillPath(bg, QBrush(grad))
+            if self.isDown():
+                p.fillPath(bg, QColor(255, 255, 255, 25))
+            if self.edit_mode:
+                pen = QPen(QColor(255, 255, 255, 220))
+                pen.setWidth(3)
+                pen.setStyle(_enum(Qt, "PenStyle", "DashLine"))
+                p.setPen(pen)
+                p.drawPath(bg)
 
         left = _enum(Qt, "AlignmentFlag", "AlignLeft") | _enum(Qt, "AlignmentFlag", "AlignVCenter")
         right = _enum(Qt, "AlignmentFlag", "AlignRight") | _enum(Qt, "AlignmentFlag", "AlignVCenter")
@@ -2945,6 +3521,17 @@ class MediaBar(QFrame):
         self.has_media = False
         self.hide()
 
+    def apply_theme(self, on):
+        for btn in self.findChildren(QPushButton):
+            btn.setStyleSheet("QPushButton { font-size: 20px; padding: 0; background: rgba(255,255,255,30);"
+                              " border: none; border-radius: 11px; } QPushButton:pressed {"
+                              " background: rgba(255,255,255,80); }" if on else
+                              "font-size: 20px; background: #334155; padding: 0;")
+        self.update()
+
+    def paintEvent(self, event):
+        glass_paint_event(self, event, super().paintEvent, 14)
+
     def update_media(self, status, artist, title):
         had = self.has_media
         self.has_media = bool(artist or title)
@@ -2993,6 +3580,19 @@ class HoldButton(QPushButton):
             self._held = True
             self.setDown(False)
             self.held.emit()
+
+
+class GlassHoldButton(HoldButton):
+    """Wetter auf der Startseite: mit Hintergrundbild als Glas-Leiste."""
+
+    def paintEvent(self, event):
+        p = QPainter(self)
+        try:
+            paint_glass(p, self, QRectF(self.rect()), 16, card=True)
+        except Exception:  # noqa: BLE001
+            log_error("Glas")
+        p.end()
+        super().paintEvent(event)
 
 
 class Sparkline(QWidget):
@@ -3065,6 +3665,9 @@ class StatTile(QFrame):
         v.addWidget(self.value)
         v.addWidget(self.sub)
         v.addWidget(self.spark, 1)
+
+    def paintEvent(self, event):
+        glass_paint_event(self, event, super().paintEvent, 16)
 
     def set(self, value, unit="", sub=""):
         size = max(20, min(40, int(self.height() * 0.30))) if self.height() > 0 else 30
@@ -3915,6 +4518,9 @@ class MediaCard(QFrame):
             self.shelf.anim.stop()
             self.shelf.setGeometry(self.rect())
 
+    def paintEvent(self, event):
+        glass_paint_event(self, event, super().paintEvent, 20, QColor(self.accent))
+
     def _apply_bg(self):
         dark = QColor(self.accent).darker(260)
         self.setStyleSheet(
@@ -4010,6 +4616,7 @@ class DashboardPage(QWidget):
     def __init__(self, cfg, parent=None):
         super().__init__(parent)
         self.cfg = cfg
+        self.setProperty("td_home", True)       # für das Glas: liegt auf der Startseite
         self.accent = QColor("#14b8a6")
         self.hist = {"cpu": [], "ram": [], "net": []}
         self.cpu_prev = None
@@ -4053,9 +4660,9 @@ class DashboardPage(QWidget):
         self.date = plain_label("", "font-size: 19px; color: #e2e8f0; font-weight: 600;")
         left.addWidget(self.date)
 
-        self.weather_btn = HoldButton()
+        self.weather_btn = GlassHoldButton()
         wl = QHBoxLayout(self.weather_btn)
-        wl.setContentsMargins(0, 4, 4, 4)
+        wl.setContentsMargins(12, 4, 12, 4)
         self.w_icon = plain_label("☁️", "font-size: 30px;")
         self.w_temp = plain_label("–", "font-size: 34px; color: white; font-weight: 400;")
         wtexts = QVBoxLayout()
@@ -4103,7 +4710,7 @@ class DashboardPage(QWidget):
         self.media.accent_changed.connect(self._accent)
         right.addWidget(self.media, 62)
 
-        mem = QFrame()
+        mem = GlassCard()
         mem.setObjectName("memcard")
         mem.setStyleSheet("#memcard { background: rgba(30,41,59,150); border: 1px solid rgba(255,255,255,18);"
                           " border-radius: 18px; }")
@@ -4148,7 +4755,34 @@ class DashboardPage(QWidget):
         self.accent = color
         self.update()
 
+    def _paint_on_wall(self, event):
+        """Mit Hintergrundbild: nur ein Hauch der Cover-Farbe darüber (durchsichtig)."""
+        center = self.media.geometry().center()
+        key = ("wall", self.width(), self.height(), QColor(self.accent).rgba(), center.x(), center.y())
+        if getattr(self, "_bg_key", None) != key:
+            pm = QPixmap(max(1, self.width()), max(1, self.height()))
+            pm.fill(TRANSPARENT)
+            bp = QPainter(pm)
+            glow = QRadialGradient(center.x(), center.y(), max(self.width(), self.height()) * 0.55)
+            c = QColor(self.accent)
+            c.setAlpha(46)
+            glow.setColorAt(0, c)
+            c2 = QColor(self.accent)
+            c2.setAlpha(0)
+            glow.setColorAt(1, c2)
+            bp.fillRect(pm.rect(), QBrush(glow))
+            bp.end()
+            self._bg, self._bg_key = pm, key
+        p = QPainter(self)
+        r = event.rect()
+        p.drawPixmap(r, self._bg, r)
+        p.end()
+
     def paintEvent(self, event):
+        bd = BACKDROP[0]
+        if bd is not None and bd.active() and bd.theme.get("home_wall", True):
+            self._paint_on_wall(event)
+            return
         # Der Farbschimmer wird nur neu berechnet, wenn sich Größe oder Farbe ändern –
         # beim Wischen wird dann nur noch ein fertiges Bild kopiert (viel flüssiger).
         center = self.media.geometry().center()
@@ -4333,7 +4967,9 @@ class SwipePager(QWidget):
     def __init__(self, parent=None, smooth=True):
         super().__init__(parent)
         self.smooth = bool(smooth)
+        self.backdrop = False      # True: Hintergrundbild (Backdrop) statt fester Farbe
         self.strip = QWidget(self)
+        self.strip.setProperty("td_strip", True)
         self.pages = []
         self.index = 0
         self.anim = QPropertyAnimation(self.strip, b"pos", self)       # Weg ohne Bilder
@@ -4428,7 +5064,7 @@ class SwipePager(QWidget):
             return hit[0]
         if page.size() != self.size():
             page.resize(self.size())
-        pm = render_widget(page, self.bg)
+        pm = render_widget(page, None if (self.backdrop and backdrop_on()) else self.bg)
         self._snaps[id(page)] = (pm, now, QSize(self.size()))
         return pm
 
@@ -4455,7 +5091,10 @@ class SwipePager(QWidget):
             off = self._off
         else:
             off = self._settle[0] + (self._settle[1] - self._settle[0]) * t
-        p.fillRect(self.rect(), self.bg)
+        if self.backdrop and backdrop_on():
+            BACKDROP[0].paint(p, self.rect(), self.size())
+        else:
+            p.fillRect(self.rect(), self.bg)
         placed = []
         for side, idx in sorted(self._vis.items()):
             pm = self._pms.get(side)
@@ -5052,6 +5691,7 @@ class HomePage(QWidget):
 
         self.pager = SwipePager(self, smooth=cfg.get("smooth_transitions", True))
         self.pager.bg = QColor("#05080c")
+        self.pager.backdrop = True
         self.pager.index_changed.connect(self._index_changed)
         self.pager.moved.connect(self._place_overlays)
         self.pager.heading.connect(lambda i: self.dots.set_state(len(self.pager.pages), i))
@@ -5067,6 +5707,15 @@ class HomePage(QWidget):
         self.header = QWidget(self)
         top = QHBoxLayout(self.header)
         top.setContentsMargins(10, 6, 10, 0)
+        brand = QLabel()
+        try:
+            brand.setPixmap(brand_pixmap(22))
+        except Exception:  # noqa: BLE001
+            log_error("Kopfzeile")
+        brand.setFixedSize(22, 22)
+        brand.setStyleSheet("background: transparent;")
+        top.addWidget(brand)
+        top.addSpacing(8)
         top.addWidget(plain_label("TouchDeck", "font-size: 20px; font-weight: 700;"))
         top.addStretch(1)
         self.clock = plain_label("", "font-size: 20px; color: #94a3b8;")
@@ -5113,8 +5762,55 @@ class HomePage(QWidget):
         self.add_tile = None
         self.extra_page = self.extra_hint = None
         self.dragger = TileDragger(self)
+        self.apply_theme()
 
     # -- Allgemein -----------------------------------------------------------
+
+    def apply_theme(self):
+        """Aussehen neu: Hintergrundbild an/aus, Knöpfe aus Glas, alle Bilder neu."""
+        try:
+            on = backdrop_on()
+            self.setStyleSheet("#homepage { background: transparent; }" if on else
+                               "#homepage { background: #05080c; }")
+            for btn in (self.wipe_btn, self.pin_btn, self.exit_btn, self.settings_btn, self.edit_btn,
+                        self.sleep_btn, self.full_btn):
+                glass_button(btn, on)
+            self.media.apply_theme(on)
+        except Exception:  # noqa: BLE001
+            log_error("Aussehen")
+        self.pager._snaps = {}
+        self.dashboard.update()
+        self.update()
+
+    def backdrop_frame(self, region):
+        """Bewegung im Hintergrund: nur neu zeichnen, was sich bewegt hat."""
+        if not self.isVisible():
+            return
+        if region is None:
+            self.update()
+        elif not region.isEmpty():
+            self.update(region)
+
+    def paintEvent(self, event):
+        bd = BACKDROP[0]
+        if bd is None or not bd.active():
+            super().paintEvent(event)
+            return
+        p = QPainter(self)
+        try:
+            bd.paint(p, event.rect(), self.size())
+        except Exception:  # noqa: BLE001
+            log_error("Hintergrund")
+            p.fillRect(event.rect(), QColor("#05080c"))
+        p.end()
+
+    def grid_size(self):
+        """Raster der App-Seiten (Spalten, Reihen) – unabhängig von der Musik-Leiste."""
+        w = max(self.width() - 16, 200)
+        h = max(self.height() - self.HEADER_H - self.DOTS_H - 6 - 8, 150)
+        cols = int(self.cfg.get("columns") or 0) or max(3, min(6, w // 165))
+        rows = int(self.cfg.get("rows") or 0) or max(2, min(5, h // 120))
+        return cols, rows
 
     @property
     def has_dashboard(self):
@@ -5219,10 +5915,9 @@ class HomePage(QWidget):
 
     def rebuild(self):
         bottom = self.DOTS_H + 6 + (self.MEDIA_H + 6 if self.media.has_media else 0)
-        w = max(self.width() - 16, 200)
-        h = max(self.height() - self.HEADER_H - bottom - 8, 150)
-        cols = int(self.cfg.get("columns") or 0) or max(3, min(6, w // 165))
-        rows = int(self.cfg.get("rows") or 0) or max(2, min(5, h // 120))
+        # Reihen ohne Musik-Leiste rechnen: läuft Musik, werden die Kacheln nur etwas flacher,
+        # statt auf andere Seiten zu rutschen (Fehler bis Version 5)
+        cols, rows = self.grid_size()
 
         buttons = list(self.cfg.get("buttons", []))
         items = buttons + (["ADD"] if self.edit_mode or not buttons else [])
@@ -9848,29 +10543,36 @@ class RichTile(Tile):
             accent = QColor("#2563eb")
         path = QPainterPath()
         path.addRoundedRect(1, 1, w - 2, h - 2, 16, 16)
-        p.fillPath(path, QColor("#111827"))
-        glow = QLinearGradient(0, 0, w, h)
-        c1 = QColor(accent)
-        c1.setAlpha(110)
-        c2 = QColor(accent)
-        c2.setAlpha(18)
-        glow.setColorAt(0, c1)
-        glow.setColorAt(1, c2)
-        p.fillPath(path, QBrush(glow))
-        if self.isDown():
-            p.fillPath(path, QColor(0, 0, 0, 70))
         alert = bool(d.get("alert", self.alert))
-        if alert:
-            pen = QPen(QColor("#ef4444"))
-            pen.setWidth(2)
-            p.setPen(pen)
-            p.drawPath(path)
-        if self.edit_mode:
-            pen = QPen(QColor(255, 255, 255, 220))
-            pen.setWidth(3)
-            pen.setStyle(_enum(Qt, "PenStyle", "DashLine"))
-            p.setPen(pen)
-            p.drawPath(path)
+        if paint_glass(p, self, QRectF(self.rect()), 16, accent, self.isDown(), False, self.edit_mode):
+            if alert:                          # Rand rot, Farbe der Kachel bleibt
+                pen = QPen(QColor("#ef4444"))
+                pen.setWidth(2)
+                p.setPen(pen)
+                p.drawPath(path)
+        else:
+            p.fillPath(path, QColor("#111827"))
+            glow = QLinearGradient(0, 0, w, h)
+            c1 = QColor(accent)
+            c1.setAlpha(110)
+            c2 = QColor(accent)
+            c2.setAlpha(18)
+            glow.setColorAt(0, c1)
+            glow.setColorAt(1, c2)
+            p.fillPath(path, QBrush(glow))
+            if self.isDown():
+                p.fillPath(path, QColor(0, 0, 0, 70))
+            if alert:
+                pen = QPen(QColor("#ef4444"))
+                pen.setWidth(2)
+                p.setPen(pen)
+                p.drawPath(path)
+            if self.edit_mode:
+                pen = QPen(QColor(255, 255, 255, 220))
+                pen.setWidth(3)
+                pen.setStyle(_enum(Qt, "PenStyle", "DashLine"))
+                p.setPen(pen)
+                p.drawPath(path)
 
         pad = max(9, int(min(w, h) * 0.08))
         x0, x1 = pad, w - pad
@@ -12124,6 +12826,22 @@ class SettingsPage(QWidget):
         self.bright_hint.setWordWrap(True)
         cv.addWidget(self.bright_hint)
 
+        # Aussehen (mehr Auswahl und eigene Bilder: im Browser)
+        cv = section("🖼 Hintergrund und Kacheln")
+        self.theme_btns = {}
+        for key, label in (("wall", "Hintergrund"), ("motion", "Bewegung"), ("effect", "Effekt"),
+                           ("tiles", "Kacheln")):
+            btn = touch_button("", 44, "font-size: 16px; padding: 0 16px; background: #334155;")
+            btn.setMinimumWidth(190)
+            btn.clicked.connect(lambda _=False, k=key: self._theme_next(k))
+            self.theme_btns[key] = btn
+            row(cv, label, btn)
+        hint = plain_label("Antippen schaltet weiter. Mehr Auswahl und eigene Bilder gibt es beim Einrichten im "
+                           "Browser. Bewegung läuft nur, wenn niemand den Bildschirm berührt.",
+                           "font-size: 12px; color: #94a3b8;")
+        hint.setWordWrap(True)
+        cv.addWidget(hint)
+
         # Nachtmodus
         cv = section("🌙 Nachtmodus")
         self.night_on = toggle_button()
@@ -12215,6 +12933,10 @@ class SettingsPage(QWidget):
         self.web_cmds.toggled.connect(lambda on: self._web_opt("commands", on))
         row(cv, "Befehle und Programme auch im Browser ändern", self.web_cmds,
             "Aus = sicherer: Befehls-Kacheln lassen sich im Browser nur verschieben, nicht ändern.")
+        self.web_ts = toggle_button()
+        self.web_ts.toggled.connect(lambda on: (self._web_opt("tailscale_only", on), self._web_info()))
+        row(cv, "Nur über Tailscale", self.web_ts,
+            "An = sicherer: Im WLAN geht die PIN sonst unverschlüsselt durch die Luft.")
 
     # -- Laden / Speichern --------------------------------------------------------
 
@@ -12252,11 +12974,33 @@ class SettingsPage(QWidget):
         self.web_on.setText("An" if self.web_on.isChecked() else "Aus")
         self.web_cmds.setChecked(bool(w.get("commands")))
         self.web_cmds.setText("An" if self.web_cmds.isChecked() else "Aus")
+        self.web_ts.setChecked(bool(w.get("tailscale_only")))
+        self.web_ts.setText("An" if self.web_ts.isChecked() else "Aus")
+        self._theme_labels()
         self._loading = False
         self._web_info()
 
     def _persist(self):
         self.win._persist()
+
+    def _theme_labels(self):
+        t = theme_settings(self.win.cfg)
+        names = {"wall": WALL_LABELS.get(t["wall"], "Eigenes Bild"), "motion": MOTION_LABELS[t["motion"]],
+                 "effect": EFFECT_LABELS[t["effect"]], "tiles": TILE_STYLE_LABELS[t["tiles"]]}
+        for key, btn in self.theme_btns.items():
+            btn.setText(names[key] + "  ▸")
+
+    def _theme_next(self, key):
+        t = theme_settings(self.win.cfg)
+        options = {"wall": theme_walls(), "motion": list(MOTIONS), "effect": EFFECTS, "tiles": TILE_STYLES}[key]
+        if not options:
+            return
+        cur = options.index(t[key]) if t[key] in options else -1
+        t[key] = options[(cur + 1) % len(options)]
+        self.win.cfg["theme"] = t
+        self._persist()
+        self.win.apply_theme()
+        self._theme_labels()
 
     def _brightness(self, val):
         self.bright_lbl.setText(f"{val} %")
@@ -12399,81 +13143,6 @@ def target_problem(typ, target):
     return None
 
 
-WEB_SETUP_HTML = r"""<!DOCTYPE html>
-<html lang="de"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>TouchDeck einrichten</title>
-<style nonce="__NONCE__">
-*{box-sizing:border-box}[hidden]{display:none!important}body{margin:0;font:16px/1.4 -apple-system,system-ui,sans-serif;background:#0b1220;color:#e2e8f0}
-header{position:sticky;top:0;z-index:5;display:flex;gap:10px;align-items:center;padding:12px 16px;background:#111827;border-bottom:1px solid #1f2937}
-header h1{font-size:18px;margin:0;flex:1}button{font:inherit;border:0;border-radius:10px;padding:9px 14px;background:#1e293b;color:#e2e8f0;cursor:pointer}
-button.pri{background:#2563eb;color:#fff;font-weight:600}button.del{background:#7f1d1d}button:disabled{opacity:.5}
-main{max-width:860px;margin:0 auto;padding:14px}#status{font-size:14px;color:#94a3b8}
-.tile{display:flex;align-items:center;gap:10px;background:#1e293b;border-radius:14px;padding:10px 12px;margin:8px 0;border-left:8px solid #334155}
-.tile.drag{opacity:.4}.grip{cursor:grab;color:#64748b;font-size:20px;padding:0 4px;user-select:none}
-.info{flex:1;min-width:0}.name{font-weight:700}.sub{font-size:13px;color:#94a3b8;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.newpage{font-size:12px;color:#fbbf24}.form{background:#0f172a;border-radius:12px;padding:12px;margin:-2px 0 10px;display:grid;gap:10px}
-label{display:grid;gap:4px;font-size:14px;color:#94a3b8;min-width:0}input,select{font:inherit;padding:9px 10px;border-radius:9px;border:2px solid #334155;background:#1e293b;color:#e2e8f0;width:100%;min-width:0}
-input[type=checkbox]{width:auto}.hint{font-size:13px;color:#94a3b8}
-.row{display:flex;gap:10px;flex-wrap:wrap;align-items:center}.sw{width:30px;height:30px;border-radius:8px;border:2px solid transparent;padding:0}
-.sw.on{border-color:#fff}.chk{display:flex;gap:8px;align-items:center;color:#e2e8f0}.err{color:#fca5a5;font-size:14px}
-#login{max-width:340px;margin:12vh auto;padding:20px;background:#111827;border-radius:18px;display:grid;grid-template-columns:minmax(0,1fr);gap:12px;text-align:center}
-#login input{font-size:26px;text-align:center;letter-spacing:6px}.lock{font-size:13px;color:#94a3b8}
-.big{font-size:40px}.ttl{font-size:20px;font-weight:700}
-</style></head><body>
-<div id="login"><div class="big">🔒</div><div class="ttl">TouchDeck einrichten</div>
-<input id="pin" type="password" inputmode="numeric" autocomplete="current-password" maxlength="8" placeholder="PIN">
-<button class="pri" id="go">Anmelden</button><div class="err" id="lerr"></div>
-<div class="lock">Gleiche PIN wie am Gerät (✎ Bearbeiten).</div></div>
-<div id="app" hidden><header><h1>TouchDeck</h1><span id="status"></span>
-<button id="add">＋ Neu</button><button class="pri" id="save" disabled>Speichern</button></header>
-<main><div class="hint">Reihenfolge per ▲▼ (oder am Computer ziehen). Nach „Speichern“ ist alles sofort auf dem Gerät.</div>
-<div id="list"></div></main></div>
-<script nonce="__NONCE__">
-"use strict";
-let S=null, items=[], open=-1, dirty=false, dragFrom=-1;
-const $=id=>document.getElementById(id);
-function el(tag,cls,text){const e=document.createElement(tag);if(cls)e.className=cls;if(text!==undefined)e.textContent=text;return e}
-async function api(path,body){const r=await fetch(path,{method:body?"POST":"GET",headers:{"X-TouchDeck":"1","Content-Type":"application/json"},body:body?JSON.stringify(body):undefined,credentials:"same-origin"});
- let j={};try{j=await r.json()}catch(e){}if(r.status===401&&path!=="/api/login"){showLogin();throw new Error("login")}if(!r.ok)throw new Error(j.error||("Fehler "+r.status));return j}
-function showLogin(){$("app").hidden=true;$("login").hidden=false;$("pin").focus()}
-async function login(){ $("lerr").textContent="";try{await api("/api/login",{pin:$("pin").value});$("pin").value="";await load()}catch(e){$("lerr").textContent=e.message}}
-async function load(){S=await api("/api/state");items=S.buttons;$("login").hidden=true;$("app").hidden=false;dirty=false;render()}
-function setDirty(){dirty=true;$("save").disabled=false;$("status").textContent="nicht gespeichert"}
-function typeName(t){const f=S.types.find(x=>x[0]===t);return f?f[1]:t}
-function render(){const L=$("list");L.textContent="";items.forEach((b,i)=>{
- const t=el("div","tile");t.style.borderLeftColor=b.color||"#334155";t.draggable=true;
- t.addEventListener("dragstart",()=>{dragFrom=i;t.classList.add("drag")});t.addEventListener("dragend",()=>t.classList.remove("drag"));
- t.addEventListener("dragover",e=>e.preventDefault());t.addEventListener("drop",e=>{e.preventDefault();if(dragFrom<0||dragFrom===i)return;const[m]=items.splice(dragFrom,1);items.splice(i,0,m);open=-1;dragFrom=-1;setDirty();render()});
- t.appendChild(el("span","grip","≡"));const info=el("div","info");info.appendChild(el("div","name",(b.icon?b.icon+" ":"")+(b.name||"(ohne Name)")));
- const locked=b.locked?" · 🔒 nur am Gerät änderbar":"";info.appendChild(el("div","sub",typeName(b.type)+" · "+(b.size||"1x1")+(b.target&&!["spotify","stats","clock","tailscale","claude","sleep"].includes(b.type)?" · "+b.target:"")+locked));
- if(b.newpage)info.appendChild(el("div","newpage","beginnt eine neue Seite"));t.appendChild(info);
- const up=el("button","","▲"),dn=el("button","","▼"),ed=el("button","","✎");up.disabled=i===0;dn.disabled=i===items.length-1;
- up.onclick=()=>{[items[i-1],items[i]]=[items[i],items[i-1]];open=-1;setDirty();render()};dn.onclick=()=>{[items[i+1],items[i]]=[items[i],items[i+1]];open=-1;setDirty();render()};
- ed.onclick=()=>{open=open===i?-1:i;render()};t.append(up,dn,ed);L.appendChild(t);if(open===i)L.appendChild(form(b,i))})}
-function form(b,i){const f=el("div","form");
- const name=el("input");name.value=b.name||"";name.maxLength=40;name.oninput=()=>{b.name=name.value;setDirty()};f.appendChild(lab("Name",name));
- const typ=el("select");S.types.forEach(([k,l])=>{const o=el("option","",l);o.value=k;typ.appendChild(o)});typ.value=b.type;typ.disabled=!!b.locked;
- const tgt=el("input");tgt.value=b.target||"";tgt.maxLength=500;tgt.placeholder=S.placeholders[b.type]||"";tgt.disabled=!!b.locked||S.no_target.includes(b.type);
- typ.onchange=()=>{b.type=typ.value;tgt.placeholder=S.placeholders[b.type]||"";tgt.disabled=S.no_target.includes(b.type);if(!S.commands&&["cmd","app"].includes(b.type)){alert("Befehle und Programme lassen sich im Browser nicht anlegen (Einstellung am Gerät).");b.type="web";typ.value="web"}setDirty()};
- tgt.oninput=()=>{b.target=tgt.value;setDirty()};f.appendChild(lab("Typ",typ));f.appendChild(lab("Ziel",tgt));
- const size=el("select");S.sizes.forEach(s=>{const o=el("option","",s.replace("x"," × "));o.value=s;size.appendChild(o)});size.value=b.size||"1x1";size.onchange=()=>{b.size=size.value;setDirty()};f.appendChild(lab("Größe (Breite × Höhe)",size));
- const sw=el("div","row");S.colors.forEach(c=>{const s=el("button","sw"+(b.color===c?" on":""));s.style.background=c;s.title=c;s.onclick=()=>{b.color=c;setDirty();render()};sw.appendChild(s)});f.appendChild(lab("Farbe",sw));
- const np=chk("Beginnt eine neue Seite",b.newpage,v=>{b.newpage=v;setDirty()});f.appendChild(np);
- if(b.type==="cmd")f.appendChild(chk("Vor dem Ausführen nachfragen",b.confirm,v=>{b.confirm=v;setDirty()}));
- if(b.type==="web")f.appendChild(chk("Vollbild (ohne Leiste)",b.kiosk,v=>{b.kiosk=v;setDirty()}));
- const r=el("div","row");const del=el("button","del","🗑 Löschen");del.onclick=()=>{if(confirm("„"+(b.name||"Kachel")+"“ löschen?")){items.splice(i,1);open=-1;setDirty();render()}};
- const cl=el("button","","Fertig");cl.onclick=()=>{open=-1;render()};r.append(cl,del);f.appendChild(r);return f}
-function lab(t,inp){const l=el("label","",t);l.appendChild(inp);return l}
-function chk(t,val,cb){const l=el("label","chk");const c=el("input");c.type="checkbox";c.checked=!!val;c.onchange=()=>cb(c.checked);l.append(c,document.createTextNode(t));return l}
-$("go").onclick=login;$("pin").addEventListener("keydown",e=>{if(e.key==="Enter")login()});
-$("add").onclick=()=>{items.push({id:"",name:"Neue Kachel",type:"web",target:"",size:"1x1",color:S.colors[0],icon:"⭐"});open=items.length-1;setDirty();render();window.scrollTo(0,document.body.scrollHeight)};
-$("save").onclick=async()=>{ $("save").disabled=true;$("status").textContent="speichere …";try{const r=await api("/api/save",{buttons:items});items=r.buttons;dirty=false;open=-1;render();$("status").textContent="gespeichert ✓"}catch(e){if(e.message!=="login"){$("status").textContent="✗ "+e.message;$("save").disabled=false}}};
-window.addEventListener("beforeunload",e=>{if(dirty){e.preventDefault();e.returnValue=""}});
-api("/api/state").then(j=>{S=j;items=j.buttons;$("login").hidden=true;$("app").hidden=false;render()}).catch(()=>showLogin());
-</script></body></html>"""
-
-
 SECRET_MASK = "••••••"
 
 
@@ -12489,85 +13158,92 @@ def mask_secret(typ, target):
     return target
 
 
-class WebSetupServer(QObject):
-    """HTTP-Server für die Einrichtung im Browser. Schutz: nur Heimnetz/Tailscale, PIN, Sitzung
-    als HttpOnly-Cookie, eigener Kopf gegen fremde Seiten, Sperre nach falschen PINs."""
-    MAX_BODY = 256 * 1024
-    MAX_CONNECTIONS = 12
+# ---------------------------------------------------------------------------
+# Einrichten im Browser (Handy/Mac): Kern ohne Qt (lässt sich prüfen) + Qt-Server
+# ---------------------------------------------------------------------------
 
-    def __init__(self, win):
-        super().__init__(win)
-        self.win = win
-        self.server = None
+JSON_TYPE = "application/json; charset=utf-8"
+WEB_FILES = {"index.html": "text/html; charset=utf-8", "app.js": "text/javascript; charset=utf-8",
+             "app.css": "text/css; charset=utf-8"}
+CTRL_RE = re.compile(r"[\x00-\x1f\x7f]")
+LOGO_FILE_RE = re.compile(r"^logo-[a-z0-9][a-z0-9-]{0,80}\.png$")
+OWN_IMAGE_RE = re.compile(r"^[A-Za-z0-9ÄÖÜäöüß][A-Za-z0-9ÄÖÜäöüß._ +-]{0,120}\.(png|svg|jpg|jpeg|webp|xpm)$",
+                          re.IGNORECASE)
+TS_NET4 = ipaddress.ip_network("100.64.0.0/10")
+TS_NET6 = ipaddress.ip_network("fd7a:115c:a1e0::/48")
+
+
+def own_images():
+    """Eigene Bilder in ~/.config/touchdeck/icons (ohne die geladenen Logos)."""
+    try:
+        names = sorted(os.listdir(ICON_DIR))
+    except OSError:
+        return []
+    return [n for n in names if not n.startswith("logo-") and OWN_IMAGE_RE.match(n)
+            and os.path.isfile(os.path.join(ICON_DIR, n))]
+
+
+def host_header_ok(value, names):
+    """Schutz gegen „DNS-Rebinding“: Der Browser muss das Gerät über eine IP-Adresse oder einen
+    seiner eigenen Namen ansprechen – nicht über die Adresse einer fremden Webseite."""
+    v = (value or "").strip().lower().rstrip(".")
+    if not v or len(v) > 255:
+        return False
+    if v.startswith("["):
+        end = v.find("]")
+        if end < 0:
+            return False
+        h = v[1:end]
+    else:
+        h = v.split(":", 1)[0] if v.count(":") <= 1 else v
+    try:
+        ipaddress.ip_address(h)
+        return True
+    except ValueError:
+        return h.rstrip(".") in names
+
+
+def tailnet_peer(peer):
+    """Kommt die Verbindung über Tailscale (oder vom Gerät selbst)?"""
+    try:
+        ip = ipaddress.ip_address((peer or "").replace("::ffff:", "").strip("[]"))
+    except ValueError:
+        return False
+    return ip.is_loopback or (ip.version == 4 and ip in TS_NET4) or (ip.version == 6 and ip in TS_NET6)
+
+
+class SetupApi:
+    """Die eigentliche Einrichtung im Browser – ohne Qt. Der „host“ (WebSetupServer am Gerät,
+    ein Prüf-Server am PC) liefert Einstellungen, Bilder und setzt Änderungen um.
+    handle() gibt (Status, Inhalt, Inhaltstyp, zusätzliche Kopfzeilen) zurück.
+    Schutz: Sitzung als HttpOnly-Cookie (SameSite=Strict), eigener Kopf X-TouchDeck gegen fremde Seiten,
+    Host-Prüfung gegen DNS-Rebinding, Sperre nach falschen PINs, alle Eingaben werden geprüft."""
+    MAX_BODY = 256 * 1024
+    MAX_UPLOAD = 6 * 1024 * 1024
+
+    def __init__(self, host):
+        self.host = host
         self.sessions = {}
         self.fails = 0
         self.total_fails = 0
         self.blocked_until = 0.0
-        self.open_socks = []
+        self._img_cache = {}
+
+    # -- Allgemein -----------------------------------------------------------
 
     def settings(self):
-        w = self.win.cfg.get("web_setup")
+        w = self.host.cfg.get("web_setup")
         return w if isinstance(w, dict) else {}
 
-    def listening(self):
-        return self.server is not None and self.server.isListening()
+    def body_limit(self, method, path):
+        return self.MAX_UPLOAD if (method == "POST" and path == "/api/wall") else self.MAX_BODY
 
-    def apply(self):
-        want = bool(self.settings().get("enabled")) and bool(self.win.cfg.get("pin"))
-        if want and not self.listening():
-            self.server = QTcpServer(self)
-            self.server.newConnection.connect(self._accept)
-            any_addr = getattr(QHostAddress, "SpecialAddress", QHostAddress).Any
-            if not self.server.listen(QHostAddress(any_addr), WEB_SETUP_PORT):
-                self.server.deleteLater()
-                self.server = None
-        elif not want and self.server is not None:
-            self.server.close()
-            self.server.deleteLater()
-            self.server = None
-            self.sessions.clear()
-
-    def urls(self):
-        out = []
-        ts = ((self.win.tailscale.status or {}).get("self") or {})
-        if ts.get("ip"):
-            out.append(f"http://{ts['ip']}:{WEB_SETUP_PORT}")
-        lan = lan_address()
-        if lan:
-            out.append(f"http://{lan}:{WEB_SETUP_PORT}")
-        return out
-
-    def _accept(self):
-        while self.server is not None and self.server.hasPendingConnections():
-            sock = self.server.nextPendingConnection()
-            peer = sock.peerAddress().toString().replace("::ffff:", "")
-            self.open_socks = [s for s in self.open_socks if alive(s) and s.state() != UNCONNECTED]
-            if not is_local_host(peer) or len(self.open_socks) >= self.MAX_CONNECTIONS:
-                sock.abort()
-                sock.deleteLater()
-                continue
-            self.open_socks.append(sock)
-            buf = bytearray()
-            sock.readyRead.connect(lambda s=sock, b=buf: self._read(s, b))
-            sock.disconnected.connect(sock.deleteLater)
-            QTimer.singleShot(15000, lambda s=sock: alive(s) and s.abort())
-
-    def _send(self, sock, code, body, ctype="application/json; charset=utf-8", extra=None):
-        reason = {200: "OK", 400: "Bad Request", 401: "Unauthorized", 403: "Forbidden", 404: "Not Found",
-                  413: "Too Large", 429: "Too Many Requests"}.get(code, "OK")
-        if not isinstance(body, bytes):
-            body = json.dumps(body, ensure_ascii=False).encode()
-        head = [f"HTTP/1.1 {code} {reason}", f"Content-Type: {ctype}", f"Content-Length: {len(body)}",
-                "Cache-Control: no-store", "X-Content-Type-Options: nosniff", "X-Frame-Options: DENY",
-                "Referrer-Policy: no-referrer", "Connection: close"]
-        head += extra or []
-        sock.write(("\r\n".join(head) + "\r\n\r\n").encode() + body)
-        sock.disconnectFromHost()
+    def clear(self):
+        self.sessions.clear()
 
     def _session(self, headers):
-        cookie = headers.get("cookie", "")
         tok = ""
-        for part in cookie.split(";"):
+        for part in headers.get("cookie", "").split(";"):
             k, _, v = part.strip().partition("=")
             if k == "td_session":
                 tok = v.strip()
@@ -12579,137 +13255,211 @@ class WebSetupServer(QObject):
             return tok
         return None
 
-    def _read(self, sock, buf):
-        buf += bytes(sock.readAll())
-        if len(buf) > self.MAX_BODY + 16384:
-            self._send(sock, 413, {"error": "zu groß"})
-            return
-        head_end = buf.find(b"\r\n\r\n")
-        if head_end < 0:
-            return
-        lines = buf[:head_end].decode("latin-1", errors="replace").split("\r\n")
-        parts = lines[0].split()
-        headers = {}
-        for line in lines[1:]:
-            k, _, v = line.partition(":")
-            headers[k.strip().lower()] = v.strip()
-        length = safe_int(headers.get("content-length"), 0)
-        if length < 0 or length > self.MAX_BODY:
-            self._send(sock, 413, {"error": "zu groß"})
-            return
-        body = bytes(buf[head_end + 4:])
-        if len(body) < length:
-            return
-        if len(parts) < 2:
-            self._send(sock, 400, {"error": "ungültig"})
-            return
-        method, path = parts[0], parts[1].split("?", 1)[0]
-        try:
-            self._route(sock, method, path, headers, body[:length])
-        except Exception:  # noqa: BLE001
-            log_error("Web-Einrichtung")
-            self._send(sock, 400, {"error": "Fehler"})
-
-    def _route(self, sock, method, path, headers, body):
+    def handle(self, method, target, headers, body):
+        path, _, query = (target or "").partition("?")
+        if not host_header_ok(headers.get("host", ""), self.host.known_hosts()):
+            return 403, {"error": "abgelehnt (Adresse)"}, JSON_TYPE, []
         if method == "GET" and path in ("/", "/index.html"):
-            nonce = base64.b64encode(os.urandom(12)).decode()
-            csp = (f"default-src 'none'; style-src 'nonce-{nonce}'; script-src 'nonce-{nonce}';"
-                   " connect-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none';"
-                   " frame-ancestors 'none'")
-            self._send(sock, 200, WEB_SETUP_HTML.replace("__NONCE__", nonce).encode(), "text/html; charset=utf-8",
-                       [f"Content-Security-Policy: {csp}"])
-            return
+            return self._static("index.html")
+        if method == "GET" and path.lstrip("/") in ("app.js", "app.css"):
+            return self._static(path.lstrip("/"))
         if method == "GET" and path == "/favicon.ico":
-            self._send(sock, 200, b"", "image/x-icon")
-            return
+            return 200, b"", "image/x-icon", []
         if not path.startswith("/api/"):
-            self._send(sock, 404, {"error": "nicht gefunden"})
-            return
+            return 404, {"error": "nicht gefunden"}, JSON_TYPE, []
+        if method == "GET" and path in ("/api/img", "/api/wall"):
+            # Bilder lädt der Browser selbst (<img>) – ohne eigenen Kopf, aber nur mit Sitzung.
+            # Das Cookie ist SameSite=Strict: fremde Seiten bekommen es nicht mitgeschickt.
+            if not self._session(headers):
+                return 401, {"error": "bitte anmelden"}, JSON_TYPE, []
+            q = parse_qs(query)
+            if path == "/api/img":
+                return self._image((q.get("k") or [""])[0])
+            return self._wall((q.get("n") or [""])[0], (q.get("t") or [""])[0] == "1")
         # Schutz gegen fremde Webseiten: eigener Kopf (geht nur von derselben Seite) und passender Origin
         origin = headers.get("origin")
-        host = headers.get("host", "")
-        if headers.get("x-touchdeck") != "1" or (origin and urlparse(origin).netloc != host):
-            self._send(sock, 403, {"error": "abgelehnt"})
-            return
+        if headers.get("x-touchdeck") != "1" or (origin and urlparse(origin).netloc != headers.get("host", "")):
+            return 403, {"error": "abgelehnt"}, JSON_TYPE, []
         if method == "POST" and path == "/api/login":
-            self._login(sock, body)
-            return
+            return self._login(body)
         tok = self._session(headers)
         if not tok:
-            self._send(sock, 401, {"error": "bitte anmelden"})
-            return
+            return 401, {"error": "bitte anmelden"}, JSON_TYPE, []
         if method == "GET" and path == "/api/state":
-            self._send(sock, 200, self._state())
-        elif method == "POST" and path == "/api/save":
-            self._save(sock, body)
-        elif method == "POST" and path == "/api/logout":
+            return 200, self.state(), JSON_TYPE, []
+        if method == "POST" and path == "/api/save":
+            return self._save(body)
+        if method == "POST" and path == "/api/wall":
+            return self._upload(headers, body)
+        if method == "POST" and path == "/api/wall/delete":
+            return self._delete_wall(body)
+        if method == "GET" and path == "/api/logos":
+            q = (parse_qs(query).get("q") or [""])[0][:40]
+            return 200, {"names": self.host.logo_search(q)}, JSON_TYPE, []
+        if method == "POST" and path == "/api/logout":
             self.sessions.pop(tok, None)
-            self._send(sock, 200, {"ok": True}, extra=["Set-Cookie: td_session=; Max-Age=0; Path=/; HttpOnly; "
-                                                       "SameSite=Strict"])
-        else:
-            self._send(sock, 404, {"error": "nicht gefunden"})
+            return 200, {"ok": True}, JSON_TYPE, ["Set-Cookie: td_session=; Max-Age=0; Path=/; HttpOnly; SameSite=Strict"]
+        return 404, {"error": "nicht gefunden"}, JSON_TYPE, []
 
-    def _login(self, sock, body):
+    def _static(self, name):
+        try:
+            with open(os.path.join(WEB_DIR, name), "rb") as f:
+                data = f.read()
+        except OSError:
+            return 404, {"error": "Webseite fehlt – TouchDeck neu installieren"}, JSON_TYPE, []
+        extra = []
+        if name == "index.html":
+            logo = urlparse(LOGO_BASE)
+            logo_src = f" {logo.scheme}://{logo.netloc}" if logo.scheme == "https" and logo.netloc else ""
+            extra.append("Content-Security-Policy: default-src 'none'; script-src 'self'; style-src 'self';"
+                         f" img-src 'self' data: blob:{logo_src}; connect-src 'self'; base-uri 'none';"
+                         " form-action 'none'; frame-ancestors 'none'")
+        return 200, data, WEB_FILES[name], extra
+
+    # -- Anmelden ------------------------------------------------------------
+
+    def _login(self, body):
         now = time.time()
         if now < self.blocked_until:
-            self._send(sock, 429, {"error": f"Zu viele Versuche – bitte {int(self.blocked_until - now) + 1} s warten"})
-            return
+            return 429, {"error": f"Zu viele Versuche – bitte {int(self.blocked_until - now) + 1} s warten"}, JSON_TYPE, []
         try:
             pin = str((json.loads(body.decode("utf-8")) or {}).get("pin") or "")
-        except (ValueError, AttributeError):
+        except (ValueError, AttributeError, UnicodeDecodeError):
             pin = ""
-        if self.win.cfg.get("pin") and re.fullmatch(r"\d{4,8}", pin) and check_pin(pin, self.win.cfg["pin"]):
+        stored = self.host.cfg.get("pin")
+        if stored and re.fullmatch(r"\d{4,8}", pin) and check_pin(pin, stored):
             self.fails = 0
             tok = base64.urlsafe_b64encode(os.urandom(32)).decode().rstrip("=")
             if len(self.sessions) >= 5:
                 del self.sessions[min(self.sessions, key=self.sessions.get)]
             self.sessions[tok] = now + 7200
-            self._send(sock, 200, {"ok": True},
-                       extra=[f"Set-Cookie: td_session={tok}; Path=/; HttpOnly; SameSite=Strict; Max-Age=7200"])
-            return
+            return 200, {"ok": True}, JSON_TYPE, [
+                f"Set-Cookie: td_session={tok}; Path=/; HttpOnly; SameSite=Strict; Max-Age=7200"]
         self.fails += 1
         self.total_fails += 1
         if self.total_fails >= 15:
-            w = dict(self.settings())
-            w["enabled"] = False
-            self.win.cfg["web_setup"] = w
-            self.win._persist()
-            self._send(sock, 403, {"error": "Gesperrt – am Gerät wieder einschalten"})
-            QTimer.singleShot(0, self.apply)
-            self.win.toast("📱 Einrichtung im Browser gesperrt: zu viele falsche PINs")
-            return
+            self.host.lock()
+            return 403, {"error": "Gesperrt – am Gerät wieder einschalten"}, JSON_TYPE, []
         if self.fails >= 5:
             self.fails = 0
             self.blocked_until = now + 60
-        self._send(sock, 401, {"error": "Falsche PIN"})
+        return 401, {"error": "Falsche PIN"}, JSON_TYPE, []
 
-    def _state(self):
+    # -- Zustand ---------------------------------------------------------------
+
+    def state(self):
+        h = self.host
+        cfg = h.cfg
         allow = bool(self.settings().get("commands"))
+        live = h.live_values()
         buttons = []
-        for b in self.win.cfg.get("buttons", []):
-            locked = b.get("type") in ("cmd", "app") and not allow
-            target = "" if locked else mask_secret(b.get("type"), b.get("target", ""))
-            buttons.append({"id": b.get("id"), "name": b.get("name", ""), "type": b.get("type", "web"),
-                            "target": target, "size": b.get("size", "1x1"),
-                            "color": b.get("color", ""), "newpage": bool(b.get("newpage")),
-                            "confirm": bool(b.get("confirm")), "kiosk": bool(b.get("kiosk")),
-                            "icon": b.get("icon", "") if not str(b.get("image", "")) else "", "locked": locked})
+        for b in cfg.get("buttons", []):
+            typ = b.get("type", "web")
+            locked = typ in ("cmd", "app") and not allow
+            target = "" if locked else mask_secret(typ, b.get("target", ""))
+            buttons.append({"id": b.get("id"), "name": b.get("name", ""), "type": typ, "target": target,
+                            "size": b.get("size", "1x1"), "color": b.get("color", ""),
+                            "newpage": bool(b.get("newpage")), "confirm": bool(b.get("confirm")),
+                            "kiosk": bool(b.get("kiosk")), "icon": str(b.get("icon") or ""),
+                            "image": str(b.get("image") or ""), "locked": locked,
+                            "live": live.get(b.get("id"))})
         types = [[k, label] for k, label in TYPES if allow or k not in ("cmd", "app")]
-        return {"buttons": buttons, "types": types, "sizes": SIZES, "colors": COLORS,
+        cols, rows = h.grid()
+        walls = [{"name": n, "label": label, "kind": kind} for n, label, kind in WALLS if wall_file(n)]
+        walls += [{"name": "aurora", "label": "Aurora", "kind": "anim"},
+                  {"name": "none", "label": "Ohne Bild", "kind": "none"}]
+        walls += [{"name": n, "label": "Eigenes Bild", "kind": "custom"} for n in custom_walls()]
+        dash = cfg.get("dashboard") if isinstance(cfg.get("dashboard"), dict) else {}
+        sw, sh = h.screen_size()
+        return {"version": __version__, "device": {"name": h.device_name(), "cols": cols, "rows": rows, "w": sw, "h": sh},
+                "buttons": buttons, "types": types, "type_names": TYPE_NAMES, "sizes": SIZES, "colors": COLORS,
                 "placeholders": PLACEHOLDERS, "no_target": sorted(NO_TARGET_TYPES), "commands": allow,
-                "version": __version__}
+                "theme": theme_settings(cfg), "walls": walls, "builtin": builtin_icons(),
+                "own_images": own_images(), "type_images": TYPE_IMAGES,
+                "dashboard": {"enabled": bool(dash.get("enabled", True)), "city": str(dash.get("city") or "")},
+                "settings": h.device_settings(), "logo_base": LOGO_BASE}
 
-    def _save(self, sock, body):
+    # -- Speichern ---------------------------------------------------------------
+
+    def _save(self, body):
         try:
             data = json.loads(body.decode("utf-8"))
-            new = data.get("buttons") if isinstance(data, dict) else None
-        except ValueError:
-            new = None
+        except (ValueError, UnicodeDecodeError):
+            data = None
+        if not isinstance(data, dict):
+            return 400, {"error": "ungültige Daten"}, JSON_TYPE, []
+        changed, fetch, new = set(), set(), {}
+        try:
+            if "buttons" in data:
+                new["buttons"] = self._clean_buttons(data["buttons"], fetch)
+                changed.add("buttons")
+            if "theme" in data:
+                if not isinstance(data["theme"], dict):
+                    raise ValueError("ungültiges Aussehen")
+                t = theme_settings({"theme": data["theme"]})
+                if t["wall"] not in ("aurora", "none") and not wall_file(t["wall"]):
+                    t["wall"] = THEME_DEFAULT["wall"]
+                new["theme"] = t
+                changed.add("theme")
+            if "dashboard" in data:
+                d = data["dashboard"]
+                if not isinstance(d, dict):
+                    raise ValueError("ungültige Startseite")
+                city = CTRL_RE.sub("", str(d.get("city") or "")).strip()[:60]
+                old = self.host.cfg.get("dashboard") if isinstance(self.host.cfg.get("dashboard"), dict) else {}
+                new["dashboard"] = dict(old, enabled=bool(d.get("enabled", True)), city=city or old.get("city") or "Rostock")
+                changed.add("dashboard")
+            if "settings" in data:
+                new["settings"] = self._clean_settings(data["settings"])
+                changed.add("settings")
+        except ValueError as exc:
+            return 400, {"error": str(exc)}, JSON_TYPE, []
+        cfg = self.host.cfg
+        if "buttons" in new:
+            cfg["buttons"] = new["buttons"]
+        if "theme" in new:
+            cfg["theme"] = new["theme"]
+        if "dashboard" in new:
+            cfg["dashboard"] = new["dashboard"]
+        if "settings" in new:
+            s = new["settings"]
+            if "brightness" in s:
+                cfg["brightness"] = s["brightness"]
+            cfg["night"] = s["night"]
+            w = dict(self.settings())
+            w["tailscale_only"] = s["tailscale_only"]
+            cfg["web_setup"] = w
+        self.host.persist()
+        self.host.apply(changed, sorted(fetch), new.get("settings"))
+        return 200, dict(self.state(), ok=True), JSON_TYPE, []
+
+    def _clean_image(self, value, base, typ, name, target, fetch):
+        if value is None:
+            return base.get("image") if base else auto_image({"type": typ, "name": name, "target": target},
+                                                              self.host.logo_names())
+        value = str(value)
+        if base and value == str(base.get("image") or ""):
+            return base.get("image") or ""                    # unverändert (auch Programmsymbole)
+        if value == "":
+            return ""                                          # Emoji statt Bild
+        if value == "auto":
+            return auto_image({"type": typ, "name": name, "target": target}, self.host.logo_names())
+        if value.startswith("builtin:") and value[8:] in builtin_icons():
+            return value
+        if value.startswith("logo:") and SLUG_RE.match(value[5:]):
+            fetch.add(value[5:])
+            return logo_file(value[5:])
+        if LOGO_FILE_RE.match(value) and os.path.isfile(os.path.join(ICON_DIR, value)):
+            return value
+        if value in own_images():
+            return value
+        raise ValueError(f"„{name}“: unbekanntes Bild")
+
+    def _clean_buttons(self, new, fetch):
         if not isinstance(new, list) or len(new) > 300:
-            self._send(sock, 400, {"error": "ungültige Daten"})
-            return
+            raise ValueError("ungültige Daten")
         allow = bool(self.settings().get("commands"))
-        old = {b.get("id"): b for b in self.win.cfg.get("buttons", [])}
+        old = {b.get("id"): b for b in self.host.cfg.get("buttons", [])}
         out, used = [], set()
         for item in new:
             if not isinstance(item, dict):
@@ -12718,54 +13468,359 @@ class WebSetupServer(QObject):
             base = dict(old.get(bid) or {}) if bid not in used else {}
             typ = str(item.get("type") or "")
             if typ not in TYPE_NAMES:
-                self._send(sock, 400, {"error": f"Unbekannter Typ: {typ[:20]}"})
-                return
-            name = str(item.get("name") or "").strip()[:40]
-            target = str(item.get("target") or "").strip()[:500]
+                raise ValueError(f"Unbekannter Typ: {typ[:20]}")
+            name = CTRL_RE.sub("", str(item.get("name") or "")).strip()[:40]
+            target = CTRL_RE.sub("", str(item.get("target") or "")).strip()[:500]
             if not allow and (typ in ("cmd", "app") or base.get("type") in ("cmd", "app")):
                 if not base or base.get("type") not in ("cmd", "app"):
-                    self._send(sock, 400, {"error": "Befehle und Programme nur am Gerät anlegen"})
-                    return
+                    raise ValueError("Befehle und Programme nur am Gerät anlegen")
                 typ, target = base["type"], base.get("target", "")   # nur verschieben/umbenennen
             if typ in NO_TARGET_TYPES:
                 target = typ
             if base and base.get("type") == typ and target == mask_secret(typ, base.get("target", "")):
                 target = base.get("target", "")              # verdeckter Schlüssel unverändert
             elif SECRET_MASK in target:
-                self._send(sock, 400, {"error": f"„{name}“: bitte den Schlüssel neu eintragen"})
-                return
-            if typ == "web":
+                raise ValueError(f"„{name}“: bitte den Schlüssel neu eintragen")
+            if typ == "web" and target:          # leer bleibt leer (früher wurde daraus „http://“)
                 target = normalize_url(target)
             if not name:
-                self._send(sock, 400, {"error": "Jede Kachel braucht einen Namen"})
-                return
+                raise ValueError("Jede Kachel braucht einen Namen")
             problem = target_problem(typ, target)
             if problem and not (base and base.get("type") == typ and base.get("target") == target):
-                self._send(sock, 400, {"error": f"„{name}“: {problem}"})
-                return
+                raise ValueError(f"„{name}“: {problem}")
+            image = self._clean_image(item.get("image"), base, typ, name, target, fetch)
             if not base:
-                bid = new_id()
-                base = {"id": bid, "icon": "⭐", "confirm": False,
-                        "image": auto_image({"type": typ, "name": name, "target": target}, self.win.logos.names)}
+                base = {"id": new_id(), "confirm": False}
             used.add(base["id"])
+            icon = CTRL_RE.sub("", str(item.get("icon") or base.get("icon") or "⭐")).strip()[:16] or "⭐"
             color = str(item.get("color") or "")
             size = str(item.get("size") or "1x1")
-            base.update(name=name, type=typ, target=target,
+            base.update(name=name, type=typ, target=target, image=image, icon=icon,
                         size=size if size in SIZES else "1x1",
                         color=color if re.fullmatch(r"#[0-9a-fA-F]{6}", color) else base.get("color") or COLORS[0])
-            base["newpage"] = bool(item.get("newpage"))
+            if item.get("newpage"):
+                base["newpage"] = True
+            else:
+                base.pop("newpage", None)
             if typ == "cmd":
                 base["confirm"] = bool(item.get("confirm"))
             if typ in ("web", "check"):
                 base["kiosk"] = bool(item.get("kiosk"))
             out.append(base)
-        self.win.cfg["buttons"] = out
+        return out
+
+    def _clean_settings(self, s):
+        if not isinstance(s, dict):
+            raise ValueError("ungültige Einstellungen")
+        out = {"night": night_settings({"night": s.get("night") if isinstance(s.get("night"), dict) else {}}),
+               "tailscale_only": bool(s.get("tailscale_only"))}
+        if s.get("brightness") is not None and self.host.device_settings().get("brightness") is not None:
+            out["brightness"] = max(5, min(100, safe_int(s.get("brightness"), 100)))
+        return out
+
+    # -- Bilder ------------------------------------------------------------------
+
+    def _image(self, key):
+        key = str(key or "")[:300]
+        cfg_images = {str(b.get("image") or "") for b in self.host.cfg.get("buttons", [])}
+        ok = (key.startswith("builtin:") and key[8:] in builtin_icons()) or \
+             (LOGO_FILE_RE.match(key) and os.path.isfile(os.path.join(ICON_DIR, key))) or \
+             key in own_images() or (key and key in cfg_images)
+        if not ok:
+            return 404, {"error": "unbekanntes Bild"}, JSON_TYPE, []
+        data = self._img_cache.get(key)
+        if data is None:
+            data = self.host.image_png(key)
+            if not data:
+                return 404, {"error": "Bild nicht lesbar"}, JSON_TYPE, []
+            if len(self._img_cache) > 200:
+                self._img_cache.clear()
+            self._img_cache[key] = data
+        return 200, data, "image/png", ["Cache-Control: private, max-age=600",
+                                         "Cross-Origin-Resource-Policy: same-origin"]
+
+    def _wall(self, name, thumb):
+        path = wall_file(name, thumb) or (wall_file(name) if thumb else None)
+        if not path:
+            return 404, {"error": "unbekanntes Bild"}, JSON_TYPE, []
+        try:
+            with open(path, "rb") as f:
+                data = f.read()
+        except OSError:
+            return 404, {"error": "Bild nicht lesbar"}, JSON_TYPE, []
+        return 200, data, "image/jpeg", ["Cache-Control: private, max-age=3600",
+                                          "Cross-Origin-Resource-Policy: same-origin"]
+
+    def _walls(self):
+        return self.state()["walls"]
+
+    def _upload(self, headers, body):
+        ctype = headers.get("content-type", "").split(";")[0].strip().lower()
+        if ctype not in ("image/jpeg", "image/png") or not body:
+            return 400, {"error": "Bitte ein JPEG- oder PNG-Bild schicken"}, JSON_TYPE, []
+        if not (body.startswith(b"\xff\xd8\xff") or body.startswith(b"\x89PNG\r\n\x1a\n")):
+            return 400, {"error": "Das ist kein JPEG- oder PNG-Bild"}, JSON_TYPE, []
+        try:
+            name = self.host.store_wall(body)
+        except ValueError as exc:
+            return 400, {"error": str(exc)}, JSON_TYPE, []
+        # nur die neuesten eigenen Bilder behalten (das gerade benutzte nie löschen)
+        current = theme_settings(self.host.cfg)["wall"]
+        extra = [n for n in custom_walls() if n not in (name, current)]
+        while len(custom_walls()) > MAX_CUSTOM_WALLS and extra:
+            self.host.delete_wall(extra.pop(0))
+        return 200, {"ok": True, "name": name, "walls": self._walls()}, JSON_TYPE, []
+
+    def _delete_wall(self, body):
+        try:
+            name = str((json.loads(body.decode("utf-8")) or {}).get("name") or "")
+        except (ValueError, AttributeError, UnicodeDecodeError):
+            name = ""
+        if not CUSTOM_WALL_RE.match(name) or name not in custom_walls():
+            return 400, {"error": "unbekanntes Bild"}, JSON_TYPE, []
+        self.host.delete_wall(name)
+        if theme_settings(self.host.cfg)["wall"] == name:
+            t = theme_settings(self.host.cfg)
+            t["wall"] = THEME_DEFAULT["wall"]
+            self.host.cfg["theme"] = t
+            self.host.persist()
+            self.host.apply({"theme"}, [], None)
+        return 200, {"ok": True, "walls": self._walls()}, JSON_TYPE, []
+
+
+class WebSetupServer(QObject):
+    """HTTP-Server für die Einrichtung im Browser (Port 8792). Nur Heimnetz/Tailscale (auf Wunsch nur
+    Tailscale), höchstens 12 Verbindungen, Zeitlimit je Verbindung. Die Inhalte liefert SetupApi."""
+    MAX_CONNECTIONS = 12
+
+    def __init__(self, win):
+        super().__init__(win)
+        self.win = win
+        self.server = None
+        self.open_socks = []
+        self.api = SetupApi(self)
+
+    # -- für SetupApi ------------------------------------------------------------
+
+    @property
+    def cfg(self):
+        return self.win.cfg
+
+    def persist(self):
         self.win._persist()
-        self.win.home.schedule_rebuild()
-        self.win.hub.sync()
-        QTimer.singleShot(300, lambda: self.win.extra.tick(force=True))
-        self.win.toast("📱 Kacheln im Browser geändert")
-        self._send(sock, 200, dict(self._state(), ok=True))
+
+    def grid(self):
+        return self.win.home.grid_size()
+
+    def screen_size(self):
+        home = self.win.home
+        if home.width() < 320 or home.height() < 240:
+            return 800, 480
+        return home.width(), home.height()
+
+    def device_name(self):
+        return socket.gethostname()
+
+    def known_hosts(self):
+        name = socket.gethostname().lower()
+        names = {name, name + ".local", "localhost"}
+        dns = str(((self.win.tailscale.status or {}).get("self") or {}).get("dns") or "").lower().rstrip(".")
+        if dns:
+            names.add(dns)
+        return names
+
+    def live_values(self):
+        out = {}
+        for bid, tile in self.win.home.tiles.items():
+            if alive(tile) and getattr(tile, "live", False) and type(tile) is Tile:
+                out[bid] = [tile.name_lbl.text(), tile.sub_lbl.text()]
+        return out
+
+    def logo_names(self):
+        return self.win.logos.names
+
+    def logo_search(self, query):
+        self.win.logos.ensure_index()
+        return self.win.logos.search(query, 40)
+
+    def image_png(self, key):
+        pm = image_pixmap(key, 96)
+        if pm is None:
+            return None
+        ba = QByteArray()
+        buf = QBuffer(ba)
+        buf.open(_enum(QIODevice, "OpenModeFlag", "WriteOnly"))
+        pm.save(buf, "PNG")
+        buf.close()
+        return bytes(ba)
+
+    def store_wall(self, data):
+        img = QImage.fromData(data)
+        if img.isNull():
+            raise ValueError("Das Bild lässt sich nicht lesen")
+        if img.width() < 320 or img.height() < 200:
+            raise ValueError("Das Bild ist zu klein (mindestens 320 × 200)")
+        if img.width() > 1600 or img.height() > 1600:
+            img = img.scaled(1600, 1600, KEEP_ASPECT, SMOOTH)
+        name = "eigen-" + os.urandom(4).hex()
+        private_dir(CUSTOM_WALL_DIR)
+        path = os.path.join(CUSTOM_WALL_DIR, name)
+        thumb = img.scaled(320, 200, KEEP_ASPECT_EXPAND, SMOOTH)
+        thumb = thumb.copy((thumb.width() - 320) // 2, (thumb.height() - 200) // 2, 320, 200)
+        if not img.save(path + ".jpg", "JPG", 86) or not thumb.save(path + "-t.jpg", "JPG", 80):
+            raise ValueError("Speichern ging nicht")
+        for f in (path + ".jpg", path + "-t.jpg"):
+            try:
+                os.chmod(f, 0o600)
+            except OSError:
+                pass
+        return name
+
+    def delete_wall(self, name):
+        if not CUSTOM_WALL_RE.match(name or ""):
+            return
+        for f in (name + ".jpg", name + "-t.jpg"):
+            try:
+                os.remove(os.path.join(CUSTOM_WALL_DIR, f))
+            except OSError:
+                pass
+
+    def device_settings(self):
+        cur = get_brightness()
+        return {"brightness": int(self.cfg.get("brightness") or cur or 100) if cur is not None else None,
+                "night": night_settings(self.cfg),
+                "tailscale_only": bool(self.api.settings().get("tailscale_only"))}
+
+    def apply(self, changed=None, fetch=(), settings=None):
+        """Änderungen aus dem Browser übernehmen. Ohne Angaben: Server ein- oder ausschalten."""
+        if changed is None:
+            self._listen()
+            return
+        win = self.win
+        if "buttons" in changed or "dashboard" in changed:
+            win.home.schedule_rebuild()
+            win.hub.sync()
+            QTimer.singleShot(300, lambda: win.extra.tick(force=True))
+        if "dashboard" in changed:
+            win._refresh_dashboard_weather()
+        if "theme" in changed:
+            win.apply_theme()
+        if settings:
+            if "brightness" in settings and set_brightness(settings["brightness"]):
+                win.night_day_brightness = settings["brightness"]
+            win.night_tick()
+        for slug in fetch:
+            win.logos.fetch(slug, lambda path: path and alive(win.home) and win.home.schedule_rebuild())
+        win.toast("📱 Im Browser geändert")
+
+    def lock(self):
+        w = dict(self.api.settings())
+        w["enabled"] = False
+        self.win.cfg["web_setup"] = w
+        self.win._persist()
+        QTimer.singleShot(0, self._listen)
+        self.win.toast("📱 Einrichtung im Browser gesperrt: zu viele falsche PINs")
+
+    def toast(self, text):
+        self.win.toast(text)
+
+    # -- Server ------------------------------------------------------------------
+
+    def listening(self):
+        return self.server is not None and self.server.isListening()
+
+    def _listen(self):
+        want = bool(self.api.settings().get("enabled")) and bool(self.win.cfg.get("pin"))
+        if want and not self.listening():
+            self.server = QTcpServer(self)
+            self.server.newConnection.connect(self._accept)
+            any_addr = getattr(QHostAddress, "SpecialAddress", QHostAddress).Any
+            if not self.server.listen(QHostAddress(any_addr), WEB_SETUP_PORT):
+                self.server.deleteLater()
+                self.server = None
+        elif not want and self.server is not None:
+            self.server.close()
+            self.server.deleteLater()
+            self.server = None
+            self.api.clear()
+
+    def urls(self):
+        out = []
+        ts = ((self.win.tailscale.status or {}).get("self") or {})
+        if ts.get("ip"):
+            out.append(f"http://{ts['ip']}:{WEB_SETUP_PORT}")
+        lan = lan_address()
+        if lan and not self.api.settings().get("tailscale_only"):
+            out.append(f"http://{lan}:{WEB_SETUP_PORT}")
+        return out
+
+    def _peer_ok(self, peer):
+        if not is_local_host(peer):
+            return False
+        if self.api.settings().get("tailscale_only"):
+            return tailnet_peer(peer)
+        return True
+
+    def _accept(self):
+        while self.server is not None and self.server.hasPendingConnections():
+            sock = self.server.nextPendingConnection()
+            peer = sock.peerAddress().toString().replace("::ffff:", "")
+            self.open_socks = [s for s in self.open_socks if alive(s) and s.state() != UNCONNECTED]
+            if not self._peer_ok(peer) or len(self.open_socks) >= self.MAX_CONNECTIONS:
+                sock.abort()
+                sock.deleteLater()
+                continue
+            self.open_socks.append(sock)
+            buf = bytearray()
+            sock.readyRead.connect(lambda s=sock, b=buf: self._read(s, b))
+            sock.disconnected.connect(sock.deleteLater)
+            QTimer.singleShot(20000, lambda s=sock: alive(s) and s.abort())
+
+    def _send(self, sock, code, body, ctype=JSON_TYPE, extra=None):
+        reason = {200: "OK", 400: "Bad Request", 401: "Unauthorized", 403: "Forbidden", 404: "Not Found",
+                  413: "Too Large", 429: "Too Many Requests"}.get(code, "OK")
+        if not isinstance(body, bytes):
+            body = json.dumps(body, ensure_ascii=False).encode()
+        extra = list(extra or [])
+        head = [f"HTTP/1.1 {code} {reason}", f"Content-Type: {ctype}", f"Content-Length: {len(body)}"]
+        if not any(x.lower().startswith("cache-control:") for x in extra):
+            head.append("Cache-Control: no-store")
+        head += ["X-Content-Type-Options: nosniff", "X-Frame-Options: DENY", "Referrer-Policy: no-referrer",
+                 "Connection: close"] + extra
+        sock.write(("\r\n".join(head) + "\r\n\r\n").encode() + body)
+        sock.disconnectFromHost()
+
+    def _read(self, sock, buf):
+        buf += bytes(sock.readAll())
+        head_end = buf.find(b"\r\n\r\n")
+        if head_end < 0:
+            if len(buf) > 16384:
+                self._send(sock, 413, {"error": "zu groß"})
+            return
+        lines = buf[:head_end].decode("latin-1", errors="replace").split("\r\n")
+        parts = lines[0].split()
+        if len(parts) < 2:
+            self._send(sock, 400, {"error": "ungültig"})
+            return
+        headers = {}
+        for line in lines[1:]:
+            k, _, v = line.partition(":")
+            headers[k.strip().lower()] = v.strip()
+        method, target = parts[0], parts[1]
+        limit = self.api.body_limit(method, target.split("?", 1)[0])
+        length = safe_int(headers.get("content-length"), 0)
+        if length < 0 or length > limit or len(buf) > head_end + 4 + limit:
+            self._send(sock, 413, {"error": "zu groß"})
+            return
+        body = bytes(buf[head_end + 4:])
+        if len(body) < length:
+            return
+        try:
+            code, out, ctype, extra = self.api.handle(method, target, headers, body[:length])
+        except Exception:  # noqa: BLE001
+            log_error("Web-Einrichtung")
+            code, out, ctype, extra = 400, {"error": "Fehler"}, JSON_TYPE, []
+        self._send(sock, code, out, ctype, extra)
 
 
 class MainWindow(QMainWindow):
@@ -12793,6 +13848,15 @@ class MainWindow(QMainWindow):
         self.stack = SlideStack(smooth=cfg.get("smooth_transitions", True))
         lay.addWidget(self.stack)
 
+        TS_SUFFIX[0] = str(cfg.get("ts_suffix") or "")
+        self.backdrop = Backdrop(self)
+        BACKDROP[0] = self.backdrop
+        try:
+            self.backdrop.configure(theme_settings(cfg))
+            apply_font(theme_settings(cfg)["font"])
+        except Exception:  # noqa: BLE001 – lieber ohne Hintergrundbild als gar nicht starten
+            log_error("Hintergrund")
+            self.backdrop.ok = False
         self.home = HomePage(cfg)
         self.stack.home = self.home
         self.web = WebArea(cfg.get("web_zoom", 0.8))
@@ -12829,6 +13893,7 @@ class MainWindow(QMainWindow):
         self.tailscale_page.home_requested.connect(self.go_home)
         self.tailscale.message.connect(self.toast)
         self.tailscale.changed.connect(self.home.dashboard.set_tailscale)
+        self.tailscale.changed.connect(self._tailnet_changed)
         self.home.dashboard.tailscale_requested.connect(self.open_tailscale)
         self.spotify_page.home_requested.connect(self.go_home)
         self.spotify.message.connect(self.toast)
@@ -12855,6 +13920,9 @@ class MainWindow(QMainWindow):
         self.editor.delete_requested.connect(self.on_delete)
         self.editor.move_requested.connect(self.on_move)
         self.home.reorder_requested.connect(self.on_reorder)
+        self.backdrop.pause_check = self._backdrop_paused
+        self.backdrop.changed.connect(self.home.apply_theme)
+        self.backdrop.frame.connect(self.home.backdrop_frame)
 
         self.overlay = Overlay(central)
         self.pinpad = PinPad(central)
@@ -12924,6 +13992,31 @@ class MainWindow(QMainWindow):
         # Live-Widgets, Wetter, Musik usw. starten – mit Startanimation erst, wenn das ruhige
         # Startbild zu sehen ist; die Animation läuft danach ungestört (siehe _startup)
         QTimer.singleShot(60 if self.splash is not None else 0, self._startup)
+
+    def apply_theme(self):
+        """Aussehen aus der Konfiguration übernehmen (Hintergrund, Bewegung, Kacheln, Schrift)."""
+        t = theme_settings(self.cfg)
+        try:
+            self.backdrop.configure(t)
+            apply_font(t["font"])
+        except Exception:  # noqa: BLE001
+            log_error("Hintergrund")
+
+    def _backdrop_paused(self):
+        """Bewegung im Hintergrund nur, wenn sie jemand sieht und gerade nichts anderes läuft."""
+        home = self.home
+        return (self.sleeping or self.night_dimmed or self.isMinimized() or not home.isVisible()
+                or self.stack.currentWidget() is not home or home.edit_mode or home.pager.layer.active()
+                or home.dragger.drag is not None or time.monotonic() - LAST_INPUT[0] < 2.0)
+
+    def _tailnet_changed(self, st):
+        """Endung des eigenen Tailnets merken – nur dorthin gehen Schlüssel (siehe is_local_host)."""
+        dns = str(((st or {}).get("self") or {}).get("dns") or "").lower().rstrip(".")
+        suffix = dns.split(".", 1)[1] if dns.count(".") >= 2 else ""
+        if suffix.endswith(".ts.net") and suffix != TS_SUFFIX[0]:
+            TS_SUFFIX[0] = suffix
+            self.cfg["ts_suffix"] = suffix
+            self._persist()
 
     def _startup(self):
         """Alles anstoßen, was beim Start Zeit kostet – und erst danach die Startanimation laufen
