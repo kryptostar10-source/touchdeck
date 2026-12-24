@@ -50,14 +50,25 @@ jobs:
           QTWEBENGINE_DISABLE_SANDBOX: "1"
           QTWEBENGINE_CHROMIUM_FLAGS: "--disable-gpu"
         run: python -I touchdeck.py --selftest selbsttest-linux
+      - name: Selbsttest mit 150 % (scharf auf großen Bildschirmen?)
+        env:
+          QT_QPA_PLATFORM: offscreen
+          QT_SCALE_FACTOR: "1.5"
+          QTWEBENGINE_DISABLE_SANDBOX: "1"
+          QTWEBENGINE_CHROMIUM_FLAGS: "--disable-gpu"
+        run: python -I touchdeck.py --selftest selbsttest-linux-150
       - name: Bildschirmfotos ins Protokoll
         if: always()
-        run: python packaging/ci_shots.py selbsttest-linux
+        run: |
+          python packaging/ci_shots.py selbsttest-linux
+          python packaging/ci_shots.py selbsttest-linux-150
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: selbsttest-linux
-          path: selbsttest-linux
+          path: |
+            selbsttest-linux
+            selbsttest-linux-150
 
   windows:
     name: Windows-App

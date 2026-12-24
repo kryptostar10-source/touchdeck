@@ -33,8 +33,11 @@ def check_signature(path):
     script = ("$s = Get-AuthenticodeSignature -LiteralPath $env:TD_FILE; "
               "Write-Output ($s.Status.ToString() + '|' + $s.SignerCertificate.Subject)")
     env = dict(os.environ, TD_FILE=path)
-    env.pop("PSModulePath", None)      # sonst lädt Windows PowerShell die Module von PowerShell 7 und scheitert
-    res = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", script],
+    shell = shutil.which("pwsh")       # PowerShell 7 (bei GitHub vorhanden)
+    if not shell:
+        shell = "powershell"
+        env.pop("PSModulePath", None)  # sonst lädt Windows PowerShell die Module von PowerShell 7 und scheitert
+    res = subprocess.run([shell, "-NoProfile", "-NonInteractive", "-Command", script],
                          capture_output=True, text=True, env=env)
     if res.returncode != 0:
         sys.exit(f"✗ Signaturprüfung ging nicht ({res.returncode}): {res.stderr.strip()[-800:]}")

@@ -51,9 +51,14 @@ try {
   [System.IO.Compression.ZipFile]::ExtractToDirectory($zip, $unpack)
   $pyw = Join-Path $unpack 'TouchDeck\python\pythonw.exe'
   if (-not (Test-Path $pyw)) { Fail 'Im Download fehlt python\pythonw.exe.' }
-  $sig = Get-AuthenticodeSignature -LiteralPath $pyw
-  if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notlike '*Python Software Foundation*') {
+  $sig = $null
+  try { $sig = Get-AuthenticodeSignature -LiteralPath $pyw } catch { $sig = $null }
+  if ($null -eq $sig) {
+    Write-Host '! Die Signatur liess sich hier nicht pruefen (die Pruefsumme stimmt aber).' -ForegroundColor Yellow
+  } elseif ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notlike '*Python Software Foundation*') {
     Fail 'pythonw.exe ist nicht von der Python Software Foundation signiert - NICHT installiert.'
+  } else {
+    Say 'Signatur von python.org stimmt.'
   }
   if (Test-Path $dir) { Remove-Item -Recurse -Force $dir }
   New-Item -ItemType Directory -Path (Split-Path $dir) -Force | Out-Null

@@ -21,18 +21,23 @@ def main(folder):
         img = QImage(os.path.join(folder, name))
         if img.isNull():
             continue
+        out = [(name, img)]
         if img.width() > 960:
-            img = img.scaledToWidth(960, Qt.TransformationMode.SmoothTransformation)
-        ba = QByteArray()
-        buf = QBuffer(ba)
-        buf.open(QIODevice.OpenModeFlag.WriteOnly)
-        img.save(buf, "JPG", 74)
-        buf.close()
-        data = base64.b64encode(bytes(ba)).decode()
-        print(f"TDBILD-START {name} {len(data)}")
-        for i in range(0, len(data), 4000):
-            print("TDBILD " + data[i:i + 4000])
-        print(f"TDBILD-ENDE {name}")
+            # Ausschnitt in voller Auflösung (um die Schärfe zu prüfen) und das Ganze verkleinert
+            out = [(name.replace(".png", "-ausschnitt.png"), img.copy(0, 0, 960, min(600, img.height()))),
+                   (name, img.scaledToWidth(960, Qt.TransformationMode.SmoothTransformation))]
+        for label, pic in out:
+            ba = QByteArray()
+            buf = QBuffer(ba)
+            buf.open(QIODevice.OpenModeFlag.WriteOnly)
+            pic.save(buf, "JPG", 78)
+            buf.close()
+            data = base64.b64encode(bytes(ba)).decode()
+            tag = os.path.basename(os.path.normpath(folder)) + "/" + label
+            print(f"TDBILD-START {tag} {len(data)}")
+            for i in range(0, len(data), 4000):
+                print("TDBILD " + data[i:i + 4000])
+            print(f"TDBILD-ENDE {tag}")
 
 
 if __name__ == "__main__":

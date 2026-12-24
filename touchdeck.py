@@ -5123,7 +5123,7 @@ class DashboardPage(QWidget):
         tiles = QGridLayout()
         tiles.setSpacing(10)
         self.t_cpu = StatTile("CPU", "#2dd4bf")
-        self.t_gpu = StatTile("GPU", "#a3e635", fixed_max=None)
+        self.t_gpu = StatTile("GPU" if IS_PI else "CPU-TAKT", "#a3e635", fixed_max=None)
         self.t_ram = StatTile("RAM", "#c084fc")
         self.t_net = StatTile("NETZWERK", "#fbbf24", fixed_max=None)
         tiles.addWidget(self.t_cpu, 0, 0)
@@ -5245,6 +5245,24 @@ class DashboardPage(QWidget):
     def resizeEvent(self, event):
         super().resizeEvent(event)
         big = max(48, min(int(self.height() * 0.24), int(self.width() * 0.13)))
+        # Uhr samt Sekunden muss in die linke Spalte passen (je nach Schrift und Seitenverhältnis kleiner)
+        avail = max(140, int((self.width() - 42) * 0.412) - 8)
+        try:
+            light, normal = _enum(QFont, "Weight", "Light"), _enum(QFont, "Weight", "Normal")
+            while big > 48:
+                f_big = QFont(self.clock.font())
+                f_big.setPixelSize(big)
+                f_big.setWeight(light)
+                f_small = QFont(self.clock.font())
+                f_small.setPixelSize(max(14, big // 4))
+                f_small.setWeight(normal)
+                need = (QFontMetrics(f_big).horizontalAdvance("00:00")
+                        + QFontMetrics(f_small).horizontalAdvance("00") + 10)
+                if need <= avail:
+                    break
+                big -= 4
+        except Exception:  # noqa: BLE001 – im Zweifel die alte Größe
+            log_error("Uhr")
         self.clock.setStyleSheet(f"color: white; font-weight: 300; font-size: {big}px;")
         self.secs.setStyleSheet(f"color: white; font-weight: 400; font-size: {max(14, big // 4)}px;"
                                 f" padding-top: {big // 6}px;")
@@ -5289,7 +5307,13 @@ class DashboardPage(QWidget):
             self.t_net.set(self._fmt_rate(rx)[0], self._fmt_rate(rx)[1],
                            f"↑ {' '.join(self._fmt_rate(tx))}" + (f" · {self.ping_ms} ms" if getattr(self, "ping_ms", None) else ""))
             self.t_net.spark.set_values(self.hist["net"])
-        if self.gpu_text is None:
+        if self.gpu_text is None and not IS_PI:
+            ghz, cores = cpu_clock()
+            if ghz:
+                self.t_gpu.set(f"{ghz:.1f}".replace(".", ","), "GHz", f"{cores} Kerne" if cores else "")
+            else:
+                self.t_gpu.set("—", "", f"{cores} Kerne" if cores else "Keine Daten")
+        elif self.gpu_text is None:
             self.t_gpu.set("—", "", "Keine GPU-Daten")
         else:
             self.t_gpu.set(*self.gpu_text)
@@ -7936,6 +7960,27 @@ def _cpu_temp_linux():
             return int(f.read().strip()) / 1000.0
     except (OSError, ValueError):
         return None
+
+
+def cpu_clock():
+    """(Takt in GHz oder None, Anzahl Kerne) – für die Karte „CPU-Takt“ am PC/Mac."""
+    cores = os.cpu_count() or 0
+    if psutil is not None:
+        try:
+            f = psutil.cpu_freq()
+            if f and f.current:
+                return f.current / 1000.0, cores
+        except Exception:  # noqa: BLE001 – manche Systeme melden keinen Takt
+            pass
+    if IS_LINUX:
+        try:
+            with open("/proc/cpuinfo", encoding="ascii", errors="replace") as f:
+                mhz = [float(line.split(":")[1]) for line in f if line.lower().startswith("cpu mhz")]
+            if mhz:
+                return sum(mhz) / len(mhz) / 1000.0, cores
+        except (OSError, ValueError, IndexError):
+            pass
+    return None, cores
 
 
 def system_disk_path():
