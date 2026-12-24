@@ -55,7 +55,7 @@ import wave
 from datetime import datetime, timedelta, timezone
 from urllib.parse import parse_qs, urlencode, urlparse
 
-__version__ = "7.0.0"
+__version__ = "7.0.1"
 
 # Auf welchem System läuft TouchDeck? (Raspberry Pi, anderes Linux, Mac, Windows)
 IS_WIN = sys.platform.startswith("win")
@@ -367,6 +367,28 @@ def snapshot_ok(pm, rect=None):
     return not (len(colors) == 1 and next(iter(colors)) in ((0, 0, 0, 255), (0, 0, 0, 0)))
 
 
+_FAST_TIMERS = [0]
+
+
+def fast_timers(on):
+    """Windows weckt Zeitgeber sonst nur alle 15,6 ms: Bilder kommen dann abwechselnd nach 16 und 31 ms,
+    das Wischen ruckelt. Solange sich etwas bewegt, auf 1 ms stellen (wie es Browser auch tun)."""
+    if not IS_WIN:
+        return
+    try:
+        import ctypes
+        if on:
+            if _FAST_TIMERS[0] == 0:
+                ctypes.windll.winmm.timeBeginPeriod(1)
+            _FAST_TIMERS[0] += 1
+        elif _FAST_TIMERS[0] > 0:
+            _FAST_TIMERS[0] -= 1
+            if _FAST_TIMERS[0] == 0:
+                ctypes.windll.winmm.timeEndPeriod(1)
+    except (AttributeError, OSError, ImportError):
+        pass
+
+
 class SnapshotLayer(QWidget):
     """Liegt während eines Übergangs über den echten Seiten und zeichnet nur die festgehaltenen
     Bilder. Deckend: die Seiten darunter werden in der Zeit gar nicht neu gezeichnet."""
@@ -379,6 +401,7 @@ class SnapshotLayer(QWidget):
         self.draw = None              # draw(painter, t) – t läuft von 0 bis 1 (mit Bremskurve)
         self.t = 0.0
         self._done = None
+        self._fast = False
         self.anim = QVariantAnimation(self)
         self.anim.valueChanged.connect(self._value)
         self.anim.finished.connect(self._finish)
@@ -387,6 +410,11 @@ class SnapshotLayer(QWidget):
     def active(self):
         return self.isVisible()
 
+    def _speed_up(self):
+        if not self._fast:
+            self._fast = True
+            fast_timers(True)
+
     def hold(self, rect, draw, t=0.0):
         """Ohne Animation zeigen (z. B. solange der Finger wischt); Fortschritt über set_t()."""
         self.anim.stop()
@@ -394,6 +422,7 @@ class SnapshotLayer(QWidget):
         self.draw = draw
         self.t = float(t)
         self.setAttribute(WA_MOUSE_TRANSPARENT, True)     # der Finger bleibt bei der echten Seite
+        self._speed_up()
         self.setGeometry(rect)
         self.show()
         self.raise_()
@@ -410,6 +439,7 @@ class SnapshotLayer(QWidget):
         self.t = float(start)
         # während der Animation nichts durchlassen: sonst träfe ein Tipp die alte Seite darunter
         self.setAttribute(WA_MOUSE_TRANSPARENT, False)
+        self._speed_up()
         self.setGeometry(rect)
         self.anim.setStartValue(float(start))
         self.anim.setEndValue(float(end))
@@ -436,6 +466,9 @@ class SnapshotLayer(QWidget):
         done, self._done = self._done, None
         self.hide()
         self.draw = None
+        if self._fast:
+            self._fast = False
+            fast_timers(False)
         if done is not None:
             done()
         self.finished.emit()
@@ -5475,8 +5508,17 @@ class SwipePager(QWidget):
         self._prewarm.timeout.connect(self._prewarm_step)
         self._press = None
         self._drag = False
+        self._pre = False
         self._target = None
         self._t0 = 0.0
+        # beim Wischen ein Bild pro Bildschirm-Takt statt bei jeder Mausbewegung (Mäuse und Touchpads
+        # melden bis zu 1000-mal pro Sekunde – ungleichmäßige Bilder wirken wie Ruckeln)
+        self._frame = QTimer(self)
+        self._frame.setSingleShot(True)
+        self._frame.setTimerType(PRECISE_TIMER)
+        self._frame.timeout.connect(self._paint_frame)
+        self._frame_ms = 16.6
+        self._last_frame = 0.0
         QTimer.singleShot(0, lambda: QApplication.instance().installEventFilter(self))   # erst nach dem Aufbau
 
     def set_pages(self, pages):
@@ -5562,6 +5604,46 @@ class SwipePager(QWidget):
         self._settle = None
         self.snap_started.emit()
 
+    def _frame_rate(self):
+        try:
+            rate = float(self.screen().refreshRate())
+        except (AttributeError, RuntimeError, TypeError):
+            rate = 60.0
+        if not 24.0 <= rate <= 360.0:
+            rate = 60.0
+        self._frame_ms = 1000.0 / rate
+
+    def _request_frame(self):
+        if self._frame.isActive():
+            return
+        wait = self._frame_ms - (time.monotonic() - self._last_frame) * 1000.0
+        if wait <= 1.0:
+            self._paint_frame()
+        else:
+            self._frame.start(int(wait))
+
+    def _paint_frame(self):
+        self._last_frame = time.monotonic()
+        if self.layer.active():
+            self.layer.update()
+
+    def _presnap(self, dx):
+        """Sobald der Finger zur Seite zieht (noch bevor sich etwas bewegt): Bilder bereitlegen.
+        Sonst entstünde das Abbilden genau dann, wenn die Seite losfahren soll – ein Hänger."""
+        n = len(self.pages)
+        cur = self.index
+        target = self._target
+        down = isinstance(target, QAbstractButton) and alive(target) and target.isDown()
+        if down:
+            target.setDown(False)              # im Bild nicht gedrückt zeigen
+        try:
+            live = self.pages[cur] in self.live_pages
+            self._snap(cur, max_age=1.0 if live else 10.0)
+        finally:
+            if down and alive(target):
+                target.setDown(True)
+        self._snap((cur + (-1 if dx > 0 else 1)) % n)
+
     def _ensure_side(self, side):
         if side in self._pms or len(self.pages) < 2:
             return
@@ -5579,15 +5661,17 @@ class SwipePager(QWidget):
             BACKDROP[0].paint(p, self.rect(), self.size())
         else:
             p.fillRect(self.rect(), self.bg)
+        dpr = device_ratio(p.device())
         placed = []
         for side, idx in sorted(self._vis.items()):
             pm = self._pms.get(side)
             if pm is None or idx >= len(self.pages):
                 continue
-            x = int(round(off + side * w))
+            # auf ganze Bildpunkte des Bildschirms runden: bei 125 % oder 150 % sonst jedes Mal umgerechnet
+            x = round((off + side * w) * dpr) / dpr
             if x >= w or x + w <= 0:
                 continue
-            p.drawPixmap(x, 0, pm)
+            p.drawPixmap(QPointF(x, 0), pm)
             placed.append((self.pages[idx], x))
         if self.decorate is not None:
             self.decorate(p, placed)
@@ -5707,6 +5791,7 @@ class SwipePager(QWidget):
             if self.layer.active():
                 self.layer.finish_now()     # Finger während der Animation: sofort am Ziel
             self._prewarm.stop()
+            self._pre = False
             w = obj
             while w is not None and w is not self:
                 if isinstance(w, (QSlider, QLineEdit)):
@@ -5724,8 +5809,12 @@ class SwipePager(QWidget):
             if not (ev.buttons() & LEFT_BUTTON):
                 return False
             if not self._drag:
+                if self.smooth and not self._pre and abs(dx) > 8 and abs(dx) > abs(dy):
+                    self._pre = True
+                    self._presnap(dx)
                 if abs(dx) > 22 and abs(dx) > 1.4 * abs(dy):
                     self._drag = True
+                    self._frame_rate()
                     self.anim.stop()
                     self._relayout()
                     self._cancel_press()
@@ -5741,7 +5830,7 @@ class SwipePager(QWidget):
                 self._off = float(max(-w, min(w, dx)))
                 if self._off:
                     self._ensure_side(-1 if self._off > 0 else 1)
-                self.layer.update()
+                self._request_frame()
                 return True
             self._place_wrap(dx)
             self.strip.move(int(-(self.index + 1) * self.width() + dx), 0)
@@ -5751,6 +5840,7 @@ class SwipePager(QWidget):
         was_drag = self._drag
         self._press = None
         self._drag = False
+        self._frame.stop()
         if not was_drag:
             return False
         speed = dx / max(0.01, time.time() - self._t0)
@@ -6368,9 +6458,9 @@ class HomePage(QWidget):
             return                          # nur die Startseite zu sehen: keine Kopfzeile
         x = apps[0] if any(page is dash for page, _x in placed) else 0
         hdr, med = self._deco
-        p.drawPixmap(x, 0, hdr)
+        p.drawPixmap(QPointF(x, 0), hdr)
         if med is not None:
-            p.drawPixmap(x + 10, self.height() - self.DOTS_H - self.MEDIA_H - 2, med)
+            p.drawPixmap(QPointF(x + 10, self.height() - self.DOTS_H - self.MEDIA_H - 2), med)
 
     def _index_changed(self, index):
         self.dots.set_state(len(self.pager.pages), index)
@@ -16230,6 +16320,38 @@ def run_selftest(app, win, out_dir):
         sizes = [auto_scale(800, 480), auto_scale(1280, 800), auto_scale(1920, 1080), auto_scale(3840, 2160)]
         return sizes == [1.0, 1.25, 1.5, 2.0] and bool(info["screens"]), f"{info} · {sizes}"
 
+    def swipe():
+        """Wischen nachstellen und messen: Vorbereiten (Bilder der Seiten) und Zeit je Bild."""
+        pager = win.home.pager
+        if len(pager.pages) < 2 or not pager.smooth:
+            return True, "nur eine Seite"
+        pager.layer.finish_now()
+        pager._snaps = {}
+        t0 = time.perf_counter()
+        pager._presnap(-30)
+        cold = (time.perf_counter() - t0) * 1000
+        t0 = time.perf_counter()
+        pager._presnap(-30)
+        warm = (time.perf_counter() - t0) * 1000
+        pager._begin(pager.index)
+        pager._ensure_side(1)
+        pager.layer.hold(pager.rect(), pager._draw)
+        times = []
+        w = pager.width()
+        for i in range(40):
+            pager._off = -w * (i + 1) / 41.0
+            t0 = time.perf_counter()
+            pager.layer.repaint()
+            times.append((time.perf_counter() - t0) * 1000)
+        pager._off = 0.0
+        pager._settle_to(pager.index, 0.0)
+        pager.layer.finish_now()
+        times.sort()
+        avg = sum(times) / len(times)
+        dpr = device_ratio(pager)
+        return True, (f"Bild {avg:.1f} ms im Schnitt, langsamstes {times[-1]:.1f} ms · Vorbereiten {cold:.0f} ms "
+                      f"(danach {warm:.0f} ms) · {pager.width()} × {pager.height()} bei {dpr:g}×")
+
     def dim():
         if hw_backlight() is not None:
             return True, "echte Helligkeit"
@@ -16288,6 +16410,7 @@ def run_selftest(app, win, out_dir):
         (1200, lambda: resize(1920, 1080)),
         (300, lambda: check("Raster 1920 × 1080", grid_is((6, 5)))),
         (300, lambda: shot("04-kacheln-1920x1080")),
+        (300, lambda: check("Wischen 1920 × 1080", swipe)),
         (1500, lambda: (resize(1024, 600), theme(wall="aurora", motion="smooth", effect="snow"))),
         (300, lambda: check("Aurora und Schnee", lambda: (win.backdrop.active(), "Hintergrund aktiv"))),
         (300, lambda: shot("05-aurora")),
