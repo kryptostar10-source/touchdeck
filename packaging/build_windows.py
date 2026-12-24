@@ -86,8 +86,8 @@ def main():
                 'start "" "%~dp0python\\pythonw.exe" "%~dp0app\\touchdeck.py" %*\n')
     with open(os.path.join(ROOT, "touchdeck.py"), encoding="utf-8") as f:
         td_version = re.search(r'__version__ = "([^"]+)"', f.read()).group(1)
-    with open(os.path.join(BUILD, "VERSION.txt"), "w", encoding="ascii") as f:
-        f.write(f"TouchDeck {td_version} · Python {version}\n")
+    with open(os.path.join(BUILD, "VERSION.txt"), "w", encoding="utf-8") as f:
+        f.write(f"TouchDeck {td_version} - Python {version}\n")
 
     os.makedirs(DIST, exist_ok=True)
     out = os.path.join(DIST, "TouchDeck-windows-x64.zip")
