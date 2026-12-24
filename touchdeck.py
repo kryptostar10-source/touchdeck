@@ -6335,6 +6335,8 @@ class SwipePager(QWidget):
             k = 0.0                                      # Finger stand oder zog zurück: sanft los
         else:
             v = abs(velocity)
+            # ab k = 1,5 wird nur noch gebremst – dafür darf es etwas länger dauern (höchstens 450 ms)
+            duration = max(duration, min(450.0, 1.5 * dist / v))
             if v * duration / dist > 3.0:                # schneller Wisch: kürzer, damit es mitkommt
                 duration = max(110.0, 3.0 * dist / v)
             k = min(3.0, v * duration / dist)
@@ -17225,7 +17227,7 @@ def probe_video():
         try:
             out = subprocess.run([exe, "-nostdin", "-hide_banner", "-loglevel", "error", "-i", path, "-frames:v", "2",
                                   "-vf", "scale=64:40", "-pix_fmt", "bgra", "-f", "rawvideo", "pipe:1"],
-                                 capture_output=True, timeout=30, env=clean_env()).stdout
+                                 capture_output=True, timeout=30, env=clean_env(), check=False).stdout
         except (OSError, subprocess.SubprocessError):
             out = b""
         if len(out) >= 64 * 40 * 4:
@@ -17271,6 +17273,71 @@ def probe_video():
     return 0 if ok else 1
 
 
+def bench_swipes(win, out):
+    """Nur im Test (TOUCHDECK_BENCH_SWIPES=1): selbst wischen wie ein Finger (120 Bewegungen pro Sekunde) –
+    für Bildschirme, auf denen es kein Eingabe-Werkzeug gibt (Wayland). Danach entsteht die Datei „done“."""
+    pager = win.home.pager
+    w, h = pager.width(), pager.height()
+    a, b = int(w * 0.78), int(w * 0.20)
+    plan = [(a, b, 0.35, 0.0, True), (b, a, 0.35, 0.0, True), (a, b, 0.30, 0.0, True), (b, a, 0.30, 0.0, True),
+            (a, b - 40, 1.2, 0.0, False), (b - 40, a, 1.2, 0.0, False), (a - 60, b + 200, 0.12, 0.0, True),
+            (b + 200, a - 60, 0.12, 0.0, True), (a, b, 0.6, 0.6, False), (b, a, 0.6, 0.6, False),
+            (a, a - 170, 0.25, 0.0, False), (a - 170, a, 0.25, 0.0, False), (a, b, 0.35, 0.0, True),
+            (b, a, 0.35, 0.0, True)]
+    y = int(h * 0.86)
+    steps, t = [], 0.0                                     # (Zeitpunkt in s, Art, x)
+    for x0, x1, dur, hold, flick in plan:
+        n = max(2, int(dur * 120))
+        steps.append((t, "p", x0))
+        for i in range(1, n + 1):
+            t += 1 / 120
+            u = i / n
+            e = u * u * (2.2 - 1.2 * u) if flick else u * u * (3 - 2 * u)
+            steps.append((t, "m", x0 + (x1 - x0) * e))
+            if hold and i == n // 2:
+                t += hold
+        t += 0.012
+        steps.append((t, "r", x1))
+        t += 0.9
+    press = _enum(QEvent, "Type", "MouseButtonPress")
+    move = _enum(QEvent, "Type", "MouseMove")
+    release = _enum(QEvent, "Type", "MouseButtonRelease")
+    no_button = _enum(Qt, "MouseButton", "NoButton")
+    state = {"i": 0, "t0": time.monotonic(), "target": pager}
+
+    def send(kind, x):
+        local_pager = QPoint(round(x), y)
+        if kind == "p":
+            state["target"] = pager.childAt(local_pager) or pager
+        target = state["target"] if alive(state["target"]) else pager
+        glob = QPointF(pager.mapToGlobal(local_pager))
+        local = QPointF(target.mapFromGlobal(pager.mapToGlobal(local_pager)))
+        typ = {"p": press, "m": move, "r": release}[kind]
+        ev = QMouseEvent(typ, local, glob, no_button if kind == "m" else LEFT_BUTTON,
+                         no_button if kind == "r" else LEFT_BUTTON, NO_MODIFIER)
+        QApplication.sendEvent(target, ev)
+
+    def tick():
+        now = time.monotonic() - state["t0"]
+        while state["i"] < len(steps) and steps[state["i"]][0] <= now:
+            _t, kind, x = steps[state["i"]]
+            state["i"] += 1
+            try:
+                send(kind, x)
+            except Exception:  # noqa: BLE001
+                log_error("Test-Wischen")
+        if state["i"] >= len(steps):
+            timer.stop()
+            bench("P", "ende")
+            with open(os.path.join(out, "done"), "w", encoding="utf-8") as f:
+                f.write("1")
+    bench("P", "start")
+    timer = QTimer(win)
+    timer.setTimerType(PRECISE_TIMER)
+    timer.timeout.connect(tick)
+    timer.start(4)
+
+
 def setup_bench(app, win):
     """Wisch-Test (packaging/ci_swipe.py): Messprotokoll schreiben, „ready“ melden, auf „quit“ warten."""
     out = os.environ.get("TOUCHDECK_BENCH", "")
@@ -17311,6 +17378,8 @@ def setup_bench(app, win):
             bench("I", json.dumps(info(), ensure_ascii=False))
             with open(os.path.join(out, "ready"), "w", encoding="utf-8") as f:
                 f.write("1")
+            if os.environ.get("TOUCHDECK_BENCH_SWIPES") == "1":
+                QTimer.singleShot(3000, lambda: bench_swipes(win, out))
         if os.path.exists(os.path.join(out, "quit")):
             timer.stop()
             report = {"wall_s": round(time.monotonic() - started[0], 2),

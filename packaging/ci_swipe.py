@@ -6,7 +6,11 @@ TouchDeck startet so, wie install.sh es eingerichtet hat, im Vollbild mit dem an
 gewischt – normal, langsam, schnell und mit Anhalten mitten im Wischen. TouchDeck schreibt dabei jedes
 gezeichnete Bild mit (TOUCHDECK_BENCH). Danach wird ein Teil davon als Video aufgenommen.
 
-    python3 packaging/ci_swipe.py PYTHON AUSGABEORDNER [BILDSCHIRM, z. B. 1920x1080]
+    python3 packaging/ci_swipe.py PYTHON AUSGABEORDNER [BILDSCHIRM, z. B. 1920x1080] [--wayland]
+
+Mit --wayland läuft TouchDeck unter Wayland (wie in der normalen Ubuntu-Sitzung) auf einem Weston ohne
+Bildschirm. Dort gibt es kein xdotool – TouchDeck wischt dann selbst (TOUCHDECK_BENCH_SWIPES), gemessen wird
+genauso. Eine Aufnahme gibt es dabei nicht.
 
 Ergebnis: AUSGABEORDNER/bericht.json, die Messwerte im Protokoll und die Aufnahme als TDBILD-Zeilen.
 Endet mit Fehler, wenn ein Bild zu spät kam (Ruckler) oder das Video nicht lief.
@@ -192,18 +196,79 @@ def emit_file(path, tag):
     print(f"TDBILD-ENDE {tag}", flush=True)
 
 
+def wait_file(path, proc, seconds, what):
+    t = time.monotonic()
+    while not os.path.exists(path):
+        if proc.poll() is not None:
+            raise RuntimeError(f"TouchDeck hat sich beendet (Code {proc.returncode})")
+        if time.monotonic() - t > seconds:
+            raise RuntimeError(what)
+        time.sleep(0.25)
+
+
+def main_wayland(py, out, w, h, home):
+    """Unter Wayland messen: Weston ohne Bildschirm, TouchDeck wischt selbst."""
+    runtime = os.path.join(out, "xdg")
+    os.makedirs(runtime, exist_ok=True)
+    os.chmod(runtime, 0o700)
+    env = {k: v for k, v in os.environ.items() if k not in ("DISPLAY", "WAYLAND_DISPLAY")}
+    env["XDG_RUNTIME_DIR"] = runtime
+    wlog = open(os.path.join(out, "weston.log"), "w", encoding="utf-8")  # noqa: SIM115
+    comp = subprocess.Popen(["weston", "--backend=headless", f"--width={w}", f"--height={h}",
+                             "--socket=touchdeck-wl", "--idle-time=0"], env=env, stdout=wlog, stderr=wlog)
+    applog = open(os.path.join(out, "app.log"), "w", encoding="utf-8")  # noqa: SIM115
+    app = None
+    result = {"ok": False}
+    try:
+        wait_file(os.path.join(runtime, "touchdeck-wl"), comp, 20, "Weston startet nicht")
+        app_env = dict(env, WAYLAND_DISPLAY="touchdeck-wl", QT_QPA_PLATFORM="wayland", TOUCHDECK_HOME=home,
+                       TOUCHDECK_BENCH=out, TOUCHDECK_BENCH_SWIPES="1", QTWEBENGINE_DISABLE_SANDBOX="1")
+        app_env.pop("QT_SCALE_FACTOR", None)
+        app = subprocess.Popen([py, APP, "--fullscreen"], env=app_env, stdout=applog, stderr=subprocess.STDOUT)
+        wait_file(os.path.join(out, "ready"), app, 120, "TouchDeck wurde nicht fertig (kein Videobild)")
+        wait_file(os.path.join(out, "done"), app, 120, "TouchDeck hat nicht fertig gewischt")
+        time.sleep(0.5)
+        with open(os.path.join(out, "quit"), "w", encoding="utf-8") as f:
+            f.write("1")
+        try:
+            app.wait(timeout=30)
+        except subprocess.TimeoutExpired:
+            app.kill()
+        rows = read_log(os.path.join(out, "frames.log"))
+        marks = [t for k, t, r in rows if k == "P"]
+        info = next((json.loads(r) for k, _t, r in rows if k == "I"), {})
+        result = analyse(rows, marks[0], marks[-1])
+        result["geraet"] = info
+        result["ende"] = next((json.loads(r) for k, _t, r in rows if k == "X"), {})
+        video_ok = info.get("video") and result["video_beim_wischen_pro_s"] > 0
+        result["ok"] = bool(result["ruckler"] == 0 and video_ok and result["wischer"] >= 12)
+    except Exception as exc:  # noqa: BLE001
+        result["fehler"] = f"{type(exc).__name__}: {exc}"
+    finally:
+        if app is not None and app.poll() is None:
+            app.kill()
+        comp.kill()
+        applog.close()
+        wlog.close()
+    return result
+
+
 def main():
     py, out = sys.argv[1], os.path.abspath(sys.argv[2])
-    w, h = (int(x) for x in (sys.argv[3] if len(sys.argv) > 3 else "1920x1080").split("x"))
+    rest = [a for a in sys.argv[3:] if not a.startswith("--")]
+    wayland = "--wayland" in sys.argv[3:]
+    w, h = (int(x) for x in (rest[0] if rest else "1920x1080").split("x"))
     tag = os.path.basename(out)
     os.makedirs(out, exist_ok=True)
     home = os.path.join(out, "home")
     os.makedirs(os.path.join(home, "config"), exist_ok=True)
     with open(os.path.join(home, "config", "config.json"), "w", encoding="utf-8") as f:
         json.dump(demo_config(), f, ensure_ascii=False)
-    for name in ("ready", "quit", "frames.log"):
+    for name in ("ready", "quit", "done", "frames.log"):
         if os.path.exists(os.path.join(out, name)):
             os.remove(os.path.join(out, name))
+    if wayland:
+        return report(main_wayland(py, out, w, h, home), out)
 
     env = dict(os.environ, DISPLAY=DISPLAY)
     xvfb = subprocess.Popen(["Xvfb", DISPLAY, "-screen", "0", f"{w}x{h}x24", "-nolisten", "tcp", "+extension", "RANDR"],
@@ -275,16 +340,21 @@ def main():
             app.kill()
         xvfb.kill()
         applog.close()
+    return report(result, out)
+
+
+def report(result, out):
     with open(os.path.join(out, "bericht.json"), "w", encoding="utf-8") as f:
         json.dump(result, f, ensure_ascii=False, indent=2)
     print(json.dumps(result, ensure_ascii=False, indent=2))
-    try:
-        with open(os.path.join(out, "app.log"), encoding="utf-8") as f:
-            tail = f.read()[-3000:]
-        if tail.strip():
-            print("--- Ausgabe von TouchDeck ---\n" + tail)
-    except OSError:
-        pass
+    for name, label in (("app.log", "TouchDeck"), ("weston.log", "Weston")):
+        try:
+            with open(os.path.join(out, name), encoding="utf-8", errors="replace") as f:
+                tail = f.read()[-3000:]
+            if tail.strip():
+                print(f"--- Ausgabe von {label} ---\n" + tail)
+        except OSError:
+            pass
     if result.get("ok"):
         print(f"WISCHEN FLÜSSIG – keine Ruckler bei {result['wischer']} Wischern, "
               f"Video beim Wischen {result['video_beim_wischen_pro_s']} Bilder/s")

@@ -105,8 +105,12 @@ jobs:
           apt-cache policy python3-pyqt6 python3-pyqt6.qtmultimedia qt6-ffmpeg-multimedia-plugin \
             qt6-gstreamer-multimedia-plugin 2>/dev/null | grep -E '^[a-z0-9]|Installed' || true
           QT_QPA_PLATFORM=offscreen "$PY" touchdeck.py --probe-video || true
-      - name: Wischen mit animiertem Hintergrund messen und aufnehmen
+      - name: Wischen mit animiertem Hintergrund messen und aufnehmen (X11)
         run: python3 packaging/ci_swipe.py "${{ steps.py.outputs.python }}" wischen-${{ matrix.os }}
+      - name: Dasselbe unter Wayland (wie die normale Ubuntu-Sitzung)
+        run: |
+          sudo apt-get install -y --no-install-recommends weston
+          python3 packaging/ci_swipe.py "${{ steps.py.outputs.python }}" wayland-${{ matrix.os }} 1920x1080 --wayland
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -116,6 +120,10 @@ jobs:
             wischen-${{ matrix.os }}/frames.log
             wischen-${{ matrix.os }}/app.log
             wischen-${{ matrix.os }}/aufnahme.mp4
+            wayland-${{ matrix.os }}/bericht.json
+            wayland-${{ matrix.os }}/frames.log
+            wayland-${{ matrix.os }}/app.log
+            wayland-${{ matrix.os }}/weston.log
 
   windows:
     name: Windows-App
