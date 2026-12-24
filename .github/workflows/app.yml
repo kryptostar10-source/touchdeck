@@ -85,6 +85,7 @@ jobs:
       - name: Selbsttest der fertigen App
         env:
           QT_QPA_PLATFORM: offscreen
+          QT_QPA_FONTDIR: C:\Windows\Fonts
           QTWEBENGINE_CHROMIUM_FLAGS: "--disable-gpu"
         run: build\TouchDeck\python\python.exe build\TouchDeck\app\touchdeck.py --selftest selbsttest-windows
       - name: Bildschirmfotos ins Protokoll
@@ -119,6 +120,7 @@ jobs:
       - name: Selbsttest der fertigen App
         env:
           QT_QPA_PLATFORM: offscreen
+          QT_QPA_FONTDIR: /System/Library/Fonts
           QTWEBENGINE_CHROMIUM_FLAGS: "--disable-gpu"
         run: dist/TouchDeck.app/Contents/MacOS/TouchDeck --selftest selbsttest-mac
       - name: Bildschirmfotos ins Protokoll

@@ -16188,7 +16188,17 @@ def run_selftest(app, win, out_dir):
         def fn():
             win.home.rebuild()
             got = win.home.grid_size()
-            return got == want, f"Raster {got[0]} × {got[1]} (erwartet {want[0]} × {want[1]})"
+            detail = f"Raster {got[0]} × {got[1]} (erwartet {want[0]} × {want[1]}), Fenster {win.width()} × {win.height()}"
+            if got != want:
+                # warum ist das Fenster größer als gewünscht? Die breitesten Seiten nennen
+                pages = []
+                for i in range(win.stack.count()):
+                    page = win.stack.widget(i)
+                    hint = page.minimumSizeHint()
+                    pages.append((hint.width(), type(page).__name__, hint.height()))
+                pages.sort(reverse=True)
+                detail += " · breiteste Seiten: " + ", ".join(f"{n} {w}×{h}" for w, n, h in pages[:3])
+            return got == want, detail
         return fn
 
     def resize(w, h):
