@@ -143,6 +143,7 @@ select.in option{background:#0d1322}
 .walls .w.on{box-shadow:0 0 0 2px #0d1322,0 0 0 4px var(--acc)}
 .walls .w span{position:absolute;left:6px;bottom:5px;font-size:11px;font-weight:600;text-shadow:0 1px 4px rgba(0,0,0,.85)}
 .walls .w em{position:absolute;right:5px;top:5px;font-style:normal;font-size:10px;font-weight:700;padding:2px 6px;border-radius:6px;background:rgba(0,0,0,.55)}
+.walls .w em.vid{background:rgba(124,58,237,.78)}
 .walls .w .x{position:absolute;right:4px;top:4px;width:22px;height:22px;border-radius:50%;background:rgba(0,0,0,.65);border:0;font-size:12px;line-height:22px;color:#fff}
 .walls .w.aur{background:radial-gradient(60% 80% at 25% 30%,#22d3eecc,transparent),radial-gradient(60% 70% at 75% 25%,#8b5cf6cc,transparent),radial-gradient(50% 60% at 80% 90%,#ec4899cc,transparent),#060a1c}
 .walls .up{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:3px;font-size:12px;color:var(--mut);background:rgba(255,255,255,.03);border:1px dashed rgba(255,255,255,.3);box-shadow:none}

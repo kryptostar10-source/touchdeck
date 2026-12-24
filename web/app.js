@@ -6,7 +6,7 @@
 (() => {
   const $ = (id) => document.getElementById(id);
   const HEX = /^#[0-9a-fA-F]{6}$/;
-  const WALL_KIND = {"3d": "3D", photo: "Foto", anim: "bewegt", custom: "eigen", none: ""};
+  const WALL_KIND = {"3d": "3D", photo: "Foto", anim: "bewegt", video: "▶ animiert", custom: "eigen", none: ""};
   const MOTION = [["off", "Aus"], ["soft", "Sanft (spart Strom)"], ["smooth", "Flüssig"]];
   const EFFECT = [["none", "Kein Effekt"], ["snow", "❄ Schnee"], ["stars", "✨ Sterne"], ["fireflies", "🟡 Glühwürmchen"]];
   const STYLE = [["glass", "Glas"], ["color", "Farbig"], ["dark", "Dunkel"]];
@@ -683,8 +683,8 @@
   }
 
   function panelBg() {
-    const t = M.theme, out = [h("div", {cls: "sec", text: "Hintergrundbild"})];
-    const grid = h("div", {cls: "walls"});
+    const t = M.theme, out = [];
+    const anim = h("div", {cls: "walls"}), grid = h("div", {cls: "walls"});
     for (const w of S.walls) {
       const el = h("button", {cls: "w" + (w.name === t.wall ? " on" : "") + (w.kind === "anim" ? " aur" : ""), attrs: {type: "button", title: w.label},
                               on: {click: () => change(() => { t.wall = w.name; })}}, h("span", {text: w.label}));
@@ -692,11 +692,17 @@
       if (w.kind === "anim") el.append(h("em", {text: "▶ bewegt"}));
       if (w.kind === "custom") {
         el.append(h("button", {cls: "x", text: "✕", attrs: {type: "button", title: "Bild löschen"}, on: {click: (e) => { e.stopPropagation(); deleteWall(w.name); }}}));
+      } else if (w.kind === "video") {
+        el.append(h("em", {cls: "vid", text: S.video_ok ? "▶ animiert" : "Standbild",
+                           attrs: {title: S.video_ok ? "Animierter Hintergrund aus EarnWatch – läuft auch beim Wischen weiter"
+                                                     : "Dieses Gerät zeigt animierte Hintergründe als Standbild"}}));
       } else if (WALL_KIND[w.kind] && w.kind !== "anim") {
         el.append(h("em", {text: WALL_KIND[w.kind], style: {opacity: ".8"}}));
       }
-      grid.append(el);
+      (w.kind === "video" ? anim : grid).append(el);
     }
+    if (anim.childElementCount) out.push(h("div", {cls: "sec", text: "Animiert"}), anim);
+    out.push(h("div", {cls: "sec", text: "Hintergrundbild"}));
     const file = h("input", {attrs: {type: "file", accept: "image/*", hidden: ""}});
     file.addEventListener("change", () => { if (file.files[0]) uploadWall(file.files[0]); file.value = ""; });
     grid.append(h("button", {cls: "w up", attrs: {type: "button"}, on: {click: () => file.click()}}, "⬆", h("span", {text: "Eigenes Bild", style: {position: "static", "text-shadow": "none"}})), file);
@@ -704,6 +710,9 @@
     out.push(h("div", {cls: "sec", text: "Bewegung"}), seg(MOTION, t.motion, (v) => { t.motion = v; }));
     out.push(seg(EFFECT, t.effect, (v) => { t.effect = v; }));
     out.push(h("div", {cls: "hint", text: "Bewegung gibt es bei „Aurora“ und mit den Effekten. Sie läuft nur, wenn niemand den Bildschirm berührt, und pausiert beim Wischen und nachts. „Sanft“ spart Strom."}));
+    out.push(h("div", {cls: "hint", text: S.video_ok
+      ? "Die animierten Hintergründe (▶) laufen auch beim Wischen weiter – TouchDeck selbst hat dabei immer Vorrang. Pause nur nachts, im Ruhemodus und wenn eine andere Seite offen ist. Bei „Aus“ zeigen sie ihr Standbild."
+      : "Animierte Hintergründe (▶) zeigen hier ihr Standbild – am Raspberry Pi wäre Video hinter den Kacheln zu langsam, sonst fehlt Qt Multimedia (install.sh noch einmal ausführen)."}));
     out.push(h("div", {cls: "sec", text: "Abdunkeln"}));
     const r = h("input", {attrs: {type: "range", min: "0", max: "80", step: "5"}});
     r.value = String(t.dim);

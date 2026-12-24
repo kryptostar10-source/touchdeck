@@ -18,6 +18,7 @@ Ab Version 6 liegt hinter allem ein **Hintergrundbild** (oder eine bewegte **Aur
 - Läuft auch auf anderen Linux-Systemen (Ubuntu, CachyOS/Arch, Fedora) und als **App auf dem Mac und unter Windows** (Installation siehe unten).
 - **Passt sich dem Bildschirm an:** mehr Kacheln auf großen Bildschirmen, Schrift und Kacheln wachsen automatisch mit; steckst du einen größeren Bildschirm an, zieht TouchDeck dorthin um. Einstellbar unter **⚙ → 🖥 Bildschirm**.
 - **Schutz gegen Schadsoftware:** Im Browser geänderte Befehle laufen erst nach Bestätigung am Gerät; Befehle, die etwas aus dem Internet laden und gleich ausführen, werden erkannt.
+- **Animierte Hintergründe (7.1):** die 10 animierten Hintergründe aus EarnWatch (Polarlicht, Qualle, Neon …). Sie laufen auch beim Wischen weiter, TouchDeck selbst hat dabei immer Vorrang. Am Raspberry Pi als Standbild.
 
 ### Neu in Version 6
 
@@ -427,5 +428,5 @@ TouchDeck schützt aber nicht den ganzen Pi. Dafür solltest du ein eigenes, sta
 
 PhoneBox: [ersinkoc/phonebox](https://github.com/ersinkoc/phonebox) (MIT, © 2026 Ersin Koç). TouchDeck enthält keinen PhoneBox-Code, es öffnet das Original-Panel, das der PhoneBox-Agent bereitstellt.
 Logos: [homarr-labs/dashboard-icons](https://github.com/homarr-labs/dashboard-icons) (Apache-2.0). Die Logos und Markennamen gehören ihren jeweiligen Inhabern.
-Hintergrundbilder (Ordner `walls/`): eigene 3D-Bilder und freie Fotos aus [EarnWatch](https://github.com/kryptostar10-source/earnwatch), Urheber und Lizenzen in [walls/QUELLEN.md](walls/QUELLEN.md).
+Hintergrundbilder (Ordner `walls/`): eigene 3D-Bilder, freie Fotos und animierte Hintergründe aus [EarnWatch](https://github.com/kryptostar10-source/earnwatch), Urheber und Lizenzen in [walls/QUELLEN.md](walls/QUELLEN.md).
 Eingebaute Symbole (Ordner `icons/`): [Material Design Icons](https://pictogrammers.com/library/mdi/) von Pictogrammers, [Pictogrammers Free License](icons/LICENSE-Pictogrammers.md).

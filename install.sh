@@ -130,14 +130,64 @@ case "$PM" in
         ;;
 esac
 
-# Hat das System PyQt mit Browser-Teil? Sonst eine eigene Umgebung (.venv) mit den Paketen von PyPI.
+# Animierte Hintergründe (Videos aus EarnWatch) brauchen Qt Multimedia mit H.264 – nicht am Pi,
+# dort zeigen sie ihr Standbild (Video hinter den Kacheln wäre zu langsam)
+if [ "$IS_PI" = 0 ]; then
+    echo "==> Qt Multimedia für die animierten Hintergründe …"
+    case "$PM" in
+        apt)
+            for p in python3-pyqt6.qtmultimedia qt6-ffmpeg-multimedia-plugin qt6-gstreamer-multimedia-plugin \
+                     gstreamer1.0-plugins-good gstreamer1.0-libav; do
+                try_pkg "$p"
+            done
+            ;;
+        pacman) try_pkg qt6-multimedia-ffmpeg ;;
+        dnf) try_pkg qt6-qtmultimedia ;;
+        zypper) try_pkg qt6-multimedia ;;
+    esac
+fi
+
+# Eigene Python-Umgebung (.venv) mit aktuellem Qt von PyPI
+make_venv() {
+    if [ "$PM" = apt ]; then
+        try_pkg python3-venv
+        try_pkg libxcb-cursor0         # braucht das Qt von PyPI unter X11
+        try_pkg libxkbcommon-x11-0
+    fi
+    "$PYTHON" -m venv "$APP_DIR/.venv" && \
+        "$APP_DIR/.venv/bin/python" -m pip install --disable-pip-version-check -q -r "$APP_DIR/packaging/requirements-app.txt"
+}
+video_ok() {                           # spielt dieses Python/Qt die Videos ab? (ohne Bildschirm geprüft)
+    QT_QPA_PLATFORM=offscreen timeout 40 "$1" "$APP_DIR/touchdeck.py" --probe-video >/dev/null 2>&1
+}
+
+# Hat das System PyQt mit Browser-Teil? Sonst eine eigene Umgebung mit den Paketen von PyPI.
 if ! "$PYTHON" -c "import PyQt6.QtWebEngineWidgets" >/dev/null 2>&1 && \
    ! "$PYTHON" -c "import PyQt5.QtWebEngineWidgets" >/dev/null 2>&1; then
     echo "==> PyQt fehlt im System – richte eine eigene Python-Umgebung ein ($APP_DIR/.venv) …"
-    [ "$PM" = apt ] && try_pkg python3-venv
-    "$PYTHON" -m venv "$APP_DIR/.venv"
-    "$APP_DIR/.venv/bin/python" -m pip install --disable-pip-version-check -q -r "$APP_DIR/packaging/requirements-app.txt"
+    make_venv
     PYTHON="$APP_DIR/.venv/bin/python"
+elif [ "$IS_PI" = 0 ] && ! video_ok "$PYTHON"; then
+    # z. B. Ubuntu 24.04: Qt des Systems zu alt oder ohne Video – das Qt von PyPI bringt alles mit
+    if [ -x "$APP_DIR/.venv/bin/python" ] && video_ok "$APP_DIR/.venv/bin/python"; then
+        PYTHON="$APP_DIR/.venv/bin/python"
+    else
+        echo "==> Das Qt des Systems spielt die animierten Hintergründe nicht ab – richte eine eigene"
+        echo "    Python-Umgebung mit aktuellem Qt ein ($APP_DIR/.venv, einmalig etwa 300 MB) …"
+        if make_venv; then
+            PYTHON="$APP_DIR/.venv/bin/python"
+        else
+            echo "    Ging gerade nicht (Internet?) – TouchDeck läuft mit dem Qt des Systems, animierte"
+            echo "    Hintergründe dann als Standbild. Später einfach install.sh noch einmal starten."
+        fi
+    fi
+fi
+if [ "$IS_PI" = 0 ]; then
+    if video_ok "$PYTHON"; then
+        echo "    Animierte Hintergründe: bereit"
+    else
+        echo "    Animierte Hintergründe: nur als Standbild (Video ließ sich nicht abspielen)"
+    fi
 fi
 
 DESKTOP="[Desktop Entry]

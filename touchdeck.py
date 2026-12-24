@@ -55,7 +55,7 @@ import wave
 from datetime import datetime, timedelta, timezone
 from urllib.parse import parse_qs, urlencode, urlparse
 
-__version__ = "7.0.1"
+__version__ = "7.1.0"
 
 # Auf welchem System läuft TouchDeck? (Raspberry Pi, anderes Linux, Mac, Windows)
 IS_WIN = sys.platform.startswith("win")
@@ -208,6 +208,19 @@ WINDOW_BG = "#0f172a"          # Hintergrund des Hauptfensters (siehe APP_STYLE)
 LAST_INPUT = [0.0]             # Zeitpunkt der letzten Berührung (für Arbeit im Leerlauf)
 UI_READY = [False]             # erst nach der Startanimation wird im Leerlauf vorbereitet
 SMOOTH_UI = [True]             # flüssige Übergänge mit Bildern ("smooth_transitions" in der Konfiguration)
+EV_UPDATE_REQUEST = _enum(QEvent, "Type", "UpdateRequest")
+BENCH = [None]                 # Messprotokoll für den Wisch-Test (TOUCHDECK_BENCH=Ordner, packaging/ci_swipe.py)
+
+
+def bench(kind, *vals):
+    """Eine Zeile ins Messprotokoll – nur im Test, sonst kostet das nichts."""
+    f = BENCH[0]
+    if f is None:
+        return
+    try:
+        f.write(" ".join([kind, f"{time.monotonic():.6f}"] + [str(v) for v in vals]) + "\n")
+    except (OSError, ValueError):
+        BENCH[0] = None
 
 
 def _global_pos(event):
@@ -402,6 +415,7 @@ class SnapshotLayer(QWidget):
         self.t = 0.0
         self._done = None
         self._fast = False
+        self.after_paint = None       # after_paint(ms): gleich nach jedem Bild (für den animierten Hintergrund)
         self.anim = QVariantAnimation(self)
         self.anim.valueChanged.connect(self._value)
         self.anim.finished.connect(self._finish)
@@ -477,6 +491,7 @@ class SnapshotLayer(QWidget):
         event.accept()                 # Tipp während der Animation: verwerfen
 
     def paintEvent(self, _event):
+        t0 = time.perf_counter()
         p = QPainter(self)
         if self.draw is None:
             p.fillRect(self.rect(), QColor(WINDOW_BG))
@@ -486,6 +501,12 @@ class SnapshotLayer(QWidget):
             except Exception:  # noqa: BLE001 – ein Zeichenfehler darf die App nicht beenden
                 log_error("Übergang")
         p.end()
+        hook = self.after_paint
+        if hook is not None:
+            try:
+                hook((time.perf_counter() - t0) * 1000.0)
+            except Exception:  # noqa: BLE001
+                log_error("Übergang")
 
 
 def _edge_shadow(height):
@@ -1541,13 +1562,19 @@ WEB_DIR = os.path.join(APP_DIR, "web")
 WALL_DIR = os.path.join(APP_DIR, "walls")
 CUSTOM_WALL_DIR = os.path.join(CONFIG_DIR, "walls")
 MAX_CUSTOM_WALLS = 4
+# Animierte Hintergründe aus EarnWatch: Video (.mp4), sein erstes Bild (.jpg) als Standbild und für das Glas
+VIDEO_WALLS = [("polarlicht-a", "Polarlicht"), ("qualle-a", "Qualle"), ("blasennebel-a", "Blasennebel"),
+               ("sternennacht-a", "Sternennacht"), ("schnee-a", "Schneefall"), ("singapur-a", "Lichter der Stadt"),
+               ("welle-a", "Welle"), ("neon-a", "Neon"), ("tropfen-a", "Tropfen"), ("ringe-a", "Ringe")]
+VIDEO_WALL_NAMES = {n for n, _label in VIDEO_WALLS}
 # (Name, Bezeichnung, Art) – Quellen und Lizenzen: walls/QUELLEN.md
-WALLS = [("band", "Band", "3d"), ("neon", "Neon", "3d"), ("welle", "Welle", "3d"),
+WALLS = [(n, label, "video") for n, label in VIDEO_WALLS] + [("band", "Band", "3d"), ("neon", "Neon", "3d"), ("welle", "Welle", "3d"),
          ("abendberge", "Abendberge", "3d"), ("tropfen", "Tropfen", "3d"), ("ringe", "Ringe", "3d"),
          ("duenen", "Dünen", "photo"), ("pier", "Steg", "photo"), ("sternspuren", "Sternspuren", "photo"),
          ("bergsee", "Bergsee", "photo"), ("canyon", "Canyon", "photo"), ("singapur", "Singapur", "photo"),
          ("bruecke", "Neonbrücke", "photo"), ("dolomiten", "Dolomiten", "photo")]
-WALL_LABELS = dict([(n, label) for n, label, _kind in WALLS] + [("aurora", "Aurora"), ("none", "Ohne Bild")])
+WALL_LABELS = dict([(n, label + (" (animiert)" if kind == "video" else "")) for n, label, kind in WALLS]
+                   + [("aurora", "Aurora"), ("none", "Ohne Bild")])
 CUSTOM_WALL_RE = re.compile(r"^eigen-[0-9a-f]{8}$")
 MOTIONS = {"off": 0, "soft": 6, "smooth": 12}          # Bilder pro Sekunde für die Bewegung
 MOTION_LABELS = {"off": "Aus", "soft": "Sanft", "smooth": "Flüssig"}
@@ -1561,6 +1588,7 @@ AURORA_BLOBS = [("#22d3ee", .25, .30, .55, .9), ("#8b5cf6", .72, .22, .60, .7), 
                 ("#10b981", .18, .88, .50, 1.1), ("#3b82f6", .50, .60, .45, .6)]
 IGNORE_ASPECT = _enum(Qt, "AspectRatioMode", "IgnoreAspectRatio")
 FMT_ARGB = _enum(QImage, "Format", "Format_ARGB32_Premultiplied")
+FMT_RGB32 = _enum(QImage, "Format", "Format_RGB32")
 COMP_PLUS = _enum(QPainter, "CompositionMode", "CompositionMode_Plus")
 DASH_LINE = _enum(Qt, "PenStyle", "DashLine")
 BACKDROP = [None]          # der Hintergrund des Hauptfensters (Backdrop)
@@ -1598,6 +1626,14 @@ def wall_file(name, thumb=False):
         path = os.path.join(CUSTOM_WALL_DIR, name + suffix)
     else:
         return None
+    return path if os.path.isfile(path) else None
+
+
+def wall_video(name):
+    """Video eines animierten Hintergrunds – None bei Bildern oder wenn die Datei fehlt."""
+    if name not in VIDEO_WALL_NAMES:
+        return None
+    path = os.path.join(WALL_DIR, name + ".mp4")
     return path if os.path.isfile(path) else None
 
 
@@ -1660,6 +1696,414 @@ def device_ratio(obj):
         return 1.0
 
 
+def _blit(p, target, src, source):
+    if isinstance(src, QImage):
+        p.drawImage(target, src, source)
+    else:
+        p.drawPixmap(target, src, source)
+
+
+def _one_to_one(p, k):
+    """Darf ein Bild mit k Pixeln pro Punkt hier Pixel für Pixel gezeichnet werden?"""
+    if abs(device_ratio(p.device()) - k) > 0.01:
+        return False
+    t = p.worldTransform()
+    return not (t.isScaling() or t.isRotating())
+
+
+def blit_at(p, x, y, src):
+    """Bild (mit eigenem devicePixelRatio = dem des Bildschirms) bei x, y zeichnen. Bei 125 % oder 150 %
+    rechnet Qt sonst jeden Bildpunkt einzeln um (etwa 5× langsamer) – hier wird nur kopiert."""
+    k = src.devicePixelRatio() or 1.0
+    if abs(k - 1.0) < 0.001 or abs(k - 2.0) < 0.001 or not _one_to_one(p, k):
+        if isinstance(src, QImage):
+            p.drawImage(QPointF(x, y), src)
+        else:
+            p.drawPixmap(QPointF(x, y), src)
+        return
+    p.save()
+    p.scale(1.0 / k, 1.0 / k)                     # ab hier in echten Bildpunkten
+    whole = QRectF(0, 0, src.width(), src.height())
+    _blit(p, QRectF(round(x * k), round(y * k), src.width(), src.height()), src, whole)
+    p.restore()
+
+
+def blit_area(p, rect, src, k):
+    """Ausschnitt rect (logische Punkte, gemessen ab der linken oberen Ecke von src) aus src zeichnen."""
+    r = QRectF(rect)
+    if abs(k - 1.0) < 0.001:
+        _blit(p, r, src, r)
+        return
+    if abs(k - 2.0) < 0.001 or not _one_to_one(p, k):
+        _blit(p, r, src, QRectF(r.x() * k, r.y() * k, r.width() * k, r.height() * k))
+        return
+    x0, y0 = max(0, math.floor(r.x() * k)), max(0, math.floor(r.y() * k))
+    x1, y1 = min(src.width(), math.ceil(r.right() * k)), min(src.height(), math.ceil(r.bottom() * k))
+    if x1 <= x0 or y1 <= y0:
+        return
+    p.save()
+    p.scale(1.0 / k, 1.0 / k)
+    area = QRectF(x0, y0, x1 - x0, y1 - y0)
+    _blit(p, area, src, area)
+    p.restore()
+
+
+def paint_shade(p, w, h, dim):
+    """Hintergrund abdunkeln (oben und unten etwas mehr, damit Kopfzeile und Punkte lesbar bleiben)."""
+    if dim:
+        p.fillRect(0, 0, w, h, QColor(2, 4, 10, int(255 * dim / 100)))
+    g = QLinearGradient(0, 0, 0, h)
+    g.setColorAt(0.0, QColor(2, 4, 10, 115))
+    g.setColorAt(0.26, QColor(2, 4, 10, 0))
+    g.setColorAt(0.64, QColor(2, 4, 10, 0))
+    g.setColorAt(1.0, QColor(2, 4, 10, 125))
+    p.fillRect(0, 0, w, h, QBrush(g))
+
+
+_MM = [None]
+
+
+def multimedia():
+    """Qt Multimedia für die animierten Hintergründe – None, wenn es fehlt, am Pi (Video hinter den Kacheln
+    wäre dort zu langsam) oder mit TOUCHDECK_VIDEO=0. Dann zeigen sie ihr Standbild."""
+    if _MM[0] is None:
+        _MM[0] = False
+        if QT6 and not IS_PI and os.environ.get("TOUCHDECK_VIDEO", "1") != "0":
+            try:
+                from PyQt6.QtMultimedia import QMediaPlayer, QVideoSink
+                _MM[0] = (QMediaPlayer, QVideoSink)
+            except Exception:  # noqa: BLE001 – ImportError oder fehlende Bibliotheken
+                _MM[0] = False
+    return _MM[0] or None
+
+
+def lower_thread_priority(nice=12):
+    """Den aufrufenden Thread hinten anstellen: Wischen und Tippen in TouchDeck gehen immer vor."""
+    try:
+        if IS_LINUX:
+            os.setpriority(os.PRIO_PROCESS, threading.get_native_id(), nice)
+        elif IS_WIN:
+            import ctypes
+            k32 = ctypes.windll.kernel32
+            k32.SetThreadPriority(k32.GetCurrentThread(), -2)            # THREAD_PRIORITY_LOWEST
+        elif IS_MAC:
+            import ctypes
+            ctypes.CDLL("/usr/lib/libSystem.B.dylib").pthread_set_qos_class_self_np(0x11, 0)   # UTILITY
+    except (AttributeError, OSError, ValueError):
+        pass
+
+
+def thread_ids():
+    """Threads dieses Programms (nur Linux) – um die des Video-Decoders zu finden."""
+    if not IS_LINUX:
+        return set()
+    try:
+        return {int(t) for t in os.listdir("/proc/self/task")}
+    except (OSError, ValueError):
+        return set()
+
+
+# Threads, die TouchDeck selbst braucht (Eingaben, Anzeige, System) – nie niedriger einstufen
+_KEEP_THREADS = ("xcb", "wayland", "dbus", "pooled", "qsg", "qqml", "gmain", "gdbus", "chrome", "webengine")
+
+
+def renice_threads(tids, nice=10):
+    """Threads niedriger einstufen – nur nach unten, das darf jeder Benutzer. Gibt die Namen zurück."""
+    done = []
+    for tid in tids:
+        if tid == os.getpid():
+            continue
+        try:
+            with open(f"/proc/self/task/{tid}/comm", encoding="utf-8") as f:
+                name = f.read().strip()
+            if any(k in name.lower() for k in _KEEP_THREADS):
+                continue
+            if os.getpriority(os.PRIO_PROCESS, tid) < nice:
+                os.setpriority(os.PRIO_PROCESS, tid, nice)
+                done.append(name)
+        except (OSError, ValueError):
+            pass
+    return done
+
+
+def video_compose(img, target):
+    """Videobild auf die Fläche bringen (füllend, mittig zugeschnitten) und abdunkeln wie die Standbilder.
+    Läuft im Arbeits-Thread: nur QImage und QPainter auf Bildern – das ist dort erlaubt."""
+    w, h, dpr, dim = target
+    iw, ih = img.width(), img.height()
+    if iw <= 0 or ih <= 0 or w <= 0 or h <= 0:
+        return None
+    k = max(w / iw, h / ih)
+    if abs(k - 1.0) > 0.001:
+        sw, sh = max(w, round(iw * k)), max(h, round(ih * k))
+        # sehr große Bildschirme (4K): Bildpunkte verdoppeln statt weichzeichnen – kostet fast nichts
+        img = img.scaled(sw, sh, IGNORE_ASPECT, SMOOTH if sw * sh <= 4_300_000 else FAST)
+    if img.width() != w or img.height() != h:
+        img = img.copy((img.width() - w) // 2, (img.height() - h) // 2, w, h)
+    img = img.convertToFormat(FMT_RGB32)
+    p = QPainter(img)
+    paint_shade(p, w, h, dim)
+    p.end()
+    img.setDevicePixelRatio(dpr)
+    return img
+
+
+class VideoFeed(QObject):
+    """Spielt einen animierten Hintergrund (Video aus EarnWatch) ab – so, dass TouchDeck selbst immer Vorrang hat:
+    · Ein Videobild wird erst umgewandelt, wenn die Oberfläche gerade fertig gezeichnet hat. Beim Wischen nur,
+      wenn es sicher vor das nächste Bild passt – sonst wartet der Hintergrund einen Moment, nie das Wischen.
+    · Zuschneiden, Vergrößern und Abdunkeln macht ein eigener Thread mit niedriger Priorität; auch der
+      Video-Decoder wird niedriger eingestuft. Wird die Rechenleistung knapp, fehlt dem Video mal ein Bild –
+      die Bedienung bleibt flüssig.
+    · Läuft beim Wischen weiter. Pause nur, wenn niemand den Hintergrund sieht (Ruhemodus, nachts, andere
+      Seite offen, Bearbeiten, minimiert)."""
+    changed = pyqtSignal()                 # neues Bild da – oder eines wartet auf eine Lücke beim Wischen
+    failed_sig = pyqtSignal(str)
+    _done = pyqtSignal(object, int, float)  # aus dem Arbeits-Thread: Bild, Generation, Millisekunden
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.player = None
+        self.sink = None
+        self.path = None
+        self.gen = 0
+        self.target = None                 # (Breite, Höhe, Pixel pro Punkt, Abdunkeln) in echten Bildpunkten
+        self.image = None                  # fertiges Bild für den Hintergrund
+        self.failed = ""
+        self.paused = False
+        self.busy_check = None             # () -> True, solange sich die Oberfläche bewegt (Wischen)
+        self.pause_check = None            # () -> True, wenn niemand den Hintergrund sieht
+        self.conv_ms = 6.0                 # Umwandeln (im Haupt-Thread), gleitender Mittelwert
+        self.work_ms = 0.0                 # Zuschneiden/Abdunkeln (Arbeits-Thread)
+        self.stats = {"frames": 0, "shown": 0, "skipped": 0, "waited": 0}
+        self.reniced = []
+        self._last_slack = 99.0
+        self._loop_self = False
+        self._pending = None
+        self._scheduled = False
+        self._busy = False
+        self._job = None
+        self._quit = False
+        self._cv = threading.Condition()
+        self._thread = None
+        self._before = set()
+        self._done.connect(self._on_done)
+        self._watch = QTimer(self)
+        self._watch.setInterval(400)
+        self._watch.timeout.connect(self._check_pause)
+
+    def start(self, path):
+        mm = multimedia()
+        if mm is None or not path:
+            self.stop()
+            return False
+        if path == self.path and self.player is not None:
+            return not self.failed         # dasselbe Video: weiterlaufen lassen (oder nicht erneut versuchen)
+        self.stop()
+        media_player, video_sink = mm
+        self._ensure_thread()
+        self._before = thread_ids()
+        if self.player is None:
+            self.player = media_player(self)
+            self.sink = video_sink(self)
+            self.player.setVideoOutput(self.sink)
+            self.sink.videoFrameChanged.connect(self._on_frame)
+            self.player.errorOccurred.connect(self._on_error)
+            self.player.mediaStatusChanged.connect(self._on_status)
+            try:
+                self.player.setLoops(-1)                   # immer wieder von vorn
+            except (AttributeError, TypeError):
+                self._loop_self = True
+        self.failed = ""
+        self.path = path
+        self.gen += 1
+        self.image = None
+        self.paused = False
+        self.player.setSource(QUrl.fromLocalFile(path))
+        self.player.play()
+        self._watch.start()
+        if IS_LINUX:
+            for delay in (1500, 5000):
+                QTimer.singleShot(delay, self._renice)
+        return True
+
+    def stop(self):
+        self._watch.stop()
+        self.path = None
+        self.gen += 1
+        self.image = None
+        self._pending = None
+        if self.player is not None:
+            try:
+                self.player.stop()
+                self.player.setSource(QUrl())
+            except RuntimeError:
+                pass
+
+    def shutdown(self):
+        self.stop()
+        with self._cv:
+            self._quit = True
+            self._cv.notify()
+
+    def set_target(self, w, h, dpr, dim):
+        target = (int(w), int(h), float(dpr), int(dim))
+        if target != self.target:
+            self.target = target
+            self.gen += 1
+            self.image = None              # andere Größe: bis zum nächsten Videobild das Standbild
+
+    def kick(self):
+        """Die Oberfläche ist wieder ruhig: ein wartendes Bild jetzt umwandeln."""
+        self._last_slack = 99.0
+        self._schedule()
+
+    def _renice(self):
+        if self.path is None:
+            return
+        names = renice_threads(thread_ids() - self._before)
+        self.reniced += names
+        if names:
+            bench("R", len(names), ",".join(sorted(set(names)))[:200].replace(" ", "_"))
+
+    def _ensure_thread(self):
+        if self._thread is None or not self._thread.is_alive():
+            self._quit = False
+            self._thread = threading.Thread(target=self._run, name="TouchDeck-Video", daemon=True)
+            self._thread.start()
+
+    def _run(self):
+        lower_thread_priority()
+        while True:
+            with self._cv:
+                while self._job is None and not self._quit:
+                    self._cv.wait()
+                if self._quit:
+                    return
+                img, target, gen = self._job
+                self._job = None
+            t0 = time.perf_counter()
+            try:
+                out = video_compose(img, target)
+            except Exception:  # noqa: BLE001 – ein kaputtes Bild darf den Thread nicht beenden
+                out = None
+            try:
+                self._done.emit(out, gen, (time.perf_counter() - t0) * 1000.0)
+            except RuntimeError:
+                return                     # Programmende: das Objekt gibt es nicht mehr
+
+    def _on_frame(self, frame):
+        self.stats["frames"] += 1
+        if self.paused or self.target is None or self.path is None:
+            return
+        try:
+            if not frame.isValid():
+                return
+            frame = type(frame)(frame)     # eigene Kopie – das Objekt im Signal gehört Qt
+        except (RuntimeError, TypeError):
+            return
+        if self._pending is not None:
+            self.stats["skipped"] += 1
+        self._pending = frame
+        if BENCH[0] is not None:
+            bench("F")
+        self._schedule()
+
+    def _schedule(self):
+        if self._pending is None or self._scheduled or self._busy:
+            return
+        if self.busy_check is not None and self.busy_check():
+            # Oberfläche bewegt sich: erst nach ihrem nächsten Bild (after_ui_paint) – und nur um ein Bild
+            # bitten, wenn die Umwandlung beim letzten Mal dazwischen gepasst hat
+            if self.conv_ms + 2.0 <= self._last_slack:
+                self.changed.emit()
+            return
+        self._scheduled = True
+        QTimer.singleShot(0, self._convert)
+
+    def after_ui_paint(self, slack_ms):
+        """Die Oberfläche hat gerade ein Bild gezeichnet; bis zum nächsten bleiben slack_ms Millisekunden."""
+        self._last_slack = slack_ms
+        if self._pending is None or self._scheduled or self._busy:
+            return
+        if self.conv_ms + 2.0 > slack_ms:
+            self.stats["waited"] += 1      # passt nicht dazwischen: der Hintergrund wartet, nicht das Wischen
+            return
+        self._scheduled = True
+        QTimer.singleShot(0, self._convert)
+
+    def _convert(self):
+        self._scheduled = False
+        frame, self._pending = self._pending, None
+        if frame is None or self.paused or self.target is None:
+            return
+        if self._busy:
+            self._pending = frame
+            return
+        t0 = time.perf_counter()
+        try:
+            img = frame.toImage()
+        except Exception:  # noqa: BLE001
+            log_error("Video")
+            return
+        ms = (time.perf_counter() - t0) * 1000.0
+        self.conv_ms = min(60.0, 0.75 * self.conv_ms + 0.25 * ms)
+        if BENCH[0] is not None:
+            bench("C", f"{ms:.2f}")
+        if img.isNull():
+            return
+        with self._cv:
+            self._job = (img, self.target, self.gen)
+            self._busy = True
+            self._cv.notify()
+
+    def _on_done(self, out, gen, ms):
+        self._busy = False
+        self.work_ms = ms if not self.work_ms else 0.8 * self.work_ms + 0.2 * ms
+        if out is not None and gen == self.gen and self.path is not None and not self.paused:
+            self.image = out
+            self.stats["shown"] += 1
+            if BENCH[0] is not None:
+                bench("V", f"{ms:.2f}")
+            self.changed.emit()
+        if self._pending is not None:
+            self._schedule()
+
+    def _on_status(self, status):
+        if self._loop_self and self.player is not None and status == _enum(type(self.player), "MediaStatus", "EndOfMedia"):
+            self.player.setPosition(0)
+            self.player.play()
+
+    def _on_error(self, *args):
+        text = str(args[1]) if len(args) > 1 and args[1] else "Video lässt sich nicht abspielen"
+        if self.failed:
+            return
+        self.failed = text
+        self.image = None
+        try:
+            self.player.stop()
+        except RuntimeError:
+            pass
+        self.failed_sig.emit(text)
+
+    def _check_pause(self):
+        if self.player is None or self.path is None or self.failed:
+            return
+        try:
+            want = bool(self.pause_check()) if self.pause_check is not None else False
+        except Exception:  # noqa: BLE001
+            want = False
+        if want and not self.paused:
+            self.paused = True
+            self._pending = None
+            self.player.pause()
+        elif not want and self.paused:
+            self.paused = False
+            self.player.play()
+        elif self._pending is not None:
+            self._schedule()
+
+
 class Backdrop(QObject):
     """Hintergrund des Hauptfensters: Bild (abgedunkelt), eine vorberechnete unscharfe Fassung für die
     Glas-Kacheln und auf Wunsch Bewegung (Aurora, Schnee, Sterne, Glühwürmchen).
@@ -1668,6 +2112,8 @@ class Backdrop(QObject):
     Übergängen, im Bearbeiten-Modus, nachts und wenn eine andere Seite offen ist."""
     changed = pyqtSignal()        # anderes Bild oder Aussehen: alles neu zeichnen
     frame = pyqtSignal(object)    # Bewegung: QRegion (nur diese Stellen) oder None (alles)
+    video_frame = pyqtSignal()    # animierter Hintergrund: neues Bild (oder eines wartet beim Wischen)
+    video_failed = pyqtSignal(str)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -1682,6 +2128,9 @@ class Backdrop(QObject):
         self.parts = []
         self.sprites = {}
         self.pause_check = None
+        self.video = None              # VideoFeed bei animierten Hintergründen
+        self.video_pause_check = None  # () -> True, wenn niemand den Hintergrund sieht
+        self.ui_busy = None            # () -> True, solange die Oberfläche sich bewegt
         self._last = 0.0
         self.timer = QTimer(self)
         self.timer.timeout.connect(self._tick)
@@ -1713,7 +2162,36 @@ class Backdrop(QObject):
             self.timer.start(int(1000 / fps))
         else:
             self.timer.stop()
+        self._setup_video(wall)
         self.changed.emit()
+
+    def _setup_video(self, wall):
+        path = wall_video(wall) if self.ok and MOTIONS.get(self.theme["motion"], 0) > 0 else None
+        if path and multimedia() is not None:
+            if self.video is None:
+                self.video = VideoFeed(self)
+                self.video.changed.connect(self.video_frame.emit)
+                self.video.failed_sig.connect(self.video_failed.emit)
+                self.video.pause_check = lambda: bool(self.video_pause_check and self.video_pause_check())
+                self.video.busy_check = lambda: bool(self.ui_busy and self.ui_busy())
+            self.video.start(path)
+        elif self.video is not None:
+            self.video.stop()
+
+    def video_playing(self):
+        return self.video is not None and self.video.path is not None and not self.video.failed
+
+    def after_ui_paint(self, slack_ms):
+        if self.video is not None:
+            self.video.after_ui_paint(slack_ms)
+
+    def ui_idle(self):
+        if self.video is not None:
+            self.video.kick()
+
+    def shutdown(self):
+        if self.video is not None:
+            self.video.shutdown()
 
     def active(self):
         return self.ok
@@ -1727,15 +2205,7 @@ class Backdrop(QObject):
     # -- Bild vorbereiten --------------------------------------------------------
 
     def _shade(self, p, w, h):
-        dim = self.theme.get("dim", 25)
-        if dim:
-            p.fillRect(0, 0, w, h, QColor(2, 4, 10, int(255 * dim / 100)))
-        g = QLinearGradient(0, 0, 0, h)
-        g.setColorAt(0.0, QColor(2, 4, 10, 115))
-        g.setColorAt(0.26, QColor(2, 4, 10, 0))
-        g.setColorAt(0.64, QColor(2, 4, 10, 0))
-        g.setColorAt(1.0, QColor(2, 4, 10, 125))
-        p.fillRect(0, 0, w, h, QBrush(g))
+        paint_shade(p, w, h, self.theme.get("dim", 25))
 
     def ensure(self, size, dpr=None):
         dpr = self.dpr if dpr is None else dpr
@@ -1773,6 +2243,8 @@ class Backdrop(QObject):
             self.blur = QPixmap.fromImage(soft)
             self.pm.setDevicePixelRatio(self.dpr)
             self.blur.setDevicePixelRatio(self.dpr)
+            if self.video is not None:
+                self.video.set_target(w, h, self.dpr, self.theme.get("dim", 25))
         self.version += 1
 
     def _render_aurora(self, now):
@@ -1920,15 +2392,14 @@ class Backdrop(QObject):
     def paint(self, p, rect, size):
         """Hintergrund für rect (in Koordinaten der Fläche mit der Größe size) zeichnen."""
         self.ensure(size, device_ratio(p.device()))
-        if self.pm is None:
+        vid = self.video.image if self.video is not None and self.video.path else None
+        if vid is not None and not vid.isNull():
+            blit_area(p, rect, vid, vid.devicePixelRatio() or 1.0)     # animierter Hintergrund: Videobild
+        elif self.pm is None:
             p.fillRect(rect, QColor("#05080c"))
             return
-        k = self.pm.devicePixelRatio() or 1.0
-        if abs(k - 1.0) < 0.001:
-            p.drawPixmap(rect, self.pm, rect)
         else:
-            r = QRectF(rect)
-            p.drawPixmap(r, self.pm, QRectF(r.x() * k, r.y() * k, r.width() * k, r.height() * k))
+            blit_area(p, rect, self.pm, self.pm.devicePixelRatio() or 1.0)
         if self.parts:
             now = time.monotonic()
             w, h = self.size.width(), self.size.height()
@@ -1993,7 +2464,7 @@ def _paint_glass(p, widget, rect, radius, color, down, alert, edit, card):
            dpr)
     cached = getattr(widget, "_glass_pm", None)
     if cached is not None and cached[0] == key:
-        p.drawPixmap(int(rect.x()), int(rect.y()), cached[1])
+        blit_at(p, int(rect.x()), int(rect.y()), cached[1])
         return True
     bd.ensure(widget.window().size() if bd.size.isEmpty() else bd.size, dpr)
     pm = QPixmap(max(1, int(round(w * dpr))), max(1, int(round(h * dpr))))
@@ -2064,7 +2535,7 @@ def _paint_glass(p, widget, rect, radius, color, down, alert, edit, card):
         q.drawPath(inner)
     q.end()
     widget._glass_pm = (key, pm)
-    p.drawPixmap(int(rect.x()), int(rect.y()), pm)
+    blit_at(p, int(rect.x()), int(rect.y()), pm)
     return True
 
 
@@ -5519,6 +5990,8 @@ class SwipePager(QWidget):
         self._frame.timeout.connect(self._paint_frame)
         self._frame_ms = 16.6
         self._last_frame = 0.0
+        self.video_hook = None     # video_hook(ms bis zum nächsten Bild): animierter Hintergrund darf rechnen
+        self.layer.after_paint = self._layer_painted
         QTimer.singleShot(0, lambda: QApplication.instance().installEventFilter(self))   # erst nach dem Aufbau
 
     def set_pages(self, pages):
@@ -5627,6 +6100,18 @@ class SwipePager(QWidget):
         if self.layer.active():
             self.layer.update()
 
+    def _layer_painted(self, ms):
+        if BENCH[0] is not None:
+            bench("L", f"{ms:.2f}", "a" if self.layer.anim.state() == SnapshotLayer.RUNNING else "h")
+        if self.video_hook is not None:
+            self.video_hook(self._frame_ms - ms)
+
+    def video_frame(self):
+        """Animierter Hintergrund hat ein neues Bild, während die Seiten als Bilder fahren: im Takt mitzeichnen."""
+        if not self.layer.active() or self.layer.anim.state() == SnapshotLayer.RUNNING:
+            return                       # die Animation zeichnet ohnehin gleich das nächste Bild
+        self._request_frame()
+
     def _presnap(self, dx):
         """Sobald der Finger zur Seite zieht (noch bevor sich etwas bewegt): Bilder bereitlegen.
         Sonst entstünde das Abbilden genau dann, wenn die Seite losfahren soll – ein Hänger."""
@@ -5671,7 +6156,7 @@ class SwipePager(QWidget):
             x = round((off + side * w) * dpr) / dpr
             if x >= w or x + w <= 0:
                 continue
-            p.drawPixmap(QPointF(x, 0), pm)
+            blit_at(p, x, 0, pm)
             placed.append((self.pages[idx], x))
         if self.decorate is not None:
             self.decorate(p, placed)
@@ -5683,6 +6168,8 @@ class SwipePager(QWidget):
         self._settle = (start, float(end_off))
         if index != self.index:
             self.heading.emit(index)
+        if BENCH[0] is not None:
+            bench("A")
         self.layer.play(self.rect(), self._draw, duration=int(140 + 200 * min(1.0, dist / w)),
                         curve="OutCubic", done=lambda i=index: self._settled(i))
 
@@ -5693,6 +6180,8 @@ class SwipePager(QWidget):
         self._off = 0.0
         self._vis, self._pms = {}, {}
         self._relayout()                 # echte Seiten an den Platz – passiert unter dem letzten Bild
+        if BENCH[0] is not None:
+            bench("E")
         self.snap_ended.emit()
         if changed:
             self.index_changed.emit(index)
@@ -5815,6 +6304,8 @@ class SwipePager(QWidget):
                 if abs(dx) > 22 and abs(dx) > 1.4 * abs(dy):
                     self._drag = True
                     self._frame_rate()
+                    if BENCH[0] is not None:
+                        bench("S", f"{self._frame_ms:.2f}")
                     self.anim.stop()
                     self._relayout()
                     self._cancel_press()
@@ -5826,6 +6317,8 @@ class SwipePager(QWidget):
                 else:
                     return False
             if self.smooth:
+                if BENCH[0] is not None:
+                    bench("M")
                 w = self.width()
                 self._off = float(max(-w, min(w, dx)))
                 if self._off:
@@ -6356,6 +6849,15 @@ class HomePage(QWidget):
         self.dashboard.update()
         self.update()
 
+    def backdrop_video(self):
+        """Animierter Hintergrund: neues Bild da (oder eines wartet auf eine Lücke beim Wischen)."""
+        if not self.isVisible():
+            return
+        if self.pager.layer.active():
+            self.pager.video_frame()     # Wischen: im Takt des Wischens mitzeichnen
+        elif backdrop_on():
+            self.update()
+
     def backdrop_frame(self, region):
         """Bewegung im Hintergrund: nur neu zeichnen, was sich bewegt hat."""
         if not self.isVisible():
@@ -6458,9 +6960,9 @@ class HomePage(QWidget):
             return                          # nur die Startseite zu sehen: keine Kopfzeile
         x = apps[0] if any(page is dash for page, _x in placed) else 0
         hdr, med = self._deco
-        p.drawPixmap(QPointF(x, 0), hdr)
+        blit_at(p, x, 0, hdr)
         if med is not None:
-            p.drawPixmap(QPointF(x + 10, self.height() - self.DOTS_H - self.MEDIA_H - 2), med)
+            blit_at(p, x + 10, self.height() - self.DOTS_H - self.MEDIA_H - 2, med)
 
     def _index_changed(self, index):
         self.dots.set_state(len(self.pager.pages), index)
@@ -14282,6 +14784,7 @@ class SetupApi:
         types = [[k, label] for k, label in TYPES_SHOWN if allow or k not in ("cmd", "app")]
         cols, rows = h.grid()
         walls = [{"name": n, "label": label, "kind": kind} for n, label, kind in WALLS if wall_file(n)]
+        video_ok = multimedia() is not None
         walls += [{"name": "aurora", "label": "Aurora", "kind": "anim"},
                   {"name": "none", "label": "Ohne Bild", "kind": "none"}]
         walls += [{"name": n, "label": "Eigenes Bild", "kind": "custom"} for n in custom_walls()]
@@ -14290,7 +14793,7 @@ class SetupApi:
         return {"version": __version__, "device": {"name": h.device_name(), "cols": cols, "rows": rows, "w": sw, "h": sh},
                 "buttons": buttons, "types": types, "type_names": TYPE_NAMES, "sizes": SIZES, "colors": COLORS,
                 "placeholders": PLACEHOLDERS, "no_target": sorted(NO_TARGET_TYPES), "commands": allow,
-                "theme": theme_settings(cfg), "walls": walls, "builtin": builtin_icons(),
+                "theme": theme_settings(cfg), "walls": walls, "video_ok": video_ok, "builtin": builtin_icons(),
                 "own_images": own_images(), "type_images": TYPE_IMAGES,
                 "dashboard": {"enabled": bool(dash.get("enabled", True)), "city": str(dash.get("city") or "")},
                 "settings": h.device_settings(), "logo_base": LOGO_BASE,
@@ -15225,6 +15728,12 @@ class MainWindow(QMainWindow):
         self.backdrop.pause_check = self._backdrop_paused
         self.backdrop.changed.connect(self.home.apply_theme)
         self.backdrop.frame.connect(self.home.backdrop_frame)
+        self.backdrop.video_pause_check = self._video_paused
+        self.backdrop.ui_busy = self.home.pager.layer.active
+        self.backdrop.video_frame.connect(self.home.backdrop_video)
+        self.backdrop.video_failed.connect(lambda text: self.toast(f"Animierter Hintergrund geht nicht: {text}"))
+        self.home.pager.video_hook = self.backdrop.after_ui_paint
+        self.home.pager.snap_ended.connect(self.backdrop.ui_idle)
 
         self.dimmer = DimOverlay(central)                  # über den Seiten, unter Meldungen und Fragen
         SOFT_DIM["apply"] = self.dimmer.set_level if hw_backlight() is None else None
@@ -15305,6 +15814,28 @@ class MainWindow(QMainWindow):
             apply_font(t["font"])
         except Exception:  # noqa: BLE001
             log_error("Hintergrund")
+        if (t["wall"] in VIDEO_WALL_NAMES and t["motion"] != "off" and multimedia() is None
+                and not getattr(self, "_video_hint", False)):
+            self._video_hint = True
+            hint = ("Am Pi zeigen animierte Hintergründe ihr Standbild (Video wäre hier zu langsam)." if IS_PI else
+                    "Für animierte Hintergründe fehlt Qt Multimedia – install.sh noch einmal ausführen. "
+                    "Bis dahin: Standbild.")
+            QTimer.singleShot(900, lambda: self.toast(hint))
+
+    def _video_paused(self):
+        """Animierter Hintergrund läuft auch beim Wischen – Pause nur, wenn ihn niemand sieht."""
+        home = self.home
+        return (self.sleeping or self.night_dimmed or self.isMinimized() or not self.isVisible()
+                or not home.isVisible() or self.stack.currentWidget() is not home or home.edit_mode
+                or home.dragger.drag is not None)
+
+    def event(self, ev):  # nur im Wisch-Test: wie lange dauert jedes Neuzeichnen?
+        if BENCH[0] is None or ev.type() != EV_UPDATE_REQUEST:
+            return super().event(ev)
+        t0 = time.perf_counter()
+        result = super().event(ev)
+        bench("U", f"{(time.perf_counter() - t0) * 1000:.2f}")
+        return result
 
     def _backdrop_paused(self):
         """Bewegung im Hintergrund nur, wenn sie jemand sieht und gerade nichts anderes läuft."""
@@ -15850,6 +16381,7 @@ class MainWindow(QMainWindow):
 
     def shutdown(self):
         self._closing = True
+        self.backdrop.shutdown()
         if self.display.method:
             self.display.on()                 # nie mit dunklem Bildschirm beenden
         self.tailscale.shutdown()
@@ -16352,6 +16884,21 @@ def run_selftest(app, win, out_dir):
         return True, (f"Bild {avg:.1f} ms im Schnitt, langsamstes {times[-1]:.1f} ms · Vorbereiten {cold:.0f} ms "
                       f"(danach {warm:.0f} ms) · {pager.width()} × {pager.height()} bei {dpr:g}×")
 
+    def video_check():
+        v = win.backdrop.video
+        if multimedia() is None:
+            return not IS_LINUX, "Qt Multimedia fehlt – die animierten Hintergründe zeigen ihr Standbild"
+        if v is None or v.path is None:
+            return False, "Video nicht gestartet"
+        if v.failed:
+            return not IS_LINUX, "Fehler: " + v.failed
+        s = v.stats
+        detail = (f"{s['shown']} Bilder gezeigt ({s['frames']} empfangen) · Umwandeln {v.conv_ms:.1f} ms, "
+                  f"Zuschneiden und Abdunkeln {v.work_ms:.1f} ms im Hintergrund-Thread")
+        if v.reniced:
+            detail += f" · Decoder niedriger eingestuft ({len(v.reniced)} Threads)"
+        return (s["shown"] >= 10 and v.image is not None) or not IS_LINUX, detail
+
     def dim():
         if hw_backlight() is not None:
             return True, "echte Helligkeit"
@@ -16411,6 +16958,10 @@ def run_selftest(app, win, out_dir):
         (300, lambda: check("Raster 1920 × 1080", grid_is((6, 5)))),
         (300, lambda: shot("04-kacheln-1920x1080")),
         (300, lambda: check("Wischen 1920 × 1080", swipe)),
+        (3000, lambda: theme(wall="polarlicht-a", motion="smooth", effect="none", tiles="glass")),
+        (300, lambda: check("Animierter Hintergrund", video_check)),
+        (300, lambda: shot("04b-animiert-1920x1080")),
+        (300, lambda: check("Wischen mit Video 1920 × 1080", swipe)),
         (1500, lambda: (resize(1024, 600), theme(wall="aurora", motion="smooth", effect="snow"))),
         (300, lambda: check("Aurora und Schnee", lambda: (win.backdrop.active(), "Hintergrund aktiv"))),
         (300, lambda: shot("05-aurora")),
@@ -16483,7 +17034,105 @@ def run_selftest(app, win, out_dir):
     return state.get("rc", 1)
 
 
+def probe_video():
+    """Für install.sh: Kann dieses Python/Qt die animierten Hintergründe abspielen? Exit 0 = ja.
+    Läuft ohne Bildschirm (offscreen) und spielt eines der eingebauten Videos kurz an."""
+    if not QT6:
+        print("Video: kein PyQt6")
+        return 3
+    if multimedia() is None:
+        print("Video: Qt Multimedia fehlt" + (" (am Pi nicht vorgesehen)" if IS_PI else ""))
+        return 2
+    path = wall_video(VIDEO_WALLS[0][0])
+    if not path:
+        print("Video: Datei fehlt")
+        return 4
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    app = QApplication([sys.argv[0]])
+    media_player, video_sink = multimedia()
+    player, sink = media_player(), video_sink()
+    player.setVideoOutput(sink)
+    got = {"frames": 0, "image": False, "error": ""}
+
+    def on_frame(frame):
+        got["frames"] += 1
+        if not got["image"] and frame.isValid():
+            img = frame.toImage()
+            got["image"] = not img.isNull() and img.width() > 0
+        if got["image"] and got["frames"] >= 3:
+            app.quit()
+
+    def on_error(*args):
+        got["error"] = str(args[1]) if len(args) > 1 else "Fehler"
+        app.quit()
+    sink.videoFrameChanged.connect(on_frame)
+    player.errorOccurred.connect(on_error)
+    player.setSource(QUrl.fromLocalFile(path))
+    player.play()
+    QTimer.singleShot(8000, app.quit)
+    app.exec()
+    player.stop()
+    ok = got["image"]
+    print("Video: " + ("geht" if ok else "geht nicht" + (f" ({got['error']})" if got["error"] else "")))
+    return 0 if ok else 1
+
+
+def setup_bench(app, win):
+    """Wisch-Test (packaging/ci_swipe.py): Messprotokoll schreiben, „ready“ melden, auf „quit“ warten."""
+    out = os.environ.get("TOUCHDECK_BENCH", "")
+    if not out or not os.path.isabs(out):
+        return
+    os.makedirs(out, exist_ok=True)
+    BENCH[0] = open(os.path.join(out, "frames.log"), "w", encoding="utf-8", buffering=1)  # noqa: SIM115
+    started = (time.monotonic(), time.process_time())
+    state = {"ready": False}
+
+    def nices():
+        rows = []
+        for tid in sorted(thread_ids()):
+            try:
+                with open(f"/proc/self/task/{tid}/comm", encoding="utf-8") as f:
+                    rows.append([f.read().strip(), os.getpriority(os.PRIO_PROCESS, tid)])
+            except (OSError, ValueError):
+                pass
+        return rows
+
+    def info():
+        try:
+            from PyQt6.QtCore import QT_VERSION_STR
+        except ImportError:
+            QT_VERSION_STR = "?"
+        scr = win.screen()
+        v = win.backdrop.video
+        return {"qt": QT_VERSION_STR, "platform": QApplication.platformName(), "dpr": device_ratio(win),
+                "w": win.width(), "h": win.height(), "refresh": scr.refreshRate() if scr else 0,
+                "video": bool(v and v.image is not None), "wall": theme_settings(win.cfg)["wall"]}
+
+    def poll():
+        v = win.backdrop.video
+        waited = time.monotonic() - started[0]
+        if not state["ready"] and win.isVisible() and ((v is not None and v.stats["shown"] >= 5) or waited > 45):
+            state["ready"] = True
+            bench("I", json.dumps(info(), ensure_ascii=False))
+            with open(os.path.join(out, "ready"), "w", encoding="utf-8") as f:
+                f.write("1")
+        if os.path.exists(os.path.join(out, "quit")):
+            timer.stop()
+            report = {"wall_s": round(time.monotonic() - started[0], 2),
+                      "cpu_s": round(time.process_time() - started[1], 2), "threads": nices()}
+            if v is not None:
+                report.update(video=v.stats, conv_ms=round(v.conv_ms, 2), work_ms=round(v.work_ms, 2),
+                              reniced=v.reniced, failed=v.failed)
+            bench("X", json.dumps(report, ensure_ascii=False))
+            app.quit()
+    timer = QTimer(win)
+    timer.timeout.connect(poll)
+    timer.start(200)
+
+
 def main():
+    if "--probe-video" in sys.argv:
+        sys.exit(probe_video())
     if "--fan" in sys.argv:
         sys.exit(fan_service())          # nur Lüfter, ohne Oberfläche und ohne Browser
     if hasattr(os, "geteuid") and os.geteuid() == 0 and "--allow-root" not in sys.argv:
@@ -16522,6 +17171,7 @@ def main():
         relaunch()                                      # andere Größe für diesen Bildschirm
     win = MainWindow(cfg)
     app.aboutToQuit.connect(win.shutdown)
+    setup_bench(app, win)
     if selftest_dir is not None:
         sys.exit(run_selftest(app, win, selftest_dir))
 

@@ -1,6 +1,6 @@
 # Hintergrundbilder: Quellen und Lizenzen
 
-Alle Bilder in diesem Ordner dürfen frei verwendet und mit TouchDeck weitergegeben werden. Sie stammen aus
+Alle Bilder und Videos in diesem Ordner dürfen mit TouchDeck weitergegeben werden (Lizenzen unten). Sie stammen aus
 [EarnWatch](https://github.com/kryptostar10-source/earnwatch) und sind dort auf 16 : 10 zugeschnitten worden; für
 TouchDeck sind sie auf 1280 × 800 verkleinert (`-t` = kleines Vorschaubild für die Einrichtung im Browser).
 
@@ -27,6 +27,26 @@ TouchDeck sind sie auf 1280 × 800 verkleinert (`-t` = kleines Vorschaubild für
 
 „Aurora“ und die Effekte (Schnee, Sterne, Glühwürmchen) zeichnet TouchDeck selbst – dafür gibt es keine Dateien.
 
+## Animierte Hintergründe (Videos)
+
+Die Dateien mit der Endung `-a` sind die animierten Hintergründe aus EarnWatch, unverändert übernommen
+(`.mp4` = das Video, `.jpg` = sein erstes Bild, `-t.jpg` = kleines Vorschaubild). EarnWatch hat sie aus Fotos
+animiert (`tools/anim.c`) oder selbst gerendert (`tools/render3d.c`); bei den Fotos ist das Bild dabei verändert.
+
+| Datei | Motiv | Urheber | Lizenz |
+|---|---|---|---|
+| `polarlicht-a` | Polarlicht | Ryan Gorley mit Brendon Porter („odin“ und „odin-dark“, [elementary][e]), von EarnWatch animiert | [CC BY-SA 4.0][sa] |
+| `qualle-a` | Qualle | NG ([Unsplash](https://unsplash.com/photos/bviex5lwf3s), über [Pop!_OS][p]), von EarnWatch animiert | gemeinfrei |
+| `blasennebel-a` | Blasennebel | NASA, ESA und Hubble ([Unsplash](https://unsplash.com/photos/rTZW4f02zY8), über [Pop!_OS][p]), von EarnWatch animiert | gemeinfrei |
+| `sternennacht-a` | Sternennacht | Jared Evans ([Unsplash](https://unsplash.com/photos/Wwg1TzCuV9E), über [Pop!_OS][p]), von EarnWatch animiert | gemeinfrei |
+| `schnee-a` | Schneefall | Benjamin Voros ([Unsplash](https://unsplash.com/photos/yrwpJwDNSHE), über [Pop!_OS][p]), von EarnWatch animiert | gemeinfrei |
+| `singapur-a` | Lichter der Stadt | Romain Guy („Singaporean Cityscape“, [Budgie][b]), von EarnWatch animiert | CC0 1.0 |
+| `welle-a`, `neon-a`, `tropfen-a`, `ringe-a` | Welle, Neon, Tropfen, Ringe | eigene Werke von EarnWatch (`tools/render3d.c`) | wie die 3D-Bilder oben |
+
+`polarlicht-a` ist aus einer Vorlage unter CC BY-SA 4.0 entstanden: Himmel, Sterne und Meer sind für EarnWatch
+neu animiert. Darum gilt dieselbe Lizenz auch für diese Fassung.
+
 [e]: https://github.com/elementary/wallpapers
+[sa]: https://creativecommons.org/licenses/by-sa/4.0/
 [p]: https://github.com/pop-os/wallpapers
 [b]: https://github.com/BuddiesOfBudgie/budgie-backgrounds
