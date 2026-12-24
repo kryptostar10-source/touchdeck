@@ -1,11 +1,9 @@
 # TouchDeck
 
-**Ein Stream-Deck-artiger Starter – für den Raspberry Pi mit Touchscreen, für Linux, den Mac und Windows.**
-Die Startseite zeigt wie [PhoneBox](https://github.com/ersinkoc/phonebox) Uhr, Wetter, Musik und die Werte des Geräts. Mit einem Wisch geht es zu deinen Apps: große Kacheln mit echten Logos öffnen Weboberflächen direkt in der App, starten Programme oder führen Befehle aus. Eingerichtet wird alles direkt am Touchscreen – oder bequem im Browser von Handy und Mac, in einer Ansicht, die genauso aussieht wie das Gerät.
+**Ein Stream-Deck-artiger Starter für den Raspberry Pi mit 7-Zoll-Touchscreen.**
+Die Startseite zeigt wie [PhoneBox](https://github.com/ersinkoc/phonebox) Uhr, Wetter, Musik und die Werte des Pi. Mit einem Wisch geht es zu deinen Apps: große Kacheln mit echten Logos öffnen Weboberflächen direkt in der App, starten Programme auf dem Pi oder führen Befehle aus. Eingerichtet wird alles direkt am Touchscreen – oder bequem im Browser von Handy und Mac, in einer Ansicht, die genauso aussieht wie das Gerät.
 
-TouchDeck **passt sich jedem Bildschirm an**: vom 7-Zoll-Display bis zum großen Monitor. Ab Version 6 liegt hinter allem ein **Hintergrundbild** (oder eine bewegte **Aurora**), Kacheln und Karten sind aus **Glas**. Die Bilder unten zeigen noch das Aussehen von Version 5.
-
-**Schnell installieren:** [Mac](#mac) · [Windows](#windows) · [Linux und Raspberry Pi](#linux-und-raspberry-pi)
+Ab Version 6 liegt hinter allem ein **Hintergrundbild** (oder eine bewegte **Aurora**), Kacheln und Karten sind aus **Glas**. Die Bilder unten zeigen noch das Aussehen von Version 5.
 
 ![Startseite](docs/startseite.png)
 
@@ -17,11 +15,9 @@ TouchDeck **passt sich jedem Bildschirm an**: vom 7-Zoll-Display bis zum großen
 
 ### Neu in Version 7
 
-- **Läuft überall:** Raspberry Pi OS, Ubuntu/Debian/Mint, CachyOS/Arch/Manjaro, Fedora und openSUSE – dazu **als App für den Mac und Windows** zum Herunterladen (siehe „Installation“). Was sich je System unterscheidet, steht unter „Auf Mac, Windows und anderen Linux-Systemen“.
-- **Passt sich dem Bildschirm an:** Je größer der Bildschirm, desto mehr Kacheln passen auf eine Seite (bis 6 × 5), und Schrift und Kacheln wachsen automatisch mit (1280 × 800 → 125 %, 1920 × 1080 → 150 %, 4K → 200 %). Steckst du einen größeren Bildschirm an, zieht TouchDeck dorthin um und passt sich an. Scharf auf Retina- und 4K-Bildschirmen. Neu unter **⚙ → 🖼 Bildschirm**: Bildschirm wählen, Größe, Vollbild beim Start, beim Anmelden starten.
-- **Schutz gegen Schadsoftware:** Befehle und Programme, die im Browser angelegt oder geändert wurden, laufen erst, wenn du sie am Gerät gesehen und bestätigt hast. Befehle, die etwas aus dem Internet laden und sofort ausführen, gehen im Browser gar nicht und am Gerät nur nach einer deutlichen Warnung. Die Apps baut GitHub direkt aus diesem Quellcode, mit Prüfsumme und Herkunftsnachweis (Details unter „Sicherheit“).
-- **Selbsttest:** `touchdeck.py --selftest ORDNER` startet TouchDeck ohne Bedienung, klickt sich durch, macht Bildschirmfotos und prüft das Fehlerprotokoll. So prüft GitHub jede App vor dem Veröffentlichen auf echten Windows-, Mac- und Linux-Rechnern.
-- **Helligkeit überall:** Bildschirme ohne eigene Helligkeit (Mac, Windows, HDMI-Monitore) dunkelt TouchDeck selbst ab – auch für den Nachtmodus.
+- Läuft auch auf anderen Linux-Systemen (Ubuntu, CachyOS/Arch, Fedora) und als **App auf dem Mac und unter Windows** (Installation siehe unten).
+- **Passt sich dem Bildschirm an:** mehr Kacheln auf großen Bildschirmen, Schrift und Kacheln wachsen automatisch mit; steckst du einen größeren Bildschirm an, zieht TouchDeck dorthin um. Einstellbar unter **⚙ → 🖥 Bildschirm**.
+- **Schutz gegen Schadsoftware:** Im Browser geänderte Befehle laufen erst nach Bestätigung am Gerät; Befehle, die etwas aus dem Internet laden und gleich ausführen, werden erkannt.
 
 ### Neu in Version 6
 
@@ -45,7 +41,7 @@ TouchDeck **passt sich jedem Bildschirm an**: vom 7-Zoll-Display bis zum großen
 | Widget | Zeigt | Antippen |
 |---|---|---|
 | 🕒 **Uhr** | Uhrzeit und Datum | Datum mit Kalenderwoche |
-| 📊 **Pi-Status** (am PC/Mac: PC-/Mac-Status) | Temperatur, CPU, RAM, Speicher – wird rot ab 75 °C | alle Werte inkl. Laufzeit |
+| 📊 **Pi-Status** | Temperatur, CPU, RAM, Speicher – wird rot ab 75 °C | alle Werte inkl. Laufzeit |
 | 🌤 **Wetter** | Temperatur und Wetterlage für deinen Ort (Open-Meteo, ohne Anmeldung) | gefühlte Temperatur und Wind |
 | 🟢 **Erreichbar?** | ob ein Dienst antwortet (Webadresse oder IP:Port) – wird rot bei Ausfall | öffnet die Seite |
 | 🐳 **Docker** | laufende Container (dieser Pi oder per `ssh://` ein anderer Server) | Docker-Seite: Container starten, stoppen, neu starten |
@@ -95,48 +91,7 @@ Kacheln gibt es in vier Größen: **1×1, 2×1, 1×2, 2×2**. Neue Widgets finde
 
 ## Installation
 
-Die Befehle unten laden TouchDeck, **prüfen die Prüfsumme** und installieren nur für deinen Benutzer – ohne Administrator-Passwort. Stimmt die Prüfsumme nicht, wird nichts installiert. Derselbe Befehl **aktualisiert** später auf die neueste Version.
-
-### Mac
-
-Für Macs mit Apple-Chip (M1 und neuer), macOS 12 oder neuer. Programm **Terminal** öffnen:
-
-```bash
-curl -fsSL https://raw.githubusercontent.com/kryptostar10-source/touchdeck/main/install-mac.sh | bash
-```
-
-TouchDeck liegt danach in **Programme** und startet als Fenster. Fragt der Mac, ob TouchDeck **Geräte im lokalen Netzwerk** finden darf: **Erlauben** (sonst erreicht es Proxmox, Drucker & Co. nicht). Beim ersten Mal fragt er auch, ob TouchDeck Spotify bzw. Apple Music steuern darf (für die Musik-Leiste).
-
-### Windows
-
-Für Windows 10 und 11 (64 Bit). **PowerShell** öffnen (Startmenü → „PowerShell“):
-
-```powershell
-irm https://raw.githubusercontent.com/kryptostar10-source/touchdeck/main/install-windows.ps1 | iex
-```
-
-TouchDeck liegt danach im **Startmenü** und auf dem **Desktop**. Die Windows-App enthält **kein eigenes Programm (.exe)**: gestartet wird das von der Python Software Foundation signierte Python mit dem lesbaren `touchdeck.py` – das prüft auch der Installationsbefehl. Fragt die Firewall: **Private Netzwerke** erlauben (für die Einrichtung im Browser).
-
-<details>
-<summary>Lieber von Hand herunterladen? (mit Warnmeldung beim ersten Öffnen)</summary>
-
-Auf der [Release-Seite](https://github.com/kryptostar10-source/touchdeck/releases/latest) gibt es `TouchDeck-mac-arm64.zip` und `TouchDeck-windows-x64.zip`. Weil TouchDeck kein kostenpflichtiges Zertifikat von Apple/Microsoft hat, warnen die Systeme dann einmal:
-
-- **Mac** („Apple konnte nicht überprüfen …“): **Systemeinstellungen → Datenschutz & Sicherheit → Dennoch öffnen**.
-- **Windows:** ZIP entpacken, `TouchDeck.cmd` starten („Der Computer wurde durch Windows geschützt“ → **Weitere Informationen → Trotzdem ausführen**).
-
-Ob eine Datei wirklich von hier stammt, prüfst du mit der [GitHub-CLI](https://cli.github.com): `gh attestation verify DATEI --repo kryptostar10-source/touchdeck`.
-</details>
-
-### Linux und Raspberry Pi
-
-Raspberry Pi OS (Bookworm oder neuer), Debian/Ubuntu/Mint, CachyOS/Arch/Manjaro/EndeavourOS, Fedora und openSUSE – mit Desktop. Im Terminal:
-
-```bash
-curl -fsSL https://raw.githubusercontent.com/kryptostar10-source/touchdeck/main/install.sh | bash
-```
-
-Das holt TouchDeck nach `~/touchdeck` und installiert PyQt mit Browser-Teil aus der Paketverwaltung deines Systems (fehlt dort etwas, richtet es eine eigene Python-Umgebung ein). Oder wie bisher:
+Voraussetzung: Raspberry Pi OS mit Desktop (Bookworm oder neuer), getestet für den Raspberry Pi 4.
 
 ```bash
 git clone https://github.com/kryptostar10-source/touchdeck.git
@@ -144,20 +99,30 @@ cd touchdeck
 bash install.sh
 ```
 
-Danach findest du TouchDeck **im Menü** und **auf dem Desktop**. Es startet als Fenster; mit **⛶** oben rechts oder F11 geht es ins Vollbild (dauerhaft: **⚙ → 🖥 Bildschirm → Vollbild beim Start**). Das Skript fügt deinen Benutzer zur Gruppe `docker` hinzu, damit die Docker-Kacheln ohne `sudo` funktionieren.
+Danach findest du TouchDeck als normale App **im Menü unter Zubehör** und **auf dem Desktop**. Es startet als Fenster. Mit **⛶** oben rechts oder mit F11 wechselst du ins Vollbild.
 
-**Automatisch starten** (zum Beispiel für einen reinen Touch-Bildschirm): in TouchDeck unter **⚙ → 🖥 Bildschirm → Beim Anmelden starten** – oder `bash install.sh --autostart`.
+Das Skript installiert PyQt mit WebEngine und die Emoji-Schrift. Es fügt deinen Benutzer zur Gruppe `docker` hinzu, damit die Docker-Buttons ohne `sudo` funktionieren.
+
+**TouchDeck beim Hochfahren automatisch starten** (zum Beispiel für einen reinen Touch-Bildschirm):
+```bash
+bash install.sh --autostart
+```
+Abschalten geht in TouchDeck unter **⚙ → 🖥 Bildschirm → Beim Anmelden starten**.
 
 **Update auf eine neue Version:**
 ```bash
-cd ~/touchdeck
+cd touchdeck
 git pull
 bash install.sh
 ```
+**Mac** (Apple-Chip, im Terminal) und **Windows** (in PowerShell) – lädt die fertige App, prüft die Prüfsumme und installiert ohne Warnmeldung:
+```bash
+curl -fsSL https://raw.githubusercontent.com/kryptostar10-source/touchdeck/main/install-mac.sh | bash
+```
+```powershell
+irm https://raw.githubusercontent.com/kryptostar10-source/touchdeck/main/install-windows.ps1 | iex
+```
 
-### Aus dem Quellcode starten (Mac/Windows, z. B. Intel-Mac)
-
-Mit Python 3.10 oder neuer: `python3 -m pip install -r packaging/requirements-app.txt`, dann `python3 touchdeck.py`.
 Mit `--tailscale` (siehe unten) wird zusätzlich Tailscale eingerichtet, mit `--autostart` startet TouchDeck beim Hochfahren, `--fan` richtet die Lüftersteuerung als Dienst ein und `--appletv` installiert pyatv für die Apple-TV-Fernbedienung. Alles lässt sich kombinieren, z. B. `bash install.sh --autostart --fan`.
 
 ## PhoneBox (das Original) in TouchDeck
@@ -353,41 +318,9 @@ Oben erscheint ein Hinweis mit kurzem Ton, wenn
 
 Antippen schließt den Hinweis. Was du selbst stoppst, meldet TouchDeck nicht. Ist der Bildschirm aus, wartet die Meldung, bis du ihn antippst. Einstellen unter **✎ Bearbeiten → ⚙ → Meldungen** (jede Art einzeln, Ton, nachts ohne Ton).
 
-## Bildschirm und Größe
-
-Unter **✎ Bearbeiten → ⚙ → 🖥 Bildschirm** (oder im Browser unter **⚙ Gerät**):
-
-- **Bildschirm:** **Automatisch** nimmt den größten angeschlossenen Bildschirm. Steckst du einen größeren an (z. B. einen Monitor an den Pi), zieht TouchDeck im Vollbild bzw. maximiert dorthin um, ziehst du ihn ab, kommt es zurück. Du kannst auch einen bestimmten Bildschirm wählen – z. B. einen kleinen Touchscreen neben dem großen Monitor am PC; TouchDeck geht dann immer dorthin, sobald er angeschlossen ist.
-- **Größe:** **Automatisch** passt Schrift und Kacheln an den Bildschirm an: 800 × 480 (7-Zoll-Pi) und 1024 × 600 bleiben 100 %, 1280 × 800 → 125 %, 1920 × 1080 → 150 %, 2560 × 1440 → 175 %, 4K → 200 %. Mehr Platz heißt mehr Kacheln pro Seite (bis 6 × 5). Fest einstellen geht auch (100–200 %). Ändert sich die Größe, startet TouchDeck kurz neu.
-- **Vollbild beim Start** und **Beim Anmelden starten** (Windows: Autostart-Eintrag, Mac: Anmeldeobjekt, Linux: Autostart).
-
-Die Einrichtung im Browser zeigt immer das echte Raster des Bildschirms, auf dem TouchDeck gerade läuft.
-
-![Bildschirm im Browser](docs/web-bildschirm.jpg)
-
-**Am Pi mit großem Monitor** rechnet die Aurora in halber Auflösung und die Bewegung läuft mit höchstens 6 Bildern pro Sekunde, damit es flüssig bleibt. Unter Wayland klappt das Umziehen auf einen anderen Bildschirm am zuverlässigsten im Vollbild.
-
-## Auf Mac, Windows und anderen Linux-Systemen
-
-| | Raspberry Pi | Linux-PC | Mac | Windows |
-|---|---|---|---|---|
-| Kacheln, Webseiten, Widgets, Einrichtung im Browser | ✓ | ✓ | ✓ | ✓ |
-| Befehls-Kacheln laufen mit | bash | bash | bash | PowerShell |
-| Programme zum Auswählen | Menü-Einträge | Menü-Einträge | Programme-Ordner | Startmenü |
-| Musik-Leiste | ✓ (playerctl) | ✓ (playerctl) | Spotify, Apple Music | über Spotify in TouchDeck |
-| Lautstärke | ✓ | ✓ | ✓ | über Spotify in TouchDeck |
-| Helligkeit | Display selbst | TouchDeck dunkelt ab* | TouchDeck dunkelt ab | TouchDeck dunkelt ab |
-| Ruhemodus | Display aus | TouchDeck wird schwarz* | TouchDeck wird schwarz | TouchDeck wird schwarz |
-| Mac-Kurzbefehle | über SSH | über SSH | direkt auf diesem Mac | – |
-| Lüfter, Grafiktakt | ✓ | – | – | – |
-
-\* Laptops mit eigener Helligkeitsregelung und TouchDeck allein im Vollbild: wie am Pi. Auf Mac und Windows schaltet der Ruhemodus nur TouchDeck schwarz – sonst ginge auch dein Hauptbildschirm aus.
-
-**Befehle unter Windows** laufen in PowerShell, z. B. `shutdown /s /t 0` (ausschalten), `Restart-Computer` oder `docker restart NAME`. **Auf dem Mac** findet TouchDeck auch Programme aus Homebrew (`/opt/homebrew/bin`). Die Einstellungen liegen unter Linux in `~/.config/touchdeck`, auf dem Mac in `~/Library/Application Support/TouchDeck`, unter Windows in `%APPDATA%\TouchDeck`.
-
 ## Nachtmodus und Helligkeit
 
-Unter **✎ Bearbeiten → ⚙** stellst du die **Helligkeit** ein (am offiziellen Raspberry-Pi-Display die echte Beleuchtung, sonst dunkelt TouchDeck das Bild selbst ab) und den **Nachtmodus**: von wann bis wann, und ob der Bildschirm dann ganz ausgeht oder nur dunkler wird. Tippst du nachts auf den Bildschirm, geht er nach 2 Minuten ohne Berührung wieder aus. Morgens ist er von selbst wieder an.
+Unter **✎ Bearbeiten → ⚙** stellst du die **Helligkeit** ein (beim offiziellen Raspberry-Pi-Display) und den **Nachtmodus**: von wann bis wann, und ob der Bildschirm dann ganz ausgeht oder nur dunkler wird. Tippst du nachts auf den Bildschirm, geht er nach 2 Minuten ohne Berührung wieder aus. Morgens ist er von selbst wieder an.
 
 ## Hintergrund, Glas und Bewegung
 
@@ -402,7 +335,7 @@ Unter **✎ Bearbeiten → ⚙ → 🖼 Hintergrund und Kacheln** schaltest du a
 
 ## Einrichten vom Handy oder Mac
 
-Die Einrichtung im Browser sieht aus wie das TouchDeck: dein Hintergrund, deine Kacheln, deine Seiten. **Kacheln verschieben** mit der Maus – am Handy die Kachel **kurz halten** und ziehen. Auf eines der kleinen Seitenbilder unten gezogen, landet sie auf dieser Seite, auf „＋ Neue Seite“ beginnt sie eine eigene. **Antippen** öffnet rechts (am Handy darunter) alles zur Kachel: Name, Typ, Ziel, Bild (Logo-Suche, eingebaute Symbole, eigene Bilder oder Emoji), Farbe, Größe. Daneben die Reiter **🖼 Hintergrund**, **🏠 Startseite** (an/aus, Wetter-Ort) und **⚙ Gerät** (Bildschirm, Größe, Helligkeit, Nachtmodus, Sicherheit). Mit **↶ Rückgängig** nimmst du Schritte zurück, **✓ Speichern** (oder Strg/⌘+S) schickt alles ans Gerät – es übernimmt die Änderungen sofort.
+Die Einrichtung im Browser sieht aus wie das TouchDeck: dein Hintergrund, deine Kacheln, deine Seiten. **Kacheln verschieben** mit der Maus – am Handy die Kachel **kurz halten** und ziehen. Auf eines der kleinen Seitenbilder unten gezogen, landet sie auf dieser Seite, auf „＋ Neue Seite“ beginnt sie eine eigene. **Antippen** öffnet rechts (am Handy darunter) alles zur Kachel: Name, Typ, Ziel, Bild (Logo-Suche, eingebaute Symbole, eigene Bilder oder Emoji), Farbe, Größe. Daneben die Reiter **🖼 Hintergrund**, **🏠 Startseite** (an/aus, Wetter-Ort) und **⚙ Gerät** (Helligkeit, Nachtmodus, Sicherheit). Mit **↶ Rückgängig** nimmst du Schritte zurück, **✓ Speichern** (oder Strg/⌘+S) schickt alles ans Gerät – es übernimmt die Änderungen sofort.
 
 ![Einrichten im Browser](docs/web-editor.jpg)
 
@@ -412,7 +345,7 @@ Die Einrichtung im Browser sieht aus wie das TouchDeck: dein Hintergrund, deine 
 
 Einschalten unter **✎ Bearbeiten → ⚙ → Vom Handy oder Mac einrichten**. Dort stehen die Adresse (z. B. `http://100.x.y.z:8792`) und ein QR-Code zum Scannen. Angemeldet wird mit derselben PIN wie am Gerät – **ohne PIN geht es nicht**.
 
-**Sicherheit:** Die Seite ist nur aus dem Heimnetz und über Tailscale erreichbar – mit dem Schalter **„Nur über Tailscale“** (am Gerät unter ⚙ oder im Browser unter ⚙ Gerät) nur noch über Tailscale. Das ist sicherer: Im WLAN geht die PIN sonst unverschlüsselt durch die Luft, über Tailscale ist die Verbindung verschlüsselt. Nach 5 falschen PINs ist 60 Sekunden Pause, nach 15 schaltet sich die Einrichtung im Browser ganz ab (am Gerät wieder einschalten). Kacheln mit **Befehlen und Programmen** lassen sich im Browser nur verschieben, umbenennen und umgestalten, nicht anlegen oder ändern – außer du erlaubst es ausdrücklich in den Einstellungen. Auch dann laufen sie erst, wenn du sie **am Gerät bestätigt** hast (TouchDeck zeigt dir den Befehl beim ersten Antippen), und Befehle, die etwas aus dem Internet laden und sofort ausführen, gehen im Browser gar nicht. Schlüssel (EarnWatch, Proxmox, Drucker) zeigt der Browser nur verdeckt an.
+**Sicherheit:** Die Seite ist nur aus dem Heimnetz und über Tailscale erreichbar – mit dem Schalter **„Nur über Tailscale“** (am Gerät unter ⚙ oder im Browser unter ⚙ Gerät) nur noch über Tailscale. Das ist sicherer: Im WLAN geht die PIN sonst unverschlüsselt durch die Luft, über Tailscale ist die Verbindung verschlüsselt. Nach 5 falschen PINs ist 60 Sekunden Pause, nach 15 schaltet sich die Einrichtung im Browser ganz ab (am Gerät wieder einschalten). Kacheln mit **Befehlen und Programmen** lassen sich im Browser nur verschieben, umbenennen und umgestalten, nicht anlegen oder ändern – außer du erlaubst es ausdrücklich in den Einstellungen. Schlüssel (EarnWatch, Proxmox, Drucker) zeigt der Browser nur verdeckt an.
 
 ## Flüssige Übergänge
 
@@ -439,7 +372,7 @@ Abschalten (dann wie früher): `"smooth_transitions": false` in `~/.config/touch
 
 ## Einstellungen
 
-Die Datei `config.json` (Linux `~/.config/touchdeck`, Mac `~/Library/Application Support/TouchDeck`, Windows `%APPDATA%\TouchDeck`) kannst du auch von Hand bearbeiten:
+Die Datei `~/.config/touchdeck/config.json` kannst du auch von Hand bearbeiten:
 
 | Einstellung | Bedeutung |
 |---|---|
@@ -452,48 +385,34 @@ Die Datei `config.json` (Linux `~/.config/touchdeck`, Mac `~/Library/Application
 | `media_bar` | Musik-Leiste anzeigen (`true`/`false`) |
 | `dashboard` | Startseite: `{"enabled": true, "city": "Rostock"}` – mit `false` gibt es nur die App-Seiten |
 | `columns`, `rows` | Raster festlegen, `0` = automatisch |
-| `brightness` | Helligkeit in Prozent (offizielles Display; sonst dunkelt TouchDeck selbst ab) |
-| `display` | Bildschirm: `{"screen": "auto", "scale": 0}` – `screen`: `"auto"` (größter) oder Name wie `"HDMI-A-1"`; `scale`: `0` = automatisch, sonst `1`, `1.25`, `1.5`, `1.75` oder `2` |
+| `brightness` | Helligkeit in Prozent (offizielles Display) |
 | `night` | Nachtmodus: `{"enabled": true, "start": "23:00", "end": "07:00", "mode": "off"}` (`"dim"` = nur dunkler, Stärke in `"dim"`) |
 | `notify` | Meldungen: `{"enabled": true, "sound": true, "quiet_night": true, "printer": true, …}` |
 | `web_setup` | Einrichten im Browser: `{"enabled": false, "commands": false, "tailscale_only": false}` |
 | `theme` | Aussehen: `{"wall": "band", "motion": "soft", "effect": "none", "dim": 25, "tiles": "glass", "home_wall": true, "font": true}` – `wall`: Name eines Bildes, `"aurora"` oder `"none"` (ohne Bild); `motion`: `off`/`soft`/`smooth`; `effect`: `none`/`snow`/`stars`/`fireflies`; `tiles`: `glass`/`color`/`dark` |
 
-**Eigene Bilder:** PNG- oder SVG-Dateien in den Unterordner `icons` neben der `config.json` kopieren. Sie erscheinen dann im Editor unter „🖼 Eigene Bilder“.
+**Eigene Bilder:** PNG- oder SVG-Dateien nach `~/.config/touchdeck/icons/` kopieren. Sie erscheinen dann im Editor unter „🖼 Eigene Bilder“.
 
 ## Sicherheit
 
 TouchDeck ist so gebaut, dass es kaum Angriffsfläche ins Netz öffnet und deine Daten bei dir bleiben:
-
-**Keine Schadsoftware über TouchDeck**
-
-- **Nur deine Befehle:** Befehle und Programme laufen nur, wenn du am Gerät auf ihre Kachel tippst – aus dem Netz lässt sich nichts auslösen. TouchDeck setzt nie fremde Daten (Container-Namen, Songtitel, Antworten von Geräten) in einen Befehl ein.
-- **Aus dem Browser nur mit Bestätigung:** Im Browser lassen sich Befehle und Programme nur ändern, wenn du das am Gerät erlaubst. Auch dann laufen neue oder geänderte erst, wenn du sie am Gerät gesehen und bestätigt hast (mit PIN, falls gesetzt).
-- **Typische Schadsoftware-Befehle werden erkannt:** „aus dem Internet laden und sofort ausführen“ (`curl … | sh`, `irm … | iex`), verschlüsselte PowerShell-Befehle (`-enc`), `certutil`/`bitsadmin`-Downloads, Hintertüren über das Netzwerk, Programme von Netzwerkfreigaben. Im Browser werden sie abgelehnt, am Gerät gibt es vor dem Speichern eine deutliche Warnung.
-- **Ziele werden streng geprüft:** Docker-Ziele und Rechnernamen dürfen nichts enthalten, was Programme wie `ssh` als Schalter lesen würden (z. B. `-oProxyCommand=…`).
-- **Eingebauter Browser ohne Downloads:** Webseiten in TouchDeck können nichts herunterladen, keine Dateien öffnen, keine anderen Programme starten und keine Zugangsdaten abgreifen (siehe unten).
-- **Saubere Apps:** Die Apps für Mac und Windows baut GitHub **direkt aus diesem Quellcode** – mit Prüfsummen (`SHA256SUMS.txt`) und Herkunftsnachweis (`gh attestation verify DATEI --repo kryptostar10-source/touchdeck`). Die Installationsbefehle installieren nur, wenn die Prüfsumme stimmt. Unter Windows gibt es **kein eigenes .exe**: gestartet wird das signierte Python von python.org mit dem lesbaren `touchdeck.py` (der Bauplan prüft die Signatur). Vor jedem Release startet GitHub die fertigen Apps einmal zur Probe.
-- **Kein Nachladen von Code:** TouchDeck aktualisiert sich nie selbst und lädt keine Erweiterungen. Aus dem Internet kommen nur Logos (PNG), Wetter- und Gerätedaten (JSON).
-- **Sicherer Startordner:** TouchDeck arbeitet in deinem Benutzerordner. So kann eine falsche `docker.exe` im Download-Ordner unter Windows nicht statt des echten Programms starten.
-
-**Netzwerk, Daten, Zugriff**
 
 - **Nur geöffnete Ports, die du einschaltest:** Ohne Claude-Widget und ohne Einrichtung im Browser lauscht TouchDeck auf keinem Netzwerk-Port. Mit Claude-Widget nimmt es auf Port 8791 Meldungen an – nur aus dem Heimnetz und dem Tailscale-Netz, nur mit dem geheimen Schlüssel, höchstens 8 Verbindungen gleichzeitig und höchstens 64 KB pro Meldung. Die Einrichtung im Browser (Port 8792) ist aus, bis du sie einschaltest, und braucht dann die PIN (siehe „Einrichten vom Handy oder Mac“); auf Wunsch nimmt sie nur Verbindungen über Tailscale an. Unsinnige Werte werden verworfen.
 - **Schutz gegen fremde Webseiten:** Die Einrichtung im Browser antwortet nur, wenn sie über eine IP-Adresse oder einen eigenen Namen des Pi aufgerufen wird (Schutz gegen DNS-Rebinding). Jede Änderung braucht einen eigenen Kopf, den fremde Seiten nicht mitschicken können, und das Sitzungs-Cookie ist `HttpOnly` und `SameSite=Strict`. Die Seite lädt keine fremden Skripte (Content-Security-Policy), Texte kommen nur als Text in die Seite.
 - **Bilder aus dem Browser:** Hochgeladene Hintergrundbilder werden geprüft (nur JPEG/PNG, mindestens 320 × 200, höchstens 6 MB), verkleinert und neu gespeichert. Kachelbilder lassen sich nur aus den eingebauten Symbolen, geladenen Logos und deinen eigenen Bildern wählen – nie über einen Pfad auf dem Pi.
 - **Schlüssel bleiben im Heimnetz:** Die Zugangsdaten für EarnWatch, Proxmox, Steckdose und Fernseher gehen nur an Adressen im Heimnetz oder in deinem eigenen Tailnet – Adressen auf `*.ts.net` aus fremden Tailnets (z. B. öffentliche Tailscale-Funnel-Seiten) zählen nicht dazu. Der Proxmox-Token kann nur lesen und VMs ein- und ausschalten, wenn du ihm nicht mehr Rechte gibst.
 - **PIN-Schutz:** Unter „✎ Bearbeiten“ → „🔒 PIN“ legst du eine PIN fest. Dann kann niemand ohne PIN Buttons ändern, eigene Befehle einschleusen oder die App beenden. Nach 5 falschen Versuchen ist 60 Sekunden Pause. Die PIN wird nur als sicherer Hash gespeichert (PBKDF2).
-- **Einstellungen privat:** `config.json`, eigene Bilder und die Browserdaten sind nur für deinen Benutzer lesbar (Linux/Mac: Rechte 600/700, Windows: im eigenen Benutzerprofil).
+- **Einstellungen privat:** `config.json`, eigene Bilder und die Browserdaten sind nur für deinen Benutzer lesbar (Rechte 600/700).
 - **Abgeschotteter Browser:** Webseiten in TouchDeck dürfen keine lokalen Dateien öffnen (`file://`) und haben keinen Zugriff auf Kamera, Mikrofon, Standort, Bildschirm oder Zwischenablage. Downloads sind gesperrt, Plugins aus. Oben siehst du 🔒 (verschlüsselt) oder 🔓 (unverschlüsselt) und die Adresse, wenn eine Seite dich woanders hinleitet.
 - **Zertifikate:** Selbstsignierte Zertifikate werden **nur** im Heimnetz und im Tailscale-Netz akzeptiert, im Internet nie.
 - **Logins löschen:** „✎ Bearbeiten“ → „🧹 Daten“ löscht alle gespeicherten Logins, Cookies und Seitendaten.
-- **Kein root:** TouchDeck startet unter Linux und auf dem Mac nicht als root, weil dann der Schutz des eingebauten Browsers abgeschaltet wäre. Die Installationsbefehle brauchen kein Administrator-Passwort (Linux: nur für die Pakete des Systems).
+- **Kein root:** TouchDeck startet nicht als root, weil dann der Schutz des eingebauten Browsers abgeschaltet wäre.
 - **Logos:** Es werden nur PNG-Bilder bis 3 MB mit harmlosen Dateinamen geladen.
 - **Fremde Texte nur als Text:** Songtitel, Playlist-Namen, Gerätenamen aus dem Tailnet oder Container-Namen zeigt TouchDeck nur als reinen Text an – eingeschmuggeltes HTML wird nicht ausgeführt.
-- **Robust gegen Unsinn:** Daten von außen (Drucker, EarnWatch, Spotify, Claude) werden geprüft; unerwartete Werte führen nicht zum Absturz. Unerwartete Fehler landen in `fehler.log` (Linux `~/.cache/touchdeck`, Mac `~/Library/Caches/TouchDeck`, Windows `%LOCALAPPDATA%\TouchDeck\Cache`), statt die App zu beenden.
+- **Robust gegen Unsinn:** Daten von außen (Drucker, EarnWatch, Spotify, Claude) werden geprüft; unerwartete Werte führen nicht zum Absturz. Unerwartete Fehler landen in `~/.cache/touchdeck/fehler.log`, statt die App zu beenden.
 - **Claude-Widget ohne Chat-Inhalte:** Das Mac-Skript schickt nur Ereignis, Sitzungs-ID, Ordner, Modell, Kosten und Limits – deine Nachrichten an Claude und seine Antworten verlassen den Mac nicht.
 
-TouchDeck schützt aber nicht den ganzen Rechner. Dafür solltest du ein eigenes, starkes Passwort für deinen Benutzer setzen, das System aktuell halten (am Pi `sudo apt update && sudo apt full-upgrade`) und im Router keine Ports freigeben. Für den Fernzugriff ist Tailscale die bessere Wahl.
+TouchDeck schützt aber nicht den ganzen Pi. Dafür solltest du ein eigenes, starkes Passwort für deinen Benutzer setzen, das System aktuell halten (`sudo apt update && sudo apt full-upgrade`) und im Router keine Ports zum Pi freigeben. Für den Fernzugriff ist Tailscale die bessere Wahl.
 
 ## Gut zu wissen
 
@@ -502,9 +421,7 @@ TouchDeck schützt aber nicht den ganzen Rechner. Dafür solltest du ein eigenes
 - Die Vorlage „Spotify Webplayer“ braucht den Chromium-Browser von Raspberry Pi OS (ist vorinstalliert). Beim ersten Öffnen meldest du dich dort einmal bei Spotify an.
 - Den Grafiktakt liest TouchDeck mit `vcgencmd` (gehört zu Raspberry Pi OS). Die Lautstärke regelt es über PipeWire (`wpctl`) oder PulseAudio (`pactl`).
 - Logos werden beim ersten Gebrauch aus dem Internet geladen und danach lokal gespeichert.
-- Testen am PC: `python3 touchdeck.py --windowed` (Fenster mit 800 × 480 wie am Pi).
-- Selbsttest: `python3 touchdeck.py --selftest ORDNER` – startet mit leeren Einstellungen, klickt sich durch, legt Bildschirmfotos und `bericht.json` in ORDNER ab (deine echten Einstellungen bleiben unberührt).
-- Ist `QT_SCALE_FACTOR` gesetzt, nimmt TouchDeck diese Größe und stellt sie nicht selbst ein.
+- Testen am PC: `python3 touchdeck.py --windowed`
 
 ## Danksagung
 
