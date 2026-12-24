@@ -888,6 +888,8 @@ def check_pin(pin, stored):
 def _own_env_keys():
     """Schalter, die nur für TouchDeck selbst gelten – nicht für gestartete Programme."""
     keys = ["QTWEBENGINE_CHROMIUM_FLAGS", "TOUCHDECK_SCALE"]
+    if IS_WIN:
+        keys.append("PSModulePath")   # aus PowerShell 7 geerbt, stört Windows PowerShell (Befehls-Kacheln)
     if SCALE_OURS[0]:
         keys.append("QT_SCALE_FACTOR")          # sonst würden andere Qt-Programme mitvergrößert
     return keys

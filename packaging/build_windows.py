@@ -32,9 +32,13 @@ def check_signature(path):
     """Authenticode-Signatur prüfen: muss gültig sein und von der Python Software Foundation stammen."""
     script = ("$s = Get-AuthenticodeSignature -LiteralPath $env:TD_FILE; "
               "Write-Output ($s.Status.ToString() + '|' + $s.SignerCertificate.Subject)")
-    out = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", script],
-                         capture_output=True, text=True, check=True,
-                         env=dict(os.environ, TD_FILE=path)).stdout.strip()
+    env = dict(os.environ, TD_FILE=path)
+    env.pop("PSModulePath", None)      # sonst lädt Windows PowerShell die Module von PowerShell 7 und scheitert
+    res = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", script],
+                         capture_output=True, text=True, env=env)
+    if res.returncode != 0:
+        sys.exit(f"✗ Signaturprüfung ging nicht ({res.returncode}): {res.stderr.strip()[-800:]}")
+    out = res.stdout.strip()
     status, _, subject = out.partition("|")
     if status != "Valid" or "Python Software Foundation" not in subject:
         sys.exit(f"✗ Signatur stimmt nicht: {os.path.basename(path)}: {out}")

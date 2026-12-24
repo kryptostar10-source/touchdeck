@@ -21,6 +21,9 @@ on:
 permissions:
   contents: read
 
+env:
+  PYTHONUNBUFFERED: "1"
+
 concurrency:
   group: app-${{ github.ref }}
   cancel-in-progress: false
@@ -47,6 +50,9 @@ jobs:
           QTWEBENGINE_DISABLE_SANDBOX: "1"
           QTWEBENGINE_CHROMIUM_FLAGS: "--disable-gpu"
         run: python -I touchdeck.py --selftest selbsttest-linux
+      - name: Bildschirmfotos ins Protokoll
+        if: always()
+        run: python packaging/ci_shots.py selbsttest-linux
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -69,6 +75,9 @@ jobs:
           QT_QPA_PLATFORM: offscreen
           QTWEBENGINE_CHROMIUM_FLAGS: "--disable-gpu"
         run: build\TouchDeck\python\python.exe build\TouchDeck\app\touchdeck.py --selftest selbsttest-windows
+      - name: Bildschirmfotos ins Protokoll
+        if: always()
+        run: build\TouchDeck\python\python.exe packaging\ci_shots.py selbsttest-windows
       - uses: actions/upload-artifact@v4
         with:
           name: app-windows
@@ -82,7 +91,7 @@ jobs:
 
   mac:
     name: Mac-App
-    runs-on: macos-14
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -100,6 +109,9 @@ jobs:
           QT_QPA_PLATFORM: offscreen
           QTWEBENGINE_CHROMIUM_FLAGS: "--disable-gpu"
         run: dist/TouchDeck.app/Contents/MacOS/TouchDeck --selftest selbsttest-mac
+      - name: Bildschirmfotos ins Protokoll
+        if: always()
+        run: python packaging/ci_shots.py selbsttest-mac
       - name: Packen
         run: |
           cd dist
