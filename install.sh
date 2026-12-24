@@ -130,20 +130,20 @@ case "$PM" in
         ;;
 esac
 
-# Animierte Hintergründe (Videos aus EarnWatch) brauchen Qt Multimedia mit H.264 – nicht am Pi,
-# dort zeigen sie ihr Standbild (Video hinter den Kacheln wäre zu langsam)
+# Animierte Hintergründe (Videos aus EarnWatch): am sparsamsten mit ffmpeg (eigener Prozess mit niedriger
+# Priorität), sonst über Qt Multimedia. Nicht am Pi – dort zeigen sie ihr Standbild.
 if [ "$IS_PI" = 0 ]; then
-    echo "==> Qt Multimedia für die animierten Hintergründe …"
+    echo "==> ffmpeg und Qt Multimedia für die animierten Hintergründe …"
     case "$PM" in
         apt)
-            for p in python3-pyqt6.qtmultimedia qt6-ffmpeg-multimedia-plugin qt6-gstreamer-multimedia-plugin \
-                     gstreamer1.0-plugins-good gstreamer1.0-libav; do
+            for p in ffmpeg python3-pyqt6.qtmultimedia qt6-ffmpeg-multimedia-plugin \
+                     qt6-gstreamer-multimedia-plugin gstreamer1.0-plugins-good gstreamer1.0-libav; do
                 try_pkg "$p"
             done
             ;;
-        pacman) try_pkg qt6-multimedia-ffmpeg ;;
-        dnf) try_pkg qt6-qtmultimedia ;;
-        zypper) try_pkg qt6-multimedia ;;
+        pacman) try_pkg ffmpeg; try_pkg qt6-multimedia-ffmpeg ;;
+        dnf) try_pkg ffmpeg-free; try_pkg qt6-qtmultimedia ;;
+        zypper) try_pkg ffmpeg; try_pkg qt6-multimedia ;;
     esac
 fi
 

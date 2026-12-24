@@ -1777,6 +1777,103 @@ def multimedia():
     return _MM[0] or None
 
 
+_FFMPEG = [None]
+
+
+def ffmpeg_cli():
+    """Das Programm ffmpeg (Linux, nicht am Pi): dekodiert, skaliert und wandelt in einem eigenen Prozess mit
+    niedriger Priorität – kostet TouchDeck selbst fast nichts. Sonst übernimmt Qt Multimedia."""
+    if _FFMPEG[0] is None:
+        ok = IS_LINUX and not IS_PI and os.environ.get("TOUCHDECK_VIDEO", "1") not in ("0", "qt")
+        _FFMPEG[0] = (shutil.which("ffmpeg") or "") if ok else ""
+    return _FFMPEG[0] or None
+
+
+def video_supported():
+    """Können hier animierte Hintergründe laufen? (Am Pi nie: dort zeigen sie ihr Standbild.)"""
+    return not IS_PI and (ffmpeg_cli() is not None or multimedia() is not None)
+
+
+class _PipeSession(threading.Thread):
+    """Ein laufendes ffmpeg: liefert fertig skalierte Bilder (BGRA) über eine Pipe, 24 pro Sekunde.
+    Liest nur so schnell, wie die Bilder gebraucht werden – in der Pause wartet ffmpeg, ohne zu rechnen."""
+    FPS = 24.0                             # alle animierten Hintergründe aus EarnWatch haben 24 Bilder/s
+
+    def __init__(self, feed, exe, path, target, gen):
+        super().__init__(name="TouchDeck-Video-Pipe", daemon=True)
+        self.feed, self.exe, self.path, self.target, self.gen = feed, exe, path, target, gen
+        self.stop_flag = False
+        self.proc = None
+
+    def stop(self):
+        self.stop_flag = True
+        proc = self.proc
+        if proc is not None:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+
+    def run(self):
+        lower_thread_priority()            # ffmpeg erbt die niedrige Priorität dieses Threads
+        w, h, dpr, dim = self.target
+        vf = f"scale={w}:{h}:force_original_aspect_ratio=increase:flags=bicubic,crop={w}:{h}"
+        cmd = [self.exe, "-nostdin", "-hide_banner", "-loglevel", "error", "-threads", "2",
+               "-stream_loop", "-1", "-i", self.path, "-an", "-sn", "-vf", vf,
+               "-pix_fmt", "bgra", "-f", "rawvideo", "pipe:1"]
+        size, shown, reason = w * h * 4, 0, ""
+        try:
+            self.proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                         stderr=subprocess.DEVNULL, env=clean_env())
+            t_next = time.monotonic()
+            while not self.stop_flag:
+                while self.feed.paused and not self.stop_flag:
+                    time.sleep(0.1)        # Pause: nicht lesen – ffmpeg wartet und rechnet nicht
+                    t_next = time.monotonic()
+                data = self.proc.stdout.read(size)
+                if self.stop_flag:
+                    break
+                if len(data) < size:
+                    reason = "ffmpeg hat sich beendet" if shown else "ffmpeg liefert keine Bilder"
+                    break
+                t0 = time.perf_counter()
+                img = QImage(data, w, h, w * 4, FMT_RGB32).copy()     # BGRA = 0xAARRGGBB
+                del data
+                painter = QPainter(img)
+                paint_shade(painter, w, h, dim)
+                painter.end()
+                img.setDevicePixelRatio(dpr)
+                if self.stop_flag:
+                    break
+                self.feed._done.emit(img, self.gen, (time.perf_counter() - t0) * 1000.0)
+                shown += 1
+                t_next += 1.0 / self.FPS
+                delay = t_next - time.monotonic()
+                if delay > 0:
+                    time.sleep(delay)
+                elif delay < -0.25:
+                    t_next = time.monotonic()  # zurückgefallen (Rechner voll): nicht hinterherhetzen
+        except (OSError, ValueError, RuntimeError) as exc:
+            reason = f"ffmpeg: {exc}"
+        finally:
+            proc = self.proc
+            if proc is not None:
+                try:
+                    proc.kill()
+                    proc.wait(timeout=2)
+                except (OSError, subprocess.SubprocessError):
+                    pass
+                try:
+                    proc.stdout.close()
+                except (OSError, AttributeError):
+                    pass
+        if reason and not self.stop_flag:
+            try:
+                self.feed._pipe_failed.emit(self.gen, reason)
+            except RuntimeError:
+                pass
+
+
 def lower_thread_priority(nice=12):
     """Den aufrufenden Thread hinten anstellen: Wischen und Tippen in TouchDeck gehen immer vor."""
     try:
@@ -1860,6 +1957,7 @@ class VideoFeed(QObject):
     changed = pyqtSignal()                 # neues Bild da – oder eines wartet auf eine Lücke beim Wischen
     failed_sig = pyqtSignal(str)
     _done = pyqtSignal(object, int, float)  # aus dem Arbeits-Thread: Bild, Generation, Millisekunden
+    _pipe_failed = pyqtSignal(int, str)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -1877,6 +1975,9 @@ class VideoFeed(QObject):
         self.work_ms = 0.0                 # Zuschneiden/Abdunkeln (Arbeits-Thread)
         self.stats = {"frames": 0, "shown": 0, "skipped": 0, "waited": 0}
         self.reniced = []
+        self.mode = ""                     # "ffmpeg" (eigener Prozess) oder "qt" (Qt Multimedia)
+        self._session = None
+        self._broken = set()               # Videos, die ffmpeg nicht abspielen konnte
         self._last_slack = 99.0
         self._loop_self = False
         self._pending = None
@@ -1888,18 +1989,31 @@ class VideoFeed(QObject):
         self._thread = None
         self._before = set()
         self._done.connect(self._on_done)
+        self._pipe_failed.connect(self._on_pipe_failed)
         self._watch = QTimer(self)
         self._watch.setInterval(400)
         self._watch.timeout.connect(self._check_pause)
 
     def start(self, path):
-        mm = multimedia()
-        if mm is None or not path:
-            self.stop()
-            return False
-        if path == self.path and self.player is not None:
+        if path and path == self.path and (self.player is not None or self.mode == "ffmpeg"):
             return not self.failed         # dasselbe Video: weiterlaufen lassen (oder nicht erneut versuchen)
         self.stop()
+        if not path:
+            return False
+        if ffmpeg_cli() is not None and path not in self._broken:
+            self.mode = "ffmpeg"
+            self.failed = ""
+            self.path = path
+            self.gen += 1
+            self.image = None
+            self.paused = False
+            self._watch.start()
+            self._restart_pipe()
+            return True
+        mm = multimedia()
+        if mm is None:
+            return False
+        self.mode = "qt"
         media_player, video_sink = mm
         self._ensure_thread()
         self._before = thread_ids()
@@ -1927,12 +2041,35 @@ class VideoFeed(QObject):
                 QTimer.singleShot(delay, self._renice)
         return True
 
+    def _restart_pipe(self):
+        if self._session is not None:
+            self._session.stop()
+            self._session = None
+        if self.mode != "ffmpeg" or self.path is None or self.target is None:
+            return
+        self._session = _PipeSession(self, ffmpeg_cli(), self.path, self.target, self.gen)
+        self._session.start()
+
+    def _on_pipe_failed(self, gen, text):
+        if gen != self.gen or self.path is None or self.mode != "ffmpeg":
+            return
+        path = self.path
+        self._broken.add(path)             # mit ffmpeg geht dieses Video nicht: Qt Multimedia versuchen
+        self.stop()
+        if multimedia() is not None and self.start(path):
+            return
+        self.path, self.failed = path, text
+        self.failed_sig.emit(text)
+
     def stop(self):
         self._watch.stop()
         self.path = None
         self.gen += 1
         self.image = None
         self._pending = None
+        if self._session is not None:
+            self._session.stop()
+            self._session = None
         if self.player is not None:
             try:
                 self.player.stop()
@@ -1952,6 +2089,8 @@ class VideoFeed(QObject):
             self.target = target
             self.gen += 1
             self.image = None              # andere Größe: bis zum nächsten Videobild das Standbild
+            if self.mode == "ffmpeg" and self.path is not None:
+                self._restart_pipe()
 
     def kick(self):
         """Die Oberfläche ist wieder ruhig: ein wartendes Bild jetzt umwandeln."""
@@ -2058,7 +2197,10 @@ class VideoFeed(QObject):
             self._cv.notify()
 
     def _on_done(self, out, gen, ms):
-        self._busy = False
+        if self.mode == "ffmpeg" and gen == self.gen:
+            self.stats["frames"] += 1
+        else:
+            self._busy = False
         self.work_ms = ms if not self.work_ms else 0.8 * self.work_ms + 0.2 * ms
         if out is not None and gen == self.gen and self.path is not None and not self.paused:
             self.image = out
@@ -2087,19 +2229,21 @@ class VideoFeed(QObject):
         self.failed_sig.emit(text)
 
     def _check_pause(self):
-        if self.player is None or self.path is None or self.failed:
+        if self.path is None or self.failed or (self.mode == "qt" and self.player is None):
             return
         try:
             want = bool(self.pause_check()) if self.pause_check is not None else False
         except Exception:  # noqa: BLE001
             want = False
         if want and not self.paused:
-            self.paused = True
+            self.paused = True             # ffmpeg: die Pipe wird nicht mehr gelesen, ffmpeg wartet
             self._pending = None
-            self.player.pause()
+            if self.mode == "qt":
+                self.player.pause()
         elif not want and self.paused:
             self.paused = False
-            self.player.play()
+            if self.mode == "qt":
+                self.player.play()
         elif self._pending is not None:
             self._schedule()
 
@@ -2167,7 +2311,7 @@ class Backdrop(QObject):
 
     def _setup_video(self, wall):
         path = wall_video(wall) if self.ok and MOTIONS.get(self.theme["motion"], 0) > 0 else None
-        if path and multimedia() is not None:
+        if path and video_supported():
             if self.video is None:
                 self.video = VideoFeed(self)
                 self.video.changed.connect(self.video_frame.emit)
@@ -14784,7 +14928,7 @@ class SetupApi:
         types = [[k, label] for k, label in TYPES_SHOWN if allow or k not in ("cmd", "app")]
         cols, rows = h.grid()
         walls = [{"name": n, "label": label, "kind": kind} for n, label, kind in WALLS if wall_file(n)]
-        video_ok = multimedia() is not None
+        video_ok = video_supported()
         walls += [{"name": "aurora", "label": "Aurora", "kind": "anim"},
                   {"name": "none", "label": "Ohne Bild", "kind": "none"}]
         walls += [{"name": n, "label": "Eigenes Bild", "kind": "custom"} for n in custom_walls()]
@@ -15814,12 +15958,12 @@ class MainWindow(QMainWindow):
             apply_font(t["font"])
         except Exception:  # noqa: BLE001
             log_error("Hintergrund")
-        if (t["wall"] in VIDEO_WALL_NAMES and t["motion"] != "off" and multimedia() is None
+        if (t["wall"] in VIDEO_WALL_NAMES and t["motion"] != "off" and not video_supported()
                 and not getattr(self, "_video_hint", False)):
             self._video_hint = True
             hint = ("Am Pi zeigen animierte Hintergründe ihr Standbild (Video wäre hier zu langsam)." if IS_PI else
-                    "Für animierte Hintergründe fehlt Qt Multimedia – install.sh noch einmal ausführen. "
-                    "Bis dahin: Standbild.")
+                    "Für animierte Hintergründe fehlt ffmpeg bzw. Qt Multimedia – install.sh noch einmal "
+                    "ausführen. Bis dahin: Standbild.")
             QTimer.singleShot(900, lambda: self.toast(hint))
 
     def _video_paused(self):
@@ -16886,14 +17030,16 @@ def run_selftest(app, win, out_dir):
 
     def video_check():
         v = win.backdrop.video
-        if multimedia() is None:
-            return not IS_LINUX, "Qt Multimedia fehlt – die animierten Hintergründe zeigen ihr Standbild"
+        if not video_supported():
+            return not IS_LINUX, "weder ffmpeg noch Qt Multimedia – die animierten Hintergründe zeigen ihr Standbild"
         if v is None or v.path is None:
             return False, "Video nicht gestartet"
         if v.failed:
             return not IS_LINUX, "Fehler: " + v.failed
         s = v.stats
-        detail = (f"{s['shown']} Bilder gezeigt ({s['frames']} empfangen) · Umwandeln {v.conv_ms:.1f} ms, "
+        how = "über ffmpeg (eigener Prozess)" if v.mode == "ffmpeg" else "über Qt Multimedia"
+        conv = "" if v.mode == "ffmpeg" else f"Umwandeln {v.conv_ms:.1f} ms, "
+        detail = (f"{s['shown']} Bilder gezeigt {how} · {conv}"
                   f"Zuschneiden und Abdunkeln {v.work_ms:.1f} ms im Hintergrund-Thread")
         if v.reniced:
             detail += f" · Decoder niedriger eingestuft ({len(v.reniced)} Threads)"
@@ -17037,6 +17183,18 @@ def run_selftest(app, win, out_dir):
 def probe_video():
     """Für install.sh: Kann dieses Python/Qt die animierten Hintergründe abspielen? Exit 0 = ja.
     Läuft ohne Bildschirm (offscreen) und spielt eines der eingebauten Videos kurz an."""
+    exe = ffmpeg_cli()
+    path = wall_video(VIDEO_WALLS[0][0])
+    if exe and path:
+        try:
+            out = subprocess.run([exe, "-nostdin", "-hide_banner", "-loglevel", "error", "-i", path, "-frames:v", "2",
+                                  "-vf", "scale=64:40", "-pix_fmt", "bgra", "-f", "rawvideo", "pipe:1"],
+                                 capture_output=True, timeout=30, env=clean_env()).stdout
+        except (OSError, subprocess.SubprocessError):
+            out = b""
+        if len(out) >= 64 * 40 * 4:
+            print("Video: geht (ffmpeg)")
+            return 0
     if not QT6:
         print("Video: kein PyQt6")
         return 3
@@ -17073,7 +17231,7 @@ def probe_video():
     app.exec()
     player.stop()
     ok = got["image"]
-    print("Video: " + ("geht" if ok else "geht nicht" + (f" ({got['error']})" if got["error"] else "")))
+    print("Video: " + ("geht (Qt Multimedia)" if ok else "geht nicht" + (f" ({got['error']})" if got["error"] else "")))
     return 0 if ok else 1
 
 
@@ -17106,7 +17264,8 @@ def setup_bench(app, win):
         v = win.backdrop.video
         return {"qt": QT_VERSION_STR, "platform": QApplication.platformName(), "dpr": device_ratio(win),
                 "w": win.width(), "h": win.height(), "refresh": scr.refreshRate() if scr else 0,
-                "video": bool(v and v.image is not None), "wall": theme_settings(win.cfg)["wall"]}
+                "video": bool(v and v.image is not None), "mode": v.mode if v else "",
+                "wall": theme_settings(win.cfg)["wall"]}
 
     def poll():
         v = win.backdrop.video
