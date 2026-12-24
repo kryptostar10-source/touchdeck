@@ -140,11 +140,11 @@ except ImportError:
             import sip
         QT6 = False
     except ImportError:
-        if IS_WIN or IS_MAC:
+        if (IS_WIN or IS_MAC) and sys.stderr is not None:
             sys.stderr.write("TouchDeck braucht PyQt.\n"
                              "Installieren mit:  python3 -m pip install PyQt6 PyQt6-WebEngine psutil\n"
                              "(oder die fertige App laden – siehe README)\n")
-        else:
+        elif sys.stderr is not None:
             sys.stderr.write("TouchDeck braucht PyQt – am einfachsten: bash install.sh\n"
                              "Debian/Ubuntu/Pi:  sudo apt install python3-pyqt6.qtwebengine\n"
                              "Arch/CachyOS:      sudo pacman -S python-pyqt6-webengine\n"
@@ -16134,7 +16134,11 @@ def install_error_log():
 
     def hook(etype, value, tb):
         text = "".join(traceback.format_exception(etype, value, tb))
-        sys.stderr.write(text)
+        try:
+            if sys.stderr is not None:          # Windows ohne Konsole (pythonw): kein stderr
+                sys.stderr.write(text)
+        except (OSError, ValueError):
+            pass
         try:
             if os.path.isfile(ERROR_LOG) and os.path.getsize(ERROR_LOG) > 512 * 1024:
                 os.replace(ERROR_LOG, ERROR_LOG + ".alt")
