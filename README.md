@@ -123,6 +123,10 @@ curl -fsSL https://raw.githubusercontent.com/kryptostar10-source/touchdeck/main/
 ```powershell
 irm https://raw.githubusercontent.com/kryptostar10-source/touchdeck/main/install-windows.ps1 | iex
 ```
+**Ubuntu und andere Linux-PCs** (im Terminal, ohne `sudo` davor – nach dem Passwort fragt das Skript selbst). Ubuntu bringt `curl` nicht mit, deshalb hier mit `wget`:
+```bash
+wget -qO- https://raw.githubusercontent.com/kryptostar10-source/touchdeck/main/install.sh | bash
+```
 
 Mit `--tailscale` (siehe unten) wird zusätzlich Tailscale eingerichtet, mit `--autostart` startet TouchDeck beim Hochfahren, `--fan` richtet die Lüftersteuerung als Dienst ein und `--appletv` installiert pyatv für die Apple-TV-Fernbedienung. Alles lässt sich kombinieren, z. B. `bash install.sh --autostart --fan`.
 
