@@ -56,7 +56,7 @@ import weakref
 from datetime import datetime, timedelta, timezone
 from urllib.parse import parse_qs, urlencode, urlparse
 
-__version__ = "7.1.1"
+__version__ = "7.1.2"
 
 # Auf welchem System läuft TouchDeck? (Raspberry Pi, anderes Linux, Mac, Windows)
 IS_WIN = sys.platform.startswith("win")
@@ -2079,26 +2079,39 @@ def renice_threads(tids, nice=10):
     return done
 
 
+_SHADE = [None, None]                      # (Breite, Höhe, Abdunkeln), fertiges Bild davon
+
+
 def video_compose(img, target):
-    """Videobild auf die Fläche bringen (füllend, mittig zugeschnitten) und abdunkeln wie die Standbilder.
-    Läuft im Arbeits-Thread: nur QImage und QPainter auf Bildern – das ist dort erlaubt."""
+    """Videobild auf die Fläche bringen (füllend, mittig zugeschnitten) und abdunkeln wie die Standbilder –
+    alles in einem Zug, die Abdunklung ist vorberechnet. Läuft im Arbeits-Thread: nur QImage und QPainter
+    auf Bildern – das ist dort erlaubt."""
     w, h, dpr, dim = target
     iw, ih = img.width(), img.height()
     if iw <= 0 or ih <= 0 or w <= 0 or h <= 0:
         return None
+    if _SHADE[0] != (w, h, dim):
+        shade = QImage(w, h, FMT_ARGB)
+        shade.fill(QColor(0, 0, 0, 0))
+        p = QPainter(shade)
+        paint_shade(p, w, h, dim)
+        p.end()
+        _SHADE[:] = [(w, h, dim), shade]
     k = max(w / iw, h / ih)
-    if abs(k - 1.0) > 0.001:
-        sw, sh = max(w, round(iw * k)), max(h, round(ih * k))
-        # sehr große Bildschirme (4K): Bildpunkte verdoppeln statt weichzeichnen – kostet fast nichts
-        img = img.scaled(sw, sh, IGNORE_ASPECT, SMOOTH if sw * sh <= 4_300_000 else FAST)
-    if img.width() != w or img.height() != h:
-        img = img.copy((img.width() - w) // 2, (img.height() - h) // 2, w, h)
-    img = img.convertToFormat(FMT_RGB32)
-    p = QPainter(img)
-    paint_shade(p, w, h, dim)
+    if k < 0.55:                           # stark verkleinern: sonst flimmern feine Kanten
+        img = img.scaled(max(w, round(iw * k)), max(h, round(ih * k)), IGNORE_ASPECT, SMOOTH)
+        iw, ih = img.width(), img.height()
+        k = max(w / iw, h / ih)
+    sw, sh = w / k, h / k
+    out = QImage(w, h, FMT_RGB32)
+    p = QPainter(out)
+    # sehr große Bildschirme (4K): Bildpunkte verdoppeln statt weichzeichnen – kostet fast nichts
+    p.setRenderHint(SMOOTH_PIXMAP, abs(k - 1.0) > 0.001 and w * h <= 4_300_000)
+    p.drawImage(QRectF(0, 0, w, h), img, QRectF((iw - sw) / 2, (ih - sh) / 2, sw, sh))
+    p.drawImage(0, 0, _SHADE[1])
     p.end()
-    img.setDevicePixelRatio(dpr)
-    return img
+    out.setDevicePixelRatio(dpr)
+    return out
 
 
 class VideoFeed(QObject):
@@ -2119,6 +2132,7 @@ class VideoFeed(QObject):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.fps = 24                      # Bewegung „Sanft“: 12 Bilder pro Sekunde, etwa halb so viel Rechenzeit
+        self._nth = 0
         self._bake = None
         self._no_bake = set()              # Videos, die sich nicht vorbereiten ließen (z. B. kein x264)
         self._bake_timer = QTimer(self)
@@ -2360,6 +2374,10 @@ class VideoFeed(QObject):
         self.stats["frames"] += 1
         if self.paused or self.target is None or self.path is None:
             return
+        if self.fps < 20:                  # „Sanft“: jedes zweite Bild gar nicht erst umwandeln
+            self._nth ^= 1
+            if self._nth:
+                return
         try:
             if not frame.isValid():
                 return
