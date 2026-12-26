@@ -52,10 +52,11 @@ import time
 import traceback
 import uuid
 import wave
+import weakref
 from datetime import datetime, timedelta, timezone
 from urllib.parse import parse_qs, urlencode, urlparse
 
-__version__ = "7.1.0"
+__version__ = "7.1.1"
 
 # Auf welchem System läuft TouchDeck? (Raspberry Pi, anderes Linux, Mac, Windows)
 IS_WIN = sys.platform.startswith("win")
@@ -1794,14 +1795,35 @@ def video_supported():
     return not IS_PI and (ffmpeg_cli() is not None or multimedia() is not None)
 
 
-class _PipeSession(threading.Thread):
-    """Ein laufendes ffmpeg: liefert fertig skalierte Bilder (BGRA) über eine Pipe, 24 pro Sekunde.
-    Liest nur so schnell, wie die Bilder gebraucht werden – in der Pause wartet ffmpeg, ohne zu rechnen."""
-    FPS = 24.0                             # alle animierten Hintergründe aus EarnWatch haben 24 Bilder/s
+VIDEO_CACHE = os.path.join(CACHE_DIR, "video")
+VIDEO_CACHE_MAX = 6                        # so viele vorbereitete Hintergründe bleiben liegen
+VIDEO_BAKE_DELAY = 6.0                     # Sekunden Ruhe, bevor vorbereitet wird
 
-    def __init__(self, feed, exe, path, target, gen):
-        super().__init__(name="TouchDeck-Video-Pipe", daemon=True)
-        self.feed, self.exe, self.path, self.target, self.gen = feed, exe, path, target, gen
+
+def video_bake_size(w, h, native):
+    """Größe des vorbereiteten Videos: wie der Bildschirm, aber nie größer als das Original."""
+    iw, ih = native
+    k = min(1.0, iw / max(1, w), ih / max(1, h))
+    return max(2, int(w * k) // 2 * 2), max(2, int(h * k) // 2 * 2)
+
+
+def video_bake_file(path, target, fps=24):
+    """Name der vorbereiteten Fassung – anderes Video, andere Größe oder Helligkeit: andere Datei."""
+    st = os.stat(path)
+    w, h, _dpr, dim = target
+    base = re.sub(r"[^A-Za-z0-9_-]", "_", os.path.splitext(os.path.basename(path))[0])[:40]
+    return os.path.join(VIDEO_CACHE, f"{base}-{st.st_size}-{int(st.st_mtime)}-{w}x{h}-{dim}-{fps}-v1.mp4")
+
+
+class _BakeJob(threading.Thread):
+    """Bereitet einen animierten Hintergrund einmal vor: fertig zugeschnitten, verkleinert, abgedunkelt und so
+    gepackt, dass das Abspielen wenig rechnet. Läuft mit niedrigster Priorität auf einem Kern; danach liegt
+    das Ergebnis im Cache und jeder weitere Start nimmt es sofort."""
+
+    def __init__(self, feed, exe, path, target, native, gen, fps):
+        super().__init__(name="TouchDeck-Video-Bau", daemon=True)
+        self.feed, self.exe, self.path, self.target, self.native, self.gen = feed, exe, path, target, native, gen
+        self.fps = fps
         self.stop_flag = False
         self.proc = None
 
@@ -1815,39 +1837,172 @@ class _PipeSession(threading.Thread):
                 pass
 
     def run(self):
+        lower_thread_priority(19)
+        out = tmp = shade_png = None
+        ok = False
+        try:
+            w, h, _dpr, dim = self.target
+            bw, bh = video_bake_size(w, h, self.native)
+            out = video_bake_file(self.path, self.target, self.fps)
+            private_dir(VIDEO_CACHE)
+            tmp = f"{out}.{os.getpid()}.part"
+            shade_png = f"{out}.{os.getpid()}.png"
+            shade = QImage(bw, bh, FMT_ARGB)
+            shade.fill(QColor(0, 0, 0, 0))
+            p = QPainter(shade)
+            paint_shade(p, bw, bh, dim)
+            p.end()
+            if not shade.save(shade_png, "PNG"):
+                return
+            vf = (f"[0:v]scale={bw}:{bh}:force_original_aspect_ratio=increase:flags=bicubic,crop={bw}:{bh},fps={self.fps}[v];"
+                  "[v][1:v]overlay=format=auto,format=yuv420p[o]")
+            cmd = [self.exe, "-nostdin", "-hide_banner", "-loglevel", "error", "-y", "-threads", "1",
+                   "-i", self.path, "-i", shade_png, "-filter_complex_threads", "1", "-filter_complex", vf,
+                   "-map", "[o]", "-an", "-sn", "-c:v", "libx264", "-preset", "veryfast", "-crf", "19",
+                   "-tune", "fastdecode", "-threads", "1", "-f", "mp4", tmp]
+            self.proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                         stderr=subprocess.DEVNULL, env=clean_env())
+            if self.stop_flag:
+                self.proc.kill()
+            if self.proc.wait(timeout=1800) == 0 and not self.stop_flag and os.path.getsize(tmp) > 1000:
+                os.replace(tmp, out)
+                ok = True
+                self._tidy(out)
+        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+            ok = False
+        finally:
+            if self.proc is not None and self.proc.poll() is None:
+                self.proc.kill()
+                self.proc.wait()
+            for name in (tmp, shade_png):
+                if name:
+                    try:
+                        os.remove(name)
+                    except OSError:
+                        pass
+            if not self.stop_flag:
+                try:
+                    self.feed._baked.emit(self.gen, out if ok else "")
+                except RuntimeError:
+                    pass
+
+    @staticmethod
+    def _tidy(keep):
+        """Alte Fassungen und Reste abgebrochener Läufe löschen."""
+        now = time.time()
+        files = []
+        for name in os.listdir(VIDEO_CACHE):
+            full = os.path.join(VIDEO_CACHE, name)
+            try:
+                age = now - os.path.getmtime(full)
+                if name.endswith(".mp4"):
+                    files.append((age, full))
+                elif name.endswith((".part", ".png")) and age > 3600:
+                    os.remove(full)
+            except OSError:
+                pass
+        for _age, full in sorted(files)[VIDEO_CACHE_MAX:]:
+            if full != keep:
+                try:
+                    os.remove(full)
+                except OSError:
+                    pass
+
+
+def image_reader():
+    if QT6:
+        from PyQt6.QtGui import QImageReader
+    else:
+        from PyQt5.QtGui import QImageReader
+    return QImageReader
+
+
+class _PipeSession(threading.Thread):
+    """Ein laufendes ffmpeg: liefert fertig skalierte Bilder (BGRA) über eine Pipe, 24 pro Sekunde (sparsam: 12).
+    Liest nur so schnell, wie die Bilder gebraucht werden – in der Pause wartet ffmpeg, ohne zu rechnen."""
+
+    def __init__(self, feed, exe, path, target, gen, baked=False, fps=24):
+        super().__init__(name="TouchDeck-Video-Pipe", daemon=True)
+        self.feed, self.exe, self.path, self.target, self.gen = feed, exe, path, target, gen
+        self.fps = fps
+        self.baked = baked                 # vorbereitete Fassung: schon in Größe und Helligkeit fertig
+        self.stop_flag = False
+        self.proc = None
+        self._free = []                    # Bilder, in die wieder gelesen werden darf (statt immer neue 8 MB)
+        self._made = 0
+
+    def give_back(self, img):
+        """Der Haupt-Thread zeigt img nicht mehr: darf wieder überschrieben werden."""
+        slot = getattr(img, "td_slot", None)
+        if slot is not None and slot[0] is self:
+            self._free.append(img)
+
+    def _next_image(self, w, h, dpr):
+        try:
+            return self._free.pop()
+        except IndexError:
+            pass
+        img = QImage(w, h, FMT_RGB32)
+        img.setDevicePixelRatio(dpr)
+        ptr = img.bits()
+        ptr.setsize(w * h * 4)
+        img.td_slot = (self, memoryview(ptr).cast("B"))
+        self._made += 1
+        return img
+
+    def stop(self):
+        self.stop_flag = True
+        proc = self.proc
+        if proc is not None:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+
+    def run(self):
         lower_thread_priority()            # ffmpeg erbt die niedrige Priorität dieses Threads
         w, h, dpr, dim = self.target
-        vf = f"scale={w}:{h}:force_original_aspect_ratio=increase:flags=bicubic,crop={w}:{h}"
-        cmd = [self.exe, "-nostdin", "-hide_banner", "-loglevel", "error", "-threads", "2",
+        if self.baked:
+            vf = f"scale={w}:{h}:flags=fast_bilinear"
+        else:
+            vf = f"scale={w}:{h}:force_original_aspect_ratio=increase:flags=bicubic,crop={w}:{h},fps={self.fps}"
+        cmd = [self.exe, "-nostdin", "-hide_banner", "-loglevel", "error", "-threads", "1" if self.baked else "2",
                "-stream_loop", "-1", "-i", self.path, "-an", "-sn", "-vf", vf,
                "-pix_fmt", "bgra", "-f", "rawvideo", "pipe:1"]
         size, shown, reason = w * h * 4, 0, ""
         try:
             self.proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                         stderr=subprocess.DEVNULL, env=clean_env())
+                                         stderr=subprocess.DEVNULL, env=clean_env(), bufsize=0)
+            try:
+                import fcntl
+                fcntl.fcntl(self.proc.stdout.fileno(), 1031, 1 << 20)   # F_SETPIPE_SZ: weniger Hin und Her
+            except (ImportError, OSError):
+                pass
             t_next = time.monotonic()
             while not self.stop_flag:
                 while self.feed.paused and not self.stop_flag:
                     time.sleep(0.1)        # Pause: nicht lesen – ffmpeg wartet und rechnet nicht
                     t_next = time.monotonic()
-                data = self.proc.stdout.read(size)
+                img = self._next_image(w, h, dpr)
+                view, got = img.td_slot[1], 0
+                while got < size and not self.stop_flag:
+                    n = self.proc.stdout.readinto(view[got:])
+                    if not n:
+                        break
+                    got += n
                 if self.stop_flag:
                     break
-                if len(data) < size:
+                if got < size:
                     reason = "ffmpeg hat sich beendet" if shown else "ffmpeg liefert keine Bilder"
                     break
                 t0 = time.perf_counter()
-                img = QImage(data, w, h, w * 4, FMT_RGB32).copy()     # BGRA = 0xAARRGGBB
-                del data
-                painter = QPainter(img)
-                paint_shade(painter, w, h, dim)
-                painter.end()
-                img.setDevicePixelRatio(dpr)
-                if self.stop_flag:
-                    break
+                if not self.baked:
+                    painter = QPainter(img)            # BGRA = 0xAARRGGBB
+                    paint_shade(painter, w, h, dim)
+                    painter.end()
                 self.feed._done.emit(img, self.gen, (time.perf_counter() - t0) * 1000.0)
                 shown += 1
-                t_next += 1.0 / self.FPS
+                t_next += 1.0 / self.fps
                 delay = t_next - time.monotonic()
                 if delay > 0:
                     time.sleep(delay)
@@ -1867,6 +2022,7 @@ class _PipeSession(threading.Thread):
                     proc.stdout.close()
                 except (OSError, AttributeError):
                     pass
+            self._free.clear()
         if reason and not self.stop_flag:
             try:
                 self.feed._pipe_failed.emit(self.gen, reason)
@@ -1958,9 +2114,18 @@ class VideoFeed(QObject):
     failed_sig = pyqtSignal(str)
     _done = pyqtSignal(object, int, float)  # aus dem Arbeits-Thread: Bild, Generation, Millisekunden
     _pipe_failed = pyqtSignal(int, str)
+    _baked = pyqtSignal(int, str)          # vorbereitete Fassung fertig: Generation, Datei ("" = ging nicht)
 
     def __init__(self, parent=None):
         super().__init__(parent)
+        self.fps = 24                      # Bewegung „Sanft“: 12 Bilder pro Sekunde, etwa halb so viel Rechenzeit
+        self._bake = None
+        self._no_bake = set()              # Videos, die sich nicht vorbereiten ließen (z. B. kein x264)
+        self._bake_timer = QTimer(self)
+        self._bake_timer.setSingleShot(True)
+        self._bake_timer.setInterval(int(VIDEO_BAKE_DELAY * 1000))
+        self._bake_timer.timeout.connect(self._start_bake)
+        self._baked.connect(self._on_baked)
         self.player = None
         self.sink = None
         self.path = None
@@ -2047,13 +2212,65 @@ class VideoFeed(QObject):
             self._session = None
         if self.mode != "ffmpeg" or self.path is None or self.target is None:
             return
-        self._session = _PipeSession(self, ffmpeg_cli(), self.path, self.target, self.gen)
+        self._stop_bake()
+        baked = self._bake_ready()
+        self._session = _PipeSession(self, ffmpeg_cli(), baked or self.path, self.target, self.gen, bool(baked),
+                                     self.fps)
         self._session.start()
+        if not baked and self.path not in self._no_bake:
+            self._bake_timer.start()
+
+    def _bake_ready(self):
+        """Datei der vorbereiteten Fassung, wenn es sie schon gibt."""
+        if self.path in self._no_bake:
+            return ""
+        try:
+            name = video_bake_file(self.path, self.target, self.fps)
+            if os.path.getsize(name) > 1000:
+                os.utime(name)             # zuletzt benutzt – bleibt beim Aufräumen liegen
+                return name
+        except OSError:
+            pass
+        return ""
+
+    def _stop_bake(self):
+        self._bake_timer.stop()
+        if self._bake is not None:
+            self._bake.stop()
+            self._bake = None
+
+    def _start_bake(self):
+        if self.mode != "ffmpeg" or self.path is None or self.target is None or self._bake is not None:
+            return
+        QImageReader = image_reader()
+        native = QImageReader(self.path[:-4] + ".jpg").size()     # das Standbild hat die Größe des Videos
+        if not native.isValid():
+            native = QSize(1920, 1200)
+        self._bake = _BakeJob(self, ffmpeg_cli(), self.path, self.target,
+                              (native.width(), native.height()), self.gen, self.fps)
+        self._bake.start()
+
+    def _on_baked(self, gen, name):
+        if gen != self.gen or self.path is None or self.mode != "ffmpeg":
+            return
+        self._bake = None
+        if not name:
+            self._no_bake.add(self.path)   # bleibt bei der normalen Wiedergabe
+            return
+        self._restart_pipe()               # das letzte Bild bleibt stehen, bis das neue da ist
 
     def _on_pipe_failed(self, gen, text):
         if gen != self.gen or self.path is None or self.mode != "ffmpeg":
             return
         path = self.path
+        if self._session is not None and self._session.baked:
+            try:
+                os.remove(self._session.path)      # vorbereitete Fassung kaputt: weg damit, Original nehmen
+            except OSError:
+                pass
+            self._no_bake.add(path)
+            self._restart_pipe()
+            return
         self._broken.add(path)             # mit ffmpeg geht dieses Video nicht: Qt Multimedia versuchen
         self.stop()
         if multimedia() is not None and self.start(path):
@@ -2063,6 +2280,7 @@ class VideoFeed(QObject):
 
     def stop(self):
         self._watch.stop()
+        self._stop_bake()
         self.path = None
         self.gen += 1
         self.image = None
@@ -2090,6 +2308,13 @@ class VideoFeed(QObject):
             self.gen += 1
             self.image = None              # andere Größe: bis zum nächsten Videobild das Standbild
             if self.mode == "ffmpeg" and self.path is not None:
+                self._restart_pipe()
+
+    def set_fps(self, fps):
+        if fps != self.fps:
+            self.fps = fps
+            if self.mode == "ffmpeg" and self.path is not None and self.target is not None:
+                self.gen += 1
                 self._restart_pipe()
 
     def kick(self):
@@ -2202,12 +2427,18 @@ class VideoFeed(QObject):
         else:
             self._busy = False
         self.work_ms = ms if not self.work_ms else 0.8 * self.work_ms + 0.2 * ms
-        if out is not None and gen == self.gen and self.path is not None and not self.paused:
-            self.image = out
+        slot = getattr(out, "td_slot", None)
+        if out is not None and gen == self.gen and self.path is not None and not self.paused \
+                and (slot is None or slot[0] is self._session):
+            old, self.image = self.image, out
+            if slot is not None:
+                slot[0].give_back(old)
             self.stats["shown"] += 1
             if BENCH[0] is not None:
                 bench("V", f"{ms:.2f}")
             self.changed.emit()
+        elif slot is not None:
+            slot[0].give_back(out)
         if self._pending is not None:
             self._schedule()
 
@@ -2271,6 +2502,8 @@ class Backdrop(QObject):
         self.ok = False
         self.parts = []
         self.sprites = {}
+        self._aurora_img = None
+        self._aurora_n = 0
         self.pause_check = None
         self.video = None              # VideoFeed bei animierten Hintergründen
         self.video_pause_check = None  # () -> True, wenn niemand den Hintergrund sieht
@@ -2318,6 +2551,7 @@ class Backdrop(QObject):
                 self.video.failed_sig.connect(self.video_failed.emit)
                 self.video.pause_check = lambda: bool(self.video_pause_check and self.video_pause_check())
                 self.video.busy_check = lambda: bool(self.ui_busy and self.ui_busy())
+            self.video.set_fps(12 if self.theme["motion"] == "soft" else 24)
             self.video.start(path)
         elif self.video is not None:
             self.video.stop()
@@ -2393,7 +2627,7 @@ class Backdrop(QObject):
 
     def _render_aurora(self, now):
         sw, sh = 96, 58
-        img = QImage(sw, sh, FMT_ARGB)
+        img = QImage(sw, sh, FMT_RGB32)
         img.fill(QColor(6, 10, 28))
         p = QPainter(img)
         p.setCompositionMode(COMP_PLUS)
@@ -2414,9 +2648,15 @@ class Backdrop(QObject):
         if IS_PI and w * h > 1280 * 800:
             # großer Monitor am Pi: Aurora in halber Auflösung (weich ist sie ohnehin) – spart viel Rechenzeit
             w, h = max(1, w // 2), max(1, h // 2)
-        big = img.scaled(w, h, IGNORE_ASPECT, SMOOTH).convertToFormat(FMT_ARGB)
+        big = self._aurora_img
+        if big is None or big.width() != w or big.height() != h:
+            big = self._aurora_img = QImage(w, h, FMT_RGB32)       # wird jedes Mal wieder benutzt
+        p = QPainter(img)
+        self._shade(p, sw, sh)                       # im Kleinen abdunkeln: sieht gleich aus, kostet nichts
+        p.end()
         p = QPainter(big)
-        self._shade(p, w, h)
+        p.setRenderHint(SMOOTH_PIXMAP)
+        p.drawImage(QRectF(0, 0, w, h), img, QRectF(0.5, 0.5, sw - 1, sh - 1))
         p.end()
         self.pm = QPixmap.fromImage(big)
         self.pm.setDevicePixelRatio(w / max(1, self.size.width()))
@@ -2519,8 +2759,12 @@ class Backdrop(QObject):
                 self._render_aurora(now)
                 if self.parts:
                     self._move_parts(dt, now)
-                self.version += 1
-                region = None
+                self._aurora_n += 1
+                if self._aurora_n % 6 == 0:
+                    self.version += 1      # das Glas der Kacheln zieht zweimal pro Sekunde nach (langsame Farben)
+                    region = None
+                else:
+                    region = QRegion(QRect(QPoint(0, 0), self.size))
             elif self.parts:
                 region = self._move_parts(dt, now)
             else:
@@ -2573,6 +2817,30 @@ def glass_origin(widget):
 
 
 GLASS_BROKEN = [False]
+_GLASS_WIDGETS = weakref.WeakSet()         # Kacheln und Karten mit fertigem Glas
+
+
+def glass_cover(root):
+    """(knapp, ganz): Flächen in root, die deckend unter Glas liegen: Dort sieht man die Bewegung im Hintergrund nicht, also
+    muss dort auch nichts neu gezeichnet werden (weder das Glas noch Text und Symbole darauf).
+    „knapp“ lässt die runden Ecken aus, „ganz“ zählt die Kacheln samt Ecken."""
+    region, whole = QRegion(), QRegion()
+    bd = BACKDROP[0]
+    for w in list(_GLASS_WIDGETS):
+        if not alive(w) or not w.isVisible() or w.window() is not root.window():
+            continue
+        cached = getattr(w, "_glass_pm", None)
+        inner = getattr(w, "_glass_inner", None)
+        if cached is None or inner is None or cached[0][4] != bd.version or w.graphicsEffect() is not None \
+                or not root.isAncestorOf(w):
+            continue
+        seen = w.visibleRegion()
+        if seen.isEmpty():
+            continue
+        at = w.mapTo(root, QPoint(0, 0))
+        region = region.united(seen.intersected(QRegion(inner[0])).translated(at))
+        whole = whole.united(seen.intersected(QRegion(inner[1])).translated(at))
+    return region, whole
 
 
 def paint_glass(p, widget, rect, radius=16, color=None, down=False, alert=False, edit=False, card=False):
@@ -2679,6 +2947,12 @@ def _paint_glass(p, widget, rect, radius, color, down, alert, edit, card):
         q.drawPath(inner)
     q.end()
     widget._glass_pm = (key, pm)
+    inset = math.ceil(radius * 0.3) + 1                # innerhalb der runden Ecken und der Lichtkante
+    solid = src is not None or (style == "color" and not card)
+    widget._glass_inner = ((QRect(int(rect.x()) + inset, int(rect.y()) + inset, w - 2 * inset, h - 2 * inset),
+                            QRect(int(rect.x()), int(rect.y()), w, h))
+                           if solid and w > 2 * inset and h > 2 * inset else None)
+    _GLASS_WIDGETS.add(widget)
     blit_at(p, int(rect.x()), int(rect.y()), pm)
     return True
 
@@ -7011,6 +7285,8 @@ class HomePage(QWidget):
         self.add_tile = None
         self.extra_page = self.extra_hint = None
         self.dragger = TileDragger(self)
+        self._cover = None         # Flächen unter den Kacheln (siehe _update_open)
+        self._open_n = 0
         self.apply_theme()
 
     # -- Allgemein -----------------------------------------------------------
@@ -7038,7 +7314,24 @@ class HomePage(QWidget):
         if self.pager.layer.active():
             self.pager.video_frame()     # Wischen: im Takt des Wischens mitzeichnen
         elif backdrop_on():
-            self.update()
+            self._update_open(QRegion(self.rect()))
+
+    def _update_open(self, region):
+        """Hintergrund neu zeichnen – aber nur, wo man ihn sieht, nicht unter den Kacheln. Die winzigen Ecken
+        neben den Rundungen kommen bei jedem dritten Bild dran: Sonst müsste für ein paar Bildpunkte jede
+        Kachel jedes Mal mitzeichnen. Fällt nicht auf und spart viel."""
+        try:
+            n = self._open_n % 3
+            self._open_n += 1
+            if n == 0 or self._cover is None:
+                self._cover = glass_cover(self)
+                region = region.subtracted(self._cover[0])
+            else:
+                region = region.subtracted(self._cover[1])
+        except (RuntimeError, TypeError, AttributeError):
+            self._cover = None           # Kachel gerade gelöscht: dann eben alles
+        if not region.isEmpty():
+            self.update(region)
 
     def backdrop_frame(self, region):
         """Bewegung im Hintergrund: nur neu zeichnen, was sich bewegt hat."""
@@ -7047,7 +7340,7 @@ class HomePage(QWidget):
         if region is None:
             self.update()
         elif not region.isEmpty():
-            self.update(region)
+            self._update_open(region)
 
     def paintEvent(self, event):
         bd = BACKDROP[0]

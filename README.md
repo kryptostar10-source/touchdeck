@@ -19,6 +19,7 @@ Ab Version 6 liegt hinter allem ein **Hintergrundbild** (oder eine bewegte **Aur
 - **Passt sich dem Bildschirm an:** mehr Kacheln auf großen Bildschirmen, Schrift und Kacheln wachsen automatisch mit; steckst du einen größeren Bildschirm an, zieht TouchDeck dorthin um. Einstellbar unter **⚙ → 🖥 Bildschirm**.
 - **Schutz gegen Schadsoftware:** Im Browser geänderte Befehle laufen erst nach Bestätigung am Gerät; Befehle, die etwas aus dem Internet laden und gleich ausführen, werden erkannt.
 - **Animierte Hintergründe (7.1):** die 10 animierten Hintergründe aus EarnWatch (Polarlicht, Qualle, Neon …). Sie laufen auch beim Wischen weiter, TouchDeck selbst hat dabei immer Vorrang. Am Raspberry Pi als Standbild.
+- **Weniger CPU (7.1.1):** Animierte Hintergründe und Aurora brauchen deutlich weniger Rechenzeit. TouchDeck bereitet einen animierten Hintergrund beim ersten Mal kurz vor (Linux mit ffmpeg) und zeichnet nur noch die Stellen neu, die man sieht. Noch sparsamer: Bewegung auf **Sanft** (12 statt 24 Bilder pro Sekunde), das Wischen bleibt gleich flüssig.
 
 ### Neu in Version 6
 
