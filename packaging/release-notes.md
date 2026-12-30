@@ -6,7 +6,9 @@
   `curl -fsSL https://raw.githubusercontent.com/kryptostar10-source/touchdeck/main/install-mac.sh | bash`
 - **Windows 10/11** (64 Bit) – in *PowerShell*:
   `irm https://raw.githubusercontent.com/kryptostar10-source/touchdeck/main/install-windows.ps1 | iex`
-- **Linux und Raspberry Pi** – im Terminal:
+- **Raye Linux** und Ubuntu 26.04 – `touchdeck_…_all.deb` unten laden und doppelklicken, oder im Terminal im
+  Download-Ordner: `sudo apt install ./touchdeck_*_all.deb`. Aktualisieren: die neue Datei genauso installieren.
+- **Andere Linux-Systeme und Raspberry Pi** – im Terminal:
   `curl -fsSL https://raw.githubusercontent.com/kryptostar10-source/touchdeck/main/install.sh | bash`
 
 Die Befehle laden die Dateien unten, prüfen die Prüfsumme (`SHA256SUMS.txt`) und installieren nur für deinen Benutzer.

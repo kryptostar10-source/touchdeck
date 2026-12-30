@@ -77,6 +77,8 @@ IS_PI = IS_LINUX and _is_raspberry_pi()
 DEVICE_WORD = "Pi" if IS_PI else ("Mac" if IS_MAC else "PC")
 # Programmdateien (Bilder, Web-Einrichtung, Hintergründe): neben touchdeck.py bzw. in der fertigen App
 APP_DIR = getattr(sys, "_MEIPASS", None) or os.path.dirname(os.path.abspath(__file__))
+# Als .deb installiert (Raye Linux, Ubuntu, Debian)? Dann gibt es kein install.sh neben dem Programm.
+PACKAGED = IS_LINUX and APP_DIR.startswith("/usr/")
 
 try:
     import psutil            # Systemwerte auf Mac/Windows (unter Linux reicht /proc)
@@ -10998,8 +11000,9 @@ class TailscalePage(QWidget):
         self.dot.setStyleSheet(f"font-size: 30px; color: {color};")
         if not installed:
             self.state_lbl.setText("Nicht installiert")
-            self.me_lbl.setText("Tailscale ist auf diesem Pi noch nicht installiert.")
-            self.net_lbl.setText("Im Terminal im TouchDeck-Ordner:  bash install.sh --tailscale")
+            self.me_lbl.setText(f"Tailscale ist auf diesem {DEVICE_WORD} noch nicht installiert.")
+            self.net_lbl.setText("Anleitung: tailscale.com/download/linux" if PACKAGED else
+                                 "Im Terminal im TouchDeck-Ordner:  bash install.sh --tailscale")
         elif not st.get("time"):
             self.state_lbl.setText("Wird geladen …")
             self.me_lbl.setText("")
@@ -14137,7 +14140,8 @@ class SamsungRemote(QObject):
             ws.close()
 
 
-PYATV_HINT = ("pyatv fehlt – auf dem Pi: bash install.sh --appletv" if IS_LINUX else
+PYATV_HINT = ("pyatv fehlt – im Terminal: sudo apt install pipx && pipx install pyatv" if PACKAGED else
+              "pyatv fehlt – auf dem Pi: bash install.sh --appletv" if IS_LINUX else
               "pyatv fehlt – im Terminal: python3 -m pip install --user pyatv")
 
 
@@ -14376,7 +14380,7 @@ class RemotePage(QWidget):
             self.state.setText("Ziel: „samsung IP [MAC]“ oder „appletv IP“ (Heimnetz)")
         elif apple:
             self.state.setText("Apple TV · " + cfg["host"] + ("" if atvremote_path() else
-                                                               " · pyatv fehlt: bash install.sh --appletv"))
+                                                               " · " + PYATV_HINT))
         else:
             self.state.setText("Samsung-TV · " + cfg["host"] + " · beim ersten Tastendruck am Fernseher "
                                "„Zulassen“ wählen")
@@ -16311,6 +16315,7 @@ class MainWindow(QMainWindow):
                 and not getattr(self, "_video_hint", False)):
             self._video_hint = True
             hint = ("Am Pi zeigen animierte Hintergründe ihr Standbild (Video wäre hier zu langsam)." if IS_PI else
+                    "Für animierte Hintergründe fehlt ffmpeg – im Terminal: sudo apt install ffmpeg" if PACKAGED else
                     "Für animierte Hintergründe fehlt ffmpeg bzw. Qt Multimedia – install.sh noch einmal "
                     "ausführen. Bis dahin: Standbild.")
             QTimer.singleShot(900, lambda: self.toast(hint))
@@ -17705,6 +17710,22 @@ def setup_bench(app, win):
     timer.start(200)
 
 
+def quit_app(app, rc, clean=True):
+    """Beenden. Unter Linux mit Qt 6 räumt PyQt beim Verlassen von Python noch einmal auf und stürzt dabei ab
+    und zu ab (etwa jedes siebte Mal, Meldung „TouchDeck wurde unerwartet beendet“). Darum hier selbst in Ruhe
+    abbauen – dabei speichert der Browser-Teil seine Daten – und den Prozess dann direkt beenden."""
+    if not (IS_LINUX and QT6):
+        sys.exit(rc)
+    if clean:
+        sip.delete(app)
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.flush()
+        except (OSError, AttributeError, ValueError):
+            pass
+    os._exit(rc)
+
+
 def main():
     if "--probe-video" in sys.argv:
         sys.exit(probe_video())
@@ -17728,6 +17749,8 @@ def main():
     QApplication.setAttribute(AA_SHARE_GL)
     app = QApplication(sys.argv)
     app.setApplicationName("TouchDeck")
+    if IS_LINUX and hasattr(app, "setDesktopFileName"):
+        app.setDesktopFileName("touchdeck")     # Wayland (KDE, Hyprland): richtiges Symbol in der Taskleiste
     safe_working_dir()
     _wipe_and_protect_web_data()
     app.setStyleSheet(APP_STYLE)
@@ -17748,7 +17771,8 @@ def main():
     app.aboutToQuit.connect(win.shutdown)
     setup_bench(app, win)
     if selftest_dir is not None:
-        sys.exit(run_selftest(app, win, selftest_dir))
+        rc = run_selftest(app, win, selftest_dir)
+        quit_app(app, rc, clean=False)                  # nur Testdaten – nichts zu speichern
 
     screen = win.screen_mgr.target()
     win.resize(800, 480)
@@ -17764,7 +17788,7 @@ def main():
     del win
     if again:
         relaunch()
-    sys.exit(rc)
+    quit_app(app, rc)
 
 
 if __name__ == "__main__":
