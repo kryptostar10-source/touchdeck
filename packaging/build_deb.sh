@@ -5,7 +5,7 @@ set -euo pipefail
 SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 OUT="${1:-$SRC/dist}"
 VERSION="$(sed -n 's/^__version__ = "\(.*\)"/\1/p' "$SRC/touchdeck.py")"
-REV="${DEB_REVISION:-raye1}"
+REV="${DEB_REVISION:-raye2}"
 W="$(mktemp -d)"; trap 'rm -rf "$W"' EXIT
 R="$W/root"; chmod 755 "$W"
 install -d "$R/DEBIAN" "$R/usr/bin" "$R/usr/share/"{touchdeck,applications,doc/touchdeck,icons/hicolor/512x512/apps}

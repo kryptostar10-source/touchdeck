@@ -17710,6 +17710,22 @@ def setup_bench(app, win):
     timer.start(200)
 
 
+def quit_app(app, rc, clean=True):
+    """Beenden. Unter Linux mit Qt 6 räumt PyQt beim Verlassen von Python noch einmal auf und stürzt dabei ab
+    und zu ab (etwa jedes siebte Mal, Meldung „TouchDeck wurde unerwartet beendet“). Darum hier selbst in Ruhe
+    abbauen – dabei speichert der Browser-Teil seine Daten – und den Prozess dann direkt beenden."""
+    if not (IS_LINUX and QT6):
+        sys.exit(rc)
+    if clean:
+        sip.delete(app)
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.flush()
+        except (OSError, AttributeError, ValueError):
+            pass
+    os._exit(rc)
+
+
 def main():
     if "--probe-video" in sys.argv:
         sys.exit(probe_video())
@@ -17755,7 +17771,8 @@ def main():
     app.aboutToQuit.connect(win.shutdown)
     setup_bench(app, win)
     if selftest_dir is not None:
-        sys.exit(run_selftest(app, win, selftest_dir))
+        rc = run_selftest(app, win, selftest_dir)
+        quit_app(app, rc, clean=False)                  # nur Testdaten – nichts zu speichern
 
     screen = win.screen_mgr.target()
     win.resize(800, 480)
@@ -17771,7 +17788,7 @@ def main():
     del win
     if again:
         relaunch()
-    sys.exit(rc)
+    quit_app(app, rc)
 
 
 if __name__ == "__main__":

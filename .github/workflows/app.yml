@@ -1,4 +1,4 @@
-# Baut TouchDeck als App für Windows und Mac, startet die fertigen Apps zur Probe auf echten Windows-,
+# Baut TouchDeck als App für Windows und Mac und als .deb für Raye Linux/Ubuntu, startet die fertigen Apps zur Probe auf echten Windows-,
 # Mac- und Linux-Rechnern (Selbsttest ohne Bildschirm) und legt sie mit Prüfsummen und
 # Herkunftsnachweis als GitHub-Release „TouchDeck X.Y.Z“ ab. Gebaut wird nur aus diesem Quellcode.
 # Dazu: Ubuntu wie beim Nutzer (install.sh) mit Bildschirm – wischt mit animiertem Hintergrund, misst
@@ -125,6 +125,36 @@ jobs:
             wayland-${{ matrix.os }}/app.log
             wayland-${{ matrix.os }}/weston.log
 
+  deb:
+    name: Linux-Paket (.deb für Raye Linux / Ubuntu 26.04)
+    runs-on: ubuntu-latest
+    container: ubuntu:26.04          # Basis von Raye Linux
+    env:
+      DEBIAN_FRONTEND: noninteractive
+    steps:
+      - uses: actions/checkout@v4
+      - name: Paket bauen
+        run: bash packaging/build_deb.sh dist
+      - name: Installieren wie auf dem eigenen PC
+        run: |
+          apt-get update
+          apt-get install -y ./dist/touchdeck_*_all.deb xvfb xauth dbus-x11
+      - name: Selbsttest des installierten Programms (als normaler Benutzer)
+        run: |
+          useradd -m probe
+          su probe -c 'export LANG=C.UTF-8 PYTHONUTF8=1 QTWEBENGINE_DISABLE_SANDBOX=1 QTWEBENGINE_CHROMIUM_FLAGS=--disable-gpu
+            cd && xvfb-run -a -s "-screen 0 1366x850x24" dbus-run-session touchdeck --selftest /home/probe/selbsttest'
+      - uses: actions/upload-artifact@v4
+        with:
+          name: app-deb
+          path: dist/touchdeck_*_all.deb
+          compression-level: 0
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: selbsttest-deb
+          path: /home/probe/selbsttest
+
   windows:
     name: Windows-App
     runs-on: windows-2022
@@ -200,7 +230,7 @@ jobs:
 
   release:
     name: Release
-    needs: [linux, windows, mac]
+    needs: [linux, deb, windows, mac]
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     permissions:
@@ -217,13 +247,15 @@ jobs:
       - name: Prüfsummen
         run: |
           cd dl
-          sha256sum TouchDeck-* > SHA256SUMS.txt
+          sha256sum TouchDeck-* touchdeck_*.deb > SHA256SUMS.txt
           cat SHA256SUMS.txt
       - name: Herkunftsnachweis (gebaut von diesem Projekt bei GitHub)
         uses: actions/attest-build-provenance@v2
         continue-on-error: true
         with:
-          subject-path: "dl/TouchDeck-*"
+          subject-path: |
+            dl/TouchDeck-*
+            dl/touchdeck_*.deb
       - name: Release anlegen oder aktualisieren
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
